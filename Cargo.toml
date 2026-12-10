@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/asdax", "crates/asdax-ublk", "crates/virtiofsd"]
+default-members = ["crates/asdax"]
+resolver = "3"
+
+[profile.release]
+debug = 1
+lto = true

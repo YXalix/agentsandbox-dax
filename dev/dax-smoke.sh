@@ -1,0 +1,71 @@
+#!/bin/bash
+# Boot the test initramfs with an EROFS virtiofs lower and a ublk ext4 upper.
+#   dev/dax-smoke.sh [dax|nodax] [window size, default 2G]
+set -euo pipefail
+MODE="${1:-dax}"
+WINDOW="${2:-2G}"
+P="$(cd "$(dirname "$0")/.." && pwd)"
+D="$(mktemp -d "$P/build/smoke.XXXXXX")"
+VFSD="$P/target/debug/virtiofsd"
+QEMU="${QEMU:-$P/build/bin/qemu-system-aarch64}"
+UBLK="${UBLK:-/usr/local/sbin/ublk}"
+ROOTFS="${ROOTFS:-$P/build/testroot}"
+INITRD="${INITRD:-$P/build/initramfs.cpio.gz}"
+VFSD_PID=""
+UPPER_ID=""
+
+cleanup() {
+    if [ -n "$VFSD_PID" ]; then
+        kill "$VFSD_PID" 2>/dev/null || true
+        wait "$VFSD_PID" 2>/dev/null || true
+    fi
+    if [ -n "$UPPER_ID" ]; then
+        "$UBLK" del -n "$UPPER_ID" >/dev/null 2>&1 || true
+    fi
+    umount "$D/lower" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+"$P/build/bin/mkfs.erofs" "$D/rootfs.erofs" "$ROOTFS"
+mkdir -p "$D/lower"
+mount -t erofs -o loop,ro "$D/rootfs.erofs" "$D/lower"
+truncate -s 1G "$D/upper.ext4"
+mke2fs -q -F -t ext4 "$D/upper.ext4"
+ADD="$("$UBLK" add -t loop -f "$D/upper.ext4")"
+[[ "$ADD" =~ dev\ id\ ([0-9]+): ]]
+UPPER_ID="${BASH_REMATCH[1]}"
+
+GUEST_APPEND=""
+[ "$MODE" = nodax ] && GUEST_APPEND="aenv_dax=0"
+VFSD_ARGS=(--socket-path "$D/vfsd.sock" --shared-dir "$D/lower")
+QEMU_ARGS=()
+if [ "$MODE" = dax ]; then
+    VFSD_ARGS+=(--dax-window-size "$WINDOW")
+    QEMU_ARGS+=(,cache-size="$WINDOW")
+fi
+"$VFSD" "${VFSD_ARGS[@]}" >"$D/vfsd.log" 2>&1 &
+VFSD_PID=$!
+for _ in $(seq 100); do [ -S "$D/vfsd.sock" ] && break; sleep 0.1; done
+
+set +e
+timeout 120 "$QEMU" -M virt -accel tcg -cpu max -smp 2 -m 1G \
+  -object memory-backend-memfd,id=mem,size=1G,share=on -machine memory-backend=mem \
+  -kernel "$P/build/kernel/Image" -initrd "$INITRD" \
+  -append "console=ttyAMA0 reboot=k panic=-1 ip=dhcp ${GUEST_APPEND:-}" \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -chardev socket,id=char0,path="$D/vfsd.sock" \
+  -device "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr=0x2${QEMU_ARGS[*]}" \
+  -drive "file=/dev/ublkb$UPPER_ID,if=none,id=upper,format=raw,cache=none" \
+  -device virtio-blk-pci,drive=upper,addr=0x3 \
+  -display none -monitor none -serial "file:$D/console.log" -no-reboot \
+  >"$D/qemu.log" 2>&1 </dev/null
+STATUS=$?
+set -e
+echo "qemu exit=$STATUS"
+echo "--- guest console ---"; grep -E '^###' "$D/console.log" | cut -c1-600 || true
+echo "--- qemu stderr ---"; tail -5 "$D/qemu.log"
+echo "--- virtiofsd log ---"; tail -8 "$D/vfsd.log"
+if [ "$STATUS" -eq 124 ] && grep -q 'TESTROOT INIT' "$D/console.log"; then
+    exit 0
+fi
+exit "$STATUS"

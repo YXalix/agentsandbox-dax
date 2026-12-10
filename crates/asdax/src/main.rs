@@ -1,0 +1,92 @@
+//! asdax: QEMU microVM sandboxes with ublk COW memory and EROFS/overlayfs
+//! root filesystems served by either virtiofs DAX or direct-I/O ublk.
+
+mod api;
+mod config;
+mod overlay;
+mod proxy;
+mod qemu;
+mod qmp;
+mod sandbox;
+mod template;
+mod ublk;
+mod util;
+
+use std::net::SocketAddr;
+
+use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+
+use crate::config::{Artefacts, Config};
+
+#[derive(Parser)]
+#[command(
+    name = "asdax",
+    version,
+    about = "QEMU + ublk COW + EROFS/overlayfs sandbox service speaking the E2B API"
+)]
+struct Cli {
+    #[command(flatten)]
+    artefacts: Artefacts,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve sandboxes over the E2B API
+    Serve {
+        #[arg(long, default_value = "0.0.0.0:8000")]
+        listen: SocketAddr,
+        /// Host ports for the per-sandbox envd forwards: min-max
+        #[arg(long, default_value = "20000-40000")]
+        port_range: String,
+    },
+    /// Build and inspect templates
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplateCommand {
+    /// Create a template from a docker image or a rootfs directory
+    Build(template::BuildArgs),
+    /// List templates
+    List,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("asdax: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let cli = Cli::parse();
+    let mut cfg = Config::new(&cli.artefacts)?;
+    match cli.command {
+        Command::Serve { listen, port_range } => {
+            cfg.ports = config::parse_port_range(&port_range)?;
+            api::serve(cfg, listen).await
+        }
+        Command::Template {
+            command: TemplateCommand::Build(args),
+        } => {
+            cfg.check()?;
+            template::build(&cfg, &args).await
+        }
+        Command::Template {
+            command: TemplateCommand::List,
+        } => template::list(&cfg),
+    }
+}

@@ -1,0 +1,133 @@
+From: agentsandbox-dax <noreply@localhost>
+Subject: [PATCH 2/2] vhost-user-fs: add DAX cache window
+
+vhost-user-fs-pci gains a "cache-size" property (a multiple of 2MiB, default
+0 = unchanged behaviour).  When set, the device creates the virtio-fs shared
+memory region (VIRTIO_FS_SHMCAP_ID_CACHE) and the PCI glue exposes it as a
+64-bit prefetchable BAR 4, moving the modern BAR to slot 2 so the two do not
+overlap.  The window starts empty: the backend fills it at runtime with
+VHOST_USER_BACKEND_SHMEM_MAP.
+
+No migration blocker is added.  The window contents are not migrated, so a
+snapshot must be taken while the guest holds no DAX mappings.
+
+Written against QEMU v11.1.4; modelled on hw/virtio/vhost-user-test-device-pci.c.
+---
+diff --git a/hw/virtio/vhost-user-fs-pci.c b/hw/virtio/vhost-user-fs-pci.c
+index 92ae2fc8a6..23d5c54561 100644
+--- a/hw/virtio/vhost-user-fs-pci.c
++++ b/hw/virtio/vhost-user-fs-pci.c
+@@ -20,12 +20,16 @@
+ struct VHostUserFSPCI {
+     VirtIOPCIProxy parent_obj;
+     VHostUserFS vdev;
++    MemoryRegion shmembar;
+ };
+ 
+ typedef struct VHostUserFSPCI VHostUserFSPCI;
+ 
+ #define TYPE_VHOST_USER_FS_PCI "vhost-user-fs-pci-base"
+ 
++/* Shared memory (DAX window) BAR */
++#define VIRTIO_FS_PCI_SHMEM_BAR 4
++
+ DECLARE_INSTANCE_CHECKER(VHostUserFSPCI, VHOST_USER_FS_PCI,
+                          TYPE_VHOST_USER_FS_PCI)
+ 
+@@ -38,13 +42,45 @@ static void vhost_user_fs_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
+ {
+     VHostUserFSPCI *dev = VHOST_USER_FS_PCI(vpci_dev);
+     DeviceState *vdev = DEVICE(&dev->vdev);
++    VirtIODevice *virtio_dev = VIRTIO_DEVICE(vdev);
++    VirtioSharedMemory *shmem;
++    uint64_t offset = 0, shmem_size = 0;
+ 
+     if (vpci_dev->nvectors == DEV_NVECTORS_UNSPECIFIED) {
+         /* Also reserve config change and hiprio queue vectors */
+         vpci_dev->nvectors = dev->vdev.conf.num_request_queues + 2;
+     }
+ 
++    if (dev->vdev.conf.cache_size) {
++        /* Keep modern 64-bit BARs (2 slots) away from the shared memory BAR. */
++        vpci_dev->modern_mem_bar_idx = 2;
++        if (vpci_dev->flags & VIRTIO_PCI_FLAG_MODERN_PIO_NOTIFY) {
++            error_setg(errp, "modern-pio-notify is not supported due to PCI BAR layout limitations");
++            return;
++        }
++    }
++
+     qdev_realize(vdev, BUS(&vpci_dev->bus), errp);
++
++    QSIMPLEQ_FOREACH(shmem, &virtio_dev->shmem_list, entry) {
++        shmem_size += memory_region_size(&shmem->mr);
++    }
++    if (shmem_size) {
++        memory_region_init(&dev->shmembar, OBJECT(vpci_dev),
++                           "vhost-user-fs-pci-shmembar", shmem_size);
++        QSIMPLEQ_FOREACH(shmem, &virtio_dev->shmem_list, entry) {
++            memory_region_add_subregion(&dev->shmembar, offset, &shmem->mr);
++            virtio_pci_add_shm_cap(vpci_dev, VIRTIO_FS_PCI_SHMEM_BAR,
++                                   offset, memory_region_size(&shmem->mr),
++                                   shmem->shmid);
++            offset = offset + memory_region_size(&shmem->mr);
++        }
++        pci_register_bar(&vpci_dev->pci_dev, VIRTIO_FS_PCI_SHMEM_BAR,
++                         PCI_BASE_ADDRESS_SPACE_MEMORY |
++                         PCI_BASE_ADDRESS_MEM_PREFETCH |
++                         PCI_BASE_ADDRESS_MEM_TYPE_64,
++                         &dev->shmembar);
++    }
+ }
+ 
+ static void vhost_user_fs_pci_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/virtio/vhost-user-fs.c b/hw/virtio/vhost-user-fs.c
+index 209993918a..d3da65646a 100644
+--- a/hw/virtio/vhost-user-fs.c
++++ b/hw/virtio/vhost-user-fs.c
+@@ -238,6 +238,12 @@ static void vuf_device_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
++    if (fs->conf.cache_size &&
++        !QEMU_IS_ALIGNED(fs->conf.cache_size, 2 * 1024 * 1024)) {
++        error_setg(errp, "cache-size property must be a multiple of 2MiB");
++        return;
++    }
++
+     if (!vhost_user_init(&fs->vhost_user, &fs->conf.chardev, errp)) {
+         return;
+     }
+@@ -256,6 +262,13 @@ static void vuf_device_realize(DeviceState *dev, Error **errp)
+     /* 1 high prio queue, plus the number configured */
+     fs->vhost_dev.nvqs = 1 + fs->conf.num_request_queues;
+     fs->vhost_dev.vqs = g_new0(struct vhost_virtqueue, fs->vhost_dev.nvqs);
++    if (fs->conf.cache_size) {
++        /* DAX window: the backend maps file ranges into it with
++         * VHOST_USER_BACKEND_SHMEM_MAP while the guest is running.
++         */
++        virtio_new_shmem_region(vdev, VIRTIO_FS_SHMCAP_ID_CACHE,
++                                fs->conf.cache_size);
++    }
+     ret = vhost_dev_init(&fs->vhost_dev, &fs->vhost_user,
+                          VHOST_BACKEND_TYPE_USER, 0, errp);
+     if (ret < 0) {
+@@ -414,6 +427,7 @@ static const Property vuf_properties[] = {
+     DEFINE_PROP_UINT16("num-request-queues", VHostUserFS,
+                        conf.num_request_queues, 1),
+     DEFINE_PROP_UINT16("queue-size", VHostUserFS, conf.queue_size, 128),
++    DEFINE_PROP_SIZE("cache-size", VHostUserFS, conf.cache_size, 0),
+ };
+ 
+ static void vuf_instance_init(Object *obj)
+diff --git a/include/hw/virtio/vhost-user-fs.h b/include/hw/virtio/vhost-user-fs.h
+index 5699ea03a1..a208ae0bf3 100644
+--- a/include/hw/virtio/vhost-user-fs.h
++++ b/include/hw/virtio/vhost-user-fs.h
+@@ -28,6 +28,7 @@ typedef struct {
+     char *tag;
+     uint16_t num_request_queues;
+     uint16_t queue_size;
++    uint64_t cache_size;
+ } VHostUserFSConf;
+ 
+ struct VHostUserFS {

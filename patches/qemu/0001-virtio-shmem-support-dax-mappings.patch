@@ -1,0 +1,216 @@
+From: agentsandbox-dax <noreply@localhost>
+Subject: [PATCH 1/2] virtio: make shared memory mappings usable for virtio-fs DAX
+
+The generic VIRTIO Shared Memory mapping code (VHOST_USER_BACKEND_SHMEM_MAP)
+cannot serve virtio-fs DAX as is.  The guest kernel asks for fixed 2 MiB
+ranges, opens files read-only for read mappings, and upgrades a read-only
+mapping to a writable one by mapping the same range again.
+
+- Map the backing file ourselves and hand the pointer to
+  memory_region_init_ram_ptr(), instead of going through
+  memory_region_init_ram_from_fd().  That path insists on a backing store at
+  least as large as the (page-aligned) mapping, which rejects every file
+  shorter than a page and every 2 MiB range that extends past EOF.  Only the
+  part of the range the file actually backs is mapped; the rest stays
+  unassigned and the guest never touches it.  The mapping keeps the requested
+  length, which is what overlap checks and SHMEM_UNMAP use.
+- A read-only fd is mapped PROT_READ and the region is made read-only for the
+  guest.  mmap(PROT_WRITE | MAP_SHARED) on it fails with EACCES.
+- Accept a mapping that covers exactly the range of an existing one and
+  replace it in the same memory transaction.
+- virtio_reset() looks mappings up by their recorded length.  It used the size
+  of the MemoryRegion, which is no longer the same thing, and spun forever.
+
+Written against QEMU v11.1.4.
+---
+diff --git a/hw/virtio/vhost-user.c b/hw/virtio/vhost-user.c
+index 2881cec72d..adb212809e 100644
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -1974,6 +1974,14 @@ vhost_user_backend_handle_shmem_map(struct vhost_dev *dev,
+     QTAILQ_FOREACH(existing, &shmem->mmaps, link) {
+         if (ranges_overlap(existing->offset, existing->len,
+                            vu_mmap->shm_offset, vu_mmap->len)) {
++            /*
++             * An identical range may be mapped again: virtio-fs DAX upgrades a
++             * read-only mapping to a writable one in place.
++             */
++            if (existing->offset == vu_mmap->shm_offset &&
++                existing->len == vu_mmap->len) {
++                continue;
++            }
+             error_report("VIRTIO Shared Memory mapping overlap");
+             ret = -EFAULT;
+             goto send_reply;
+@@ -1992,6 +2000,9 @@ vhost_user_backend_handle_shmem_map(struct vhost_dev *dev,
+         goto send_reply_commit;
+     }
+ 
++    /* Drop the mapping this one replaces, still inside the same transaction. */
++    virtio_del_shmem_map(shmem, vu_mmap->shm_offset, vu_mmap->len);
++
+     /* Add the mapping to the shared memory region */
+     if (virtio_add_shmem_map(shmem, mapping) != 0) {
+         error_report("Failed to add shared memory mapping");
+diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+index daa5607338..b3a27998d6 100644
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -3158,6 +3158,19 @@ VirtioSharedMemory *virtio_find_shmem_region(VirtIODevice *vdev, uint8_t shmid)
+     return NULL;
+ }
+ 
++/* Host mapping of a VirtioSharedMemoryMapping, freed via RCU */
++typedef struct ShmemMappingMmap {
++    struct rcu_head rcu;
++    void *host;
++    uint64_t len;
++} ShmemMappingMmap;
++
++static void shmem_mapping_mmap_free(ShmemMappingMmap *mmap)
++{
++    munmap(mmap->host, mmap->len);
++    g_free(mmap);
++}
++
+ static void virtio_shared_memory_mapping_instance_init(Object *obj)
+ {
+     VirtioSharedMemoryMapping *mapping = VIRTIO_SHARED_MEMORY_MAPPING(obj);
+@@ -3166,6 +3179,8 @@ static void virtio_shared_memory_mapping_instance_init(Object *obj)
+     mapping->offset = 0;
+     mapping->len = 0;
+     mapping->mr = NULL;
++    mapping->mmap = NULL;
++    mapping->mmap_len = 0;
+ }
+ 
+ static void virtio_shared_memory_mapping_instance_finalize(Object *obj)
+@@ -3178,6 +3193,19 @@ static void virtio_shared_memory_mapping_instance_finalize(Object *obj)
+         object_unparent(OBJECT(mapping->mr));
+         mapping->mr = NULL;
+     }
++
++    /*
++     * Unmap after a grace period: until then, old flat views may still
++     * reference the host memory.
++     */
++    if (mapping->mmap) {
++        ShmemMappingMmap *mmap = g_new(ShmemMappingMmap, 1);
++
++        mmap->host = mapping->mmap;
++        mmap->len = mapping->mmap_len;
++        mapping->mmap = NULL;
++        call_rcu(mmap, shmem_mapping_mmap_free, rcu);
++    }
+ }
+ 
+ VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
+@@ -3190,24 +3218,45 @@ VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
+     VirtioSharedMemoryMapping *mapping;
+     MemoryRegion *mr;
+     g_autoptr(GString) mr_name = g_string_new(NULL);
+-    uint32_t ram_flags;
+-    Error *local_err = NULL;
++    uint64_t map_len = len;
++    int prot = PROT_READ;
++    struct stat st;
++    void *host;
+ 
+     if (len == 0) {
+         error_report("Shared memory mapping size cannot be zero");
+         return NULL;
+     }
+ 
+-    fd = dup(fd);
+-    if (fd < 0) {
+-        error_report("Failed to duplicate fd: %s", strerror(errno));
+-        return NULL;
++    /*
++     * A read-only fd cannot be mapped PROT_WRITE | MAP_SHARED (mmap fails with
++     * EACCES), so make the region read-only for the guest as well.
++     */
++    if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
++        prot |= PROT_WRITE;
++    }
++
++    /*
++     * Map at most what the backing file holds from fd_offset: the guest only
++     * accesses the file's data, and virtio-fs DAX asks for fixed 2 MiB ranges
++     * that may extend past EOF.  The mapping keeps the requested length, which
++     * is what overlap checks and SHMEM_UNMAP use.
++     */
++    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
++        if ((uint64_t)st.st_size <= fd_offset) {
++            error_report("Shared memory mapping starts past the end of its "
++                         "backing file");
++            return NULL;
++        }
++        map_len = MIN(len, (uint64_t)st.st_size - fd_offset);
+     }
++    map_len = ROUND_UP(map_len, qemu_real_host_page_size());
+ 
+-    /* Determine RAM flags */
+-    ram_flags = RAM_SHARED;
+-    if (!allow_write) {
+-        ram_flags |= RAM_READONLY_FD;
++    host = mmap(NULL, map_len, prot, MAP_SHARED, fd, fd_offset);
++    if (host == MAP_FAILED) {
++        error_report("Failed to map shared memory backing: %s",
++                     strerror(errno));
++        return NULL;
+     }
+ 
+     /* Create the VirtioSharedMemoryMapping */
+@@ -3218,20 +3267,17 @@ VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
+     mapping->shmid = shmid;
+     mapping->offset = shm_offset;
+     mapping->len = len;
++    mapping->mmap = host;
++    mapping->mmap_len = map_len;
+ 
+     /* Create MemoryRegion as a child of this object */
+     mr = g_new0(MemoryRegion, 1);
+     g_string_printf(mr_name, "virtio-shmem-%d-%" PRIx64, shmid, shm_offset);
+ 
+-    /* Initialize MemoryRegion with file descriptor */
+-    if (!memory_region_init_ram_from_fd(mr, OBJECT(mapping), mr_name->str,
+-                                        len, ram_flags, fd, fd_offset,
+-                                        &local_err)) {
+-        error_report_err(local_err);
+-        g_free(mr);
+-        close(fd);
+-        object_unref(OBJECT(mapping));
+-        return NULL;
++    memory_region_init_ram_ptr(mr, OBJECT(mapping), mr_name->str,
++                               map_len, host);
++    if (!(prot & PROT_WRITE)) {
++        memory_region_set_readonly(mr, true);
+     }
+ 
+     mapping->mr = mr;
+@@ -3468,8 +3514,9 @@ void virtio_reset(VirtIODevice *vdev)
+     QSIMPLEQ_FOREACH(shmem, &vdev->shmem_list, entry) {
+         while (!QTAILQ_EMPTY(&shmem->mmaps)) {
+             VirtioSharedMemoryMapping *mapping = QTAILQ_FIRST(&shmem->mmaps);
+-            virtio_del_shmem_map(shmem, mapping->offset,
+-                                 memory_region_size(mapping->mr));
++            /* Look the mapping up by its recorded range, not by the size of
++             * its MemoryRegion: the two differ for partial mappings. */
++            virtio_del_shmem_map(shmem, mapping->offset, mapping->len);
+         }
+     }
+ }
+diff --git a/include/hw/virtio/virtio.h b/include/hw/virtio/virtio.h
+index c99cb19d88..038f886ef0 100644
+--- a/include/hw/virtio/virtio.h
++++ b/include/hw/virtio/virtio.h
+@@ -127,6 +127,9 @@ struct VirtioSharedMemoryMapping {
+     hwaddr offset;
+     uint64_t len;
+     MemoryRegion *mr;
++    /* Host mapping behind @mr, unmapped when the object is finalized */
++    void *mmap;
++    uint64_t mmap_len;
+     QTAILQ_ENTRY(VirtioSharedMemoryMapping) link;
+ };
+ 

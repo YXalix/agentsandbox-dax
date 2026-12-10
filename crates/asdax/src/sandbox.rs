@@ -1,0 +1,493 @@
+//! Sandbox life cycle: restore the template snapshot onto a private overlay,
+//! then destroy.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use std::convert::Infallible;
+
+use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::http::{Request, Uri};
+use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{Instant, sleep, timeout};
+use tracing::{error, info};
+use uuid::Uuid;
+
+use crate::Config;
+use crate::overlay;
+use crate::proxy::{self, HttpClient};
+use crate::qemu::{Mode, Root, Vm, VmOptions, diagnose};
+use crate::template::{self, TemplateMeta};
+use crate::ublk;
+use crate::util;
+
+/// envd shipped in the guest initramfs (tools-image/mkinitramfs.sh).
+pub const ENVD_VERSION: &str = "0.6.1";
+
+/// Anything addressed by an id that is not known.
+#[derive(Debug)]
+pub struct NotFound(pub String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
+/// What the E2B API reports about a sandbox.
+#[derive(Clone)]
+pub struct SandboxInfo {
+    pub id: String,
+    pub template: String,
+    pub client_id: String,
+    pub metadata: serde_json::Map<String, Value>,
+    pub started_at: OffsetDateTime,
+    pub end_at: OffsetDateTime,
+    pub cpu_count: u32,
+    pub memory_mb: u32,
+    pub disk_size_mb: u64,
+}
+
+struct Sandbox {
+    info: SandboxInfo,
+    /// Host port forwarded to the guest's envd.
+    port: u16,
+    vm: Vm,
+}
+
+pub struct NewSandbox<'a> {
+    pub template: &'a str,
+    pub timeout: Duration,
+    pub metadata: serde_json::Map<String, Value>,
+    pub env_vars: BTreeMap<String, String>,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub http: HttpClient,
+    sandboxes: AsyncMutex<HashMap<String, Sandbox>>,
+    /// Offset of the next port to try, and the ports in use.
+    ports: Mutex<(u16, BTreeSet<u16>)>,
+}
+
+impl App {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            http: proxy::client(),
+            sandboxes: AsyncMutex::new(HashMap::new()),
+            ports: Mutex::new((0, BTreeSet::new())),
+        }
+    }
+
+    /// Host port of a sandbox's envd, for the proxy.
+    pub async fn port(&self, id: &str) -> Option<u16> {
+        self.sandboxes
+            .lock()
+            .await
+            .get(id)
+            .map(|sandbox| sandbox.port)
+    }
+
+    pub async fn list(&self) -> Vec<SandboxInfo> {
+        self.sandboxes
+            .lock()
+            .await
+            .values()
+            .map(|sandbox| sandbox.info.clone())
+            .collect()
+    }
+
+    pub async fn get(&self, id: &str) -> Option<SandboxInfo> {
+        self.sandboxes
+            .lock()
+            .await
+            .get(id)
+            .map(|sandbox| sandbox.info.clone())
+    }
+
+    /// Restore a sandbox of `req.template` and wait until its envd answers.
+    pub async fn create(&self, req: NewSandbox<'_>) -> Result<SandboxInfo> {
+        let meta = template::load(&self.cfg, req.template)
+            .map_err(|error| NotFound(format!("{error:#}")))?;
+        let id = Uuid::new_v4().to_string();
+        let port = self.alloc_port()?;
+        let dir = self.cfg.sandbox(&id);
+        let started = Instant::now();
+        let mut envs = meta.image.env.clone();
+        envs.extend(req.env_vars);
+        let vm = match self.start(&meta, port, &dir, &envs).await {
+            Ok(started) => started,
+            Err(error) => {
+                error!(
+                    "sandbox {id} failed to start: {error:#}\n{}",
+                    diagnose(&dir)
+                );
+                teardown(&self.cfg, &dir).await;
+                self.release_port(port);
+                // The wording lets the benchmark clean up after a failed create.
+                return Err(anyhow!(
+                    "sandbox {id} operation WaitReady failed: {error:#}"
+                ));
+            }
+        };
+
+        let now = OffsetDateTime::now_utc();
+        let info = SandboxInfo {
+            id: id.clone(),
+            template: meta.name.clone(),
+            client_id: String::new(),
+            metadata: req.metadata,
+            started_at: now,
+            end_at: now.saturating_add(time::Duration::try_from(req.timeout)?),
+            cpu_count: meta.smp,
+            memory_mb: meta.memory_mib,
+            disk_size_mb: disk_size_mb(&self.cfg, &meta),
+        };
+        info!(
+            "sandbox {} ({}) ready on port {port} in {:.2}s",
+            info.id,
+            info.template,
+            started.elapsed().as_secs_f64()
+        );
+        self.sandboxes.lock().await.insert(
+            id,
+            Sandbox {
+                info: info.clone(),
+                port,
+                vm,
+            },
+        );
+        Ok(info)
+    }
+
+    /// Destroy a sandbox.  Its writes go with it.
+    pub async fn kill(&self, id: &str) -> Result<()> {
+        let sandbox = self
+            .sandboxes
+            .lock()
+            .await
+            .remove(id)
+            .ok_or_else(|| NotFound(format!("sandbox {id} not found")))?;
+        self.release_port(sandbox.port);
+        sandbox.vm.shutdown(&self.cfg).await;
+        teardown(&self.cfg, &self.cfg.sandbox(id)).await;
+        Ok(())
+    }
+
+    pub async fn set_timeout(&self, id: &str, duration: Duration) -> Result<()> {
+        let mut sandboxes = self.sandboxes.lock().await;
+        let sandbox = sandboxes
+            .get_mut(id)
+            .ok_or_else(|| NotFound(format!("sandbox {id} not found")))?;
+        sandbox.info.end_at =
+            OffsetDateTime::now_utc().saturating_add(time::Duration::try_from(duration)?);
+        Ok(())
+    }
+
+    /// Kill sandboxes whose timeout has passed.
+    pub async fn reap(self: Arc<Self>) {
+        loop {
+            sleep(Duration::from_secs(1)).await;
+            let now = OffsetDateTime::now_utc();
+            let expired: Vec<String> = self
+                .sandboxes
+                .lock()
+                .await
+                .values()
+                .filter(|sandbox| sandbox.info.end_at <= now)
+                .map(|sandbox| sandbox.info.id.clone())
+                .collect();
+            for id in expired {
+                info!("sandbox {id} timed out");
+                if let Err(error) = self.kill(&id).await {
+                    error!("killing timed-out sandbox {id}: {error:#}");
+                }
+            }
+        }
+    }
+
+    /// Boot the VM, load the snapshot and wait until envd is ready to be used.
+    async fn start(
+        &self,
+        meta: &TemplateMeta,
+        port: u16,
+        dir: &Path,
+        envs: &BTreeMap<String, String>,
+    ) -> Result<Vm> {
+        std::fs::create_dir_all(dir)?;
+        if meta.mode.uses_erofs() {
+            anyhow::ensure!(
+                meta.backing.is_file(),
+                "template '{}' uses the legacy rootfs layout; rebuild it with EROFS",
+                meta.name
+            );
+        }
+        let mut devices = Vec::new();
+        let prepared = async {
+            let root = match meta.mode {
+                Mode::Blk => {
+                    let file = dir.join("overlay.qcow2");
+                    let backing =
+                        format!("backing_file={},backing_fmt=raw", meta.backing.display());
+                    util::run(
+                        &self.cfg.qemu_img,
+                        &[
+                            OsStr::new("create"),
+                            OsStr::new("-f"),
+                            OsStr::new("qcow2"),
+                            OsStr::new("-o"),
+                            OsStr::new(&backing),
+                            file.as_os_str(),
+                        ],
+                    )
+                    .await?;
+                    Root::Blk {
+                        file,
+                        format: "qcow2",
+                    }
+                }
+                Mode::Ublk => {
+                    let id = meta
+                        .rootfs_device
+                        .context("ublk template has no shared EROFS device")?;
+                    let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
+                    devices.push(device);
+                    Root::Ublk {
+                        lower: ublk::device_path(id),
+                        upper,
+                    }
+                }
+                _ => {
+                    let lower = self.cfg.template(&meta.name).join("lower");
+                    anyhow::ensure!(
+                        overlay::is_mounted(&lower),
+                        "template EROFS lower {} is not mounted; rebuild the template",
+                        lower.display()
+                    );
+                    let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
+                    devices.push(device);
+                    Root::VirtioFs {
+                        shared: lower,
+                        upper,
+                    }
+                }
+            };
+            let memory_path = if meta.mode.uses_private_memory() {
+                let id = meta
+                    .memory_device
+                    .context("ublk template has no shared memory device")?;
+                ublk::device_path(id)
+            } else {
+                let origin = self.cfg.template(&meta.name).join(template::MEMORY);
+                let cow = dir.join("memory-cow.raw");
+                std::fs::File::create(&cow)?.set_len(u64::from(meta.memory_mib) << 20)?;
+                let memory = ublk::add_cow(&self.cfg, dir, &origin, &cow).await?;
+                let path = memory.path();
+                devices.push(memory);
+                path
+            };
+            Ok::<_, anyhow::Error>((root, memory_path))
+        }
+        .await;
+        let (root, memory) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                for device in devices {
+                    let _ = device.remove(&self.cfg).await;
+                }
+                return Err(error);
+            }
+        };
+        let mut vm = Vm::start(
+            &self.cfg,
+            meta,
+            dir,
+            VmOptions {
+                port,
+                root: &root,
+                memory: &memory,
+                devices,
+                incoming: true,
+            },
+        )
+        .await?;
+        let ready = async {
+            vm.restore(&self.cfg.template(&meta.name).join(template::SNAPSHOT))
+                .await?;
+            self.wait_envd(port).await?;
+            self.init_envd(port, meta, envs).await
+        }
+        .await;
+        if let Err(error) = ready {
+            vm.shutdown(&self.cfg).await;
+            return Err(error);
+        }
+        Ok(vm)
+    }
+
+    /// Do what the E2B orchestrator does right after a sandbox is up: tell
+    /// envd the environment, working directory and user of the image.  envd
+    /// merges them into every process it starts.
+    async fn init_envd(
+        &self,
+        port: u16,
+        meta: &TemplateMeta,
+        envs: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
+        let mut init = serde_json::json!({ "envVars": envs, "timestamp": now });
+        for (field, value) in [
+            ("defaultWorkdir", &meta.image.workdir),
+            ("defaultUser", &meta.image.user),
+        ] {
+            if let Some(value) = value {
+                init[field] = Value::from(value.as_str());
+            }
+        }
+        let request = Request::post(format!("http://127.0.0.1:{port}/init"))
+            .header("content-type", "application/json")
+            .body(
+                Full::new(Bytes::from(serde_json::to_vec(&init)?))
+                    .map_err(|never: Infallible| match never {})
+                    .boxed_unsync(),
+            )?;
+        let response = self.http.request(request).await?;
+        let status = response.status();
+        bail_unless_success(status, "envd /init")?;
+        Ok(())
+    }
+
+    async fn wait_envd(&self, port: u16) -> Result<()> {
+        let url: Uri = format!("http://127.0.0.1:{port}/health").parse()?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            // envd answers /health with 204.
+            if let Ok(Ok(response)) =
+                timeout(Duration::from_secs(2), self.http.get(url.clone())).await
+                && response.status().is_success()
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                bail!("envd did not answer on port {port}");
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn alloc_port(&self) -> Result<u16> {
+        let (lo, hi) = self.cfg.ports;
+        let span = hi - lo + 1;
+        let mut ports = self.ports.lock().unwrap();
+        for _ in 0..span {
+            let port = lo + ports.0;
+            ports.0 = (ports.0 + 1) % span;
+            if !ports.1.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+            {
+                ports.1.insert(port);
+                return Ok(port);
+            }
+        }
+        bail!("no free host port in {lo}-{hi}")
+    }
+
+    fn release_port(&self, port: u16) {
+        self.ports.lock().unwrap().1.remove(&port);
+    }
+}
+
+async fn teardown(cfg: &Config, dir: &Path) {
+    delete_stale_devices(cfg, dir).await;
+    if let Err(error) = std::fs::remove_dir_all(dir) {
+        error!("removing {}: {error}", dir.display());
+    }
+}
+
+async fn delete_stale_devices(cfg: &Config, dir: &Path) {
+    for name in ["memory-ublk.id", "upper-ublk.id"] {
+        let Ok(id) = std::fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
+        if let Ok(id) = id.trim().parse::<u32>()
+            && let Err(error) = ublk::delete(cfg, id).await
+        {
+            error!("deleting stale ublk device {id}: {error:#}");
+        }
+    }
+}
+
+/// Free space the sandbox's writes can use.
+fn disk_size_mb(_cfg: &Config, meta: &TemplateMeta) -> u64 {
+    if meta.mode == Mode::Blk {
+        return std::fs::metadata(&meta.backing)
+            .map(|disk| disk.len() >> 20)
+            .unwrap_or(0);
+    }
+    meta.disk >> 20
+}
+
+/// Kill VMs left behind by a previous asdax and drop their directories.
+pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
+    let root = cfg.sandboxes();
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", root.display())),
+    };
+    if entries.is_empty() {
+        return Ok(());
+    }
+    info!("cleaning up {} stale sandbox directories", entries.len());
+    for dir in &entries {
+        for name in ["qemu.pid", "vfsd.pid"] {
+            if let Ok(pid) = std::fs::read_to_string(dir.join(name)) {
+                kill_stale(pid.trim(), dir);
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    for dir in entries {
+        delete_stale_devices(cfg, &dir).await;
+        let _ = overlay::umount(&dir.join("merged"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    Ok(())
+}
+
+/// SIGKILL `pid` only if it is still a helper that was started for `dir`.
+fn kill_stale(pid: &str, dir: &Path) {
+    let Ok(pid) = pid.parse::<libc::pid_t>() else {
+        return;
+    };
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return;
+    };
+    let wanted = dir.as_os_str().as_encoded_bytes();
+    if cmdline.windows(wanted.len()).any(|window| window == wanted) {
+        // SAFETY: kill(2) with a plain signal number.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
+fn bail_unless_success(status: hyper::StatusCode, what: &str) -> Result<()> {
+    if !status.is_success() {
+        bail!("{what} answered {status}");
+    }
+    Ok(())
+}

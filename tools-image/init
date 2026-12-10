@@ -1,0 +1,107 @@
+#!/agentenv/bin/busybox sh
+# asdax guest init (PID 1), runs from the initramfs.
+#
+# Adapted from AgentENV tools-image/init. Two differences:
+#   - the root filesystem is guest overlayfs over an EROFS lower and an ext4
+#     upper, except for the legacy ext4 image on /dev/vda in "blk" mode;
+#   - in a template VM, PID 1 stops before touching the root filesystem and
+#     waits for one line on the second serial port.  The snapshot is taken
+#     there, so it holds no FUSE connection and no DAX mapping.
+#
+# No "set -e". PID 1 should fail into a shell instead of exiting and
+# panicking the guest on recoverable bootstrap errors.
+#
+# Kernel command line:
+#   aenv_gate=1             wait on /dev/ttyAMA1 before mounting the root
+#   aenv_root=virtiofs|ublk|blk  (default virtiofs)
+#   aenv_dax=0              mount virtiofs without DAX (default: dax=always)
+
+BB=/agentenv/bin/busybox
+die() { echo "INIT FATAL: $*" >&2; exec $BB sh; }
+
+# Minimal virtual filesystems needed before pivot_root.
+$BB mount -n -t proc proc /proc || die "mount proc"
+$BB mount -n -t sysfs sysfs /sys || die "mount sysfs"
+$BB mount -n -t devtmpfs devtmpfs /dev || die "mount devtmpfs"
+if $BB mount -n -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null; then
+    for c in cpu cpuset memory io pids; do
+        echo "+$c" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null
+    done
+fi
+
+ROOT=virtiofs
+DAX=1
+GATE=0
+for arg in $($BB cat /proc/cmdline); do
+    case "$arg" in
+        aenv_root=*) ROOT="${arg#aenv_root=}" ;;
+        aenv_dax=*) DAX="${arg#aenv_dax=}" ;;
+        aenv_gate=*) GATE="${arg#aenv_gate=}" ;;
+    esac
+done
+
+if [ "$GATE" = 1 ]; then
+    echo "AENV_TEMPLATE_READY"
+    IFS= read -r GO < /dev/ttyAMA1
+    echo "AENV_GATE_OPENED: $GO"
+fi
+
+case "$ROOT" in
+    virtiofs|ublk)
+        $BB mkdir -p /mnt/lower /mnt/upper /mnt/user
+        if [ "$ROOT" = virtiofs ]; then
+            UPPER_DEV=/dev/vda
+            if [ "$DAX" = 1 ]; then
+                $BB mount -n -t virtiofs -o ro,dax=always rootfs /mnt/lower \
+                    || die "mount virtiofs EROFS lower with dax"
+            else
+                $BB mount -n -t virtiofs -o ro rootfs /mnt/lower \
+                    || die "mount virtiofs EROFS lower"
+            fi
+        else
+            UPPER_DEV=/dev/vdb
+            $BB mount -n -t erofs -o ro /dev/vda /mnt/lower \
+                || die "mount ublk EROFS lower"
+        fi
+        $BB mount -n -t ext4 -o rw "$UPPER_DEV" /mnt/upper \
+            || die "mount ublk ext4 upper"
+        $BB mkdir -p /mnt/upper/upper /mnt/upper/work
+        $BB mount -n -t overlay overlay \
+            -o lowerdir=/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work \
+            /mnt/user || die "mount guest overlayfs"
+        ;;
+    blk)
+        $BB mount -n -o rw /dev/vda /mnt/user || die "mount /dev/vda"
+        ;;
+    *)
+        die "unknown aenv_root=$ROOT"
+        ;;
+esac
+
+# Minimal user images may not ship the directories that become mount targets
+# after pivot_root. Create them on the mounted user rootfs before switching.
+$BB mkdir -p \
+    /mnt/user/proc \
+    /mnt/user/dev \
+    /mnt/user/sys \
+    /mnt/user/run \
+    /mnt/user/tmp \
+    /mnt/user/var/log/agentenv \
+    /mnt/user/agentenv
+$BB chmod 1777 /mnt/user/tmp 2>/dev/null || true
+
+# Re-expose bundled tools in the pivoted filesystem.
+$BB mount -n --bind /agentenv /mnt/user/agentenv || die "bind-mount tools"
+
+# Switch to the writable user image as the live root filesystem.
+$BB mkdir -p /mnt/user/.pivot_old
+cd /mnt/user || die "cd /mnt/user"
+$BB pivot_root . .pivot_old || die "pivot_root"
+
+$BB mount -n --move /.pivot_old/proc /proc || die "move proc"
+$BB mount -n --move /.pivot_old/dev /dev || die "move dev"
+$BB mount -n --move /.pivot_old/sys /sys || die "move sys"
+$BB umount -l /.pivot_old 2>/dev/null
+$BB rmdir /.pivot_old 2>/dev/null
+
+exec /agentenv/pivot-init

@@ -1,0 +1,22 @@
+#!/bin/busybox sh
+# S4 test init: read the lower files through virtiofs (+DAX), optionally write in place.
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+OPT=dax=always; grep -q 'aenv_dax=0' /proc/cmdline && OPT=
+mount -t virtiofs ${OPT:+-o $OPT} rootfs /mnt/user || { echo "### MOUNT FAILED"; poweroff -f; }
+cd /mnt/user
+echo "### dmesg dax: $(dmesg | grep -c 'Cache len')"
+echo "### meminfo start:      $(grep ^Cached /proc/meminfo | tr -s ' \t' ' ')"
+for f in f1.bin f2.bin f3.bin; do echo "### md5 $f $(md5sum $f | cut -d' ' -f1)"; done
+echo "### md5 small $(cat small/* | md5sum | cut -d' ' -f1) count $(ls small | wc -l)"
+echo "### meminfo after read: $(grep ^Cached /proc/meminfo | tr -s ' \t' ' ')"
+if grep -q 'aenv_role=write' /proc/cmdline; then
+    head -c 4096 /dev/zero | tr '\0' 'A' | dd of=f2.bin bs=4096 conv=notrunc 2>/dev/null
+    echo "from-A" > new-from-A.txt
+    echo "### wrote: f2 head '$(head -c 8 f2.bin)' new '$(cat new-from-A.txt)'"
+    echo "### meminfo after write: $(grep ^Cached /proc/meminfo | tr -s ' \t' ' ')"
+fi
+echo "### OVL-INIT DONE"
+poweroff -f
