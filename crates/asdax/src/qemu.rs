@@ -30,8 +30,6 @@ pub enum Mode {
     Nodax,
     /// EROFS and the writable upper on separate direct-I/O ublk devices.
     Ublk,
-    /// Legacy ext4 image on virtio-blk, per-sandbox qcow2 overlay.
-    Blk,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -42,10 +40,6 @@ pub enum Accel {
 }
 
 impl Mode {
-    pub fn uses_erofs(self) -> bool {
-        self != Self::Blk
-    }
-
     pub fn uses_ublk(self) -> bool {
         matches!(self, Self::Ublk)
     }
@@ -59,7 +53,6 @@ impl Mode {
             Self::Dax => "dax",
             Self::Nodax => "nodax",
             Self::Ublk => "ublk",
-            Self::Blk => "blk",
         }
     }
 }
@@ -79,8 +72,6 @@ pub enum Root {
     VirtioFs { shared: PathBuf, upper: PathBuf },
     /// Read-only EROFS on /dev/vda and a writable upper on /dev/vdb.
     Ublk { lower: PathBuf, upper: PathBuf },
-    /// Legacy disk image on /dev/vda.
-    Blk { file: PathBuf, format: &'static str },
 }
 
 fn file_uri(path: &Path) -> String {
@@ -188,16 +179,6 @@ fn extend_root_args(
                 ),
                 "-device".into(),
                 "virtio-blk-pci,drive=upper,addr=0x3".into(),
-            ]);
-        }
-        Root::Blk { file, format } => {
-            append.push_str(" aenv_root=blk");
-            args.extend([
-                "-drive".into(),
-                format!(
-                    "file={},if=virtio,format={format},cache=writeback",
-                    file.display()
-                ),
             ]);
         }
     }
@@ -449,7 +430,6 @@ mod tests {
             virtiofsd: "/build/virtiofsd".into(),
             kernel: "/build/Image".into(),
             initrd: "/build/initramfs.cpio.gz".into(),
-            qemu_img: "/build/qemu-img".into(),
             ublk: "/build/ublk".into(),
             ublk_cow: "/build/asdax-ublk-cow".into(),
             mkfs_erofs: "/build/mkfs.erofs".into(),
@@ -458,16 +438,16 @@ mod tests {
         }
     }
 
-    fn blk_meta() -> TemplateMeta {
+    fn dax_meta() -> TemplateMeta {
         TemplateMeta {
             name: "base".into(),
-            mode: Mode::Blk,
-            window: 0,
+            mode: Mode::Dax,
+            window: 2 << 30,
             memory_mib: 128,
             smp: 2,
             accel: Accel::Tcg,
             cpu: "max".into(),
-            backing: "/state/rootfs.ext4".into(),
+            backing: "/state/rootfs.erofs".into(),
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,
@@ -476,15 +456,15 @@ mod tests {
     }
 
     #[test]
-    fn builds_expected_blk_command_line() {
+    fn builds_expected_dax_command_line() {
         let args = qemu_args(
             &config(),
-            &blk_meta(),
+            &dax_meta(),
             Path::new("/state/vm"),
             20_000,
-            &Root::Blk {
-                file: "/state/overlay.qcow2".into(),
-                format: "qcow2",
+            &Root::VirtioFs {
+                shared: "/state/lower".into(),
+                upper: "/state/upper.ext4".into(),
             },
             Path::new("/state/memory.raw"),
             true,
@@ -505,14 +485,20 @@ mod tests {
             "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=on,readonly=off,rom=off,discard-data=off".into(),
             "-machine".into(),
             "memory-backend=mem".into(),
+            "-chardev".into(),
+            "socket,id=char0,path=/state/vm/vfsd.sock".into(),
+            "-device".into(),
+            "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr=0x2,cache-size=2147483648".into(),
             "-drive".into(),
-            "file=/state/overlay.qcow2,if=virtio,format=qcow2,cache=writeback".into(),
+            "file=/state/upper.ext4,if=none,id=upper,format=raw,cache=none".into(),
+            "-device".into(),
+            "virtio-blk-pci,drive=upper,addr=0x3".into(),
             "-kernel".into(),
             "/build/Image".into(),
             "-initrd".into(),
             "/build/initramfs.cpio.gz".into(),
             "-append".into(),
-            "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=blk".into(),
+            "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=virtiofs".into(),
             "-netdev".into(),
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),

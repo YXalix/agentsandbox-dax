@@ -25,8 +25,6 @@ ublk:         /dev/vda EROFS lower + /dev/vdb ext4 upper
               → overlayfs → pivot_root → envd / 镜像 init
 ```
 
-`blk` 保留为旧的 ext4 + qcow2 对照模式，不使用 EROFS rootfs；其模板内存也走新的 ublk COW 路径。
-
 ## 2. 模板内存 COW
 
 模板 VM 使用 `memory-backend-file,mem-path=memory.raw,share=on`。guest 停在 rootfs 挂载之前后：
@@ -62,7 +60,6 @@ build/state/templates/<name>/
   memory.raw            模板 RAM
   snapshot.vmstate      不含整份 RAM 的 QEMU 设备状态
   rootfs.erofs          只读 lower（dax/nodax/ublk）
-  rootfs.ext4           旧 blk 对照的 base
   lower/                dax/nodax 的宿主机只读 EROFS 挂载点
 
 build/state/sandboxes/<id>/
@@ -70,7 +67,6 @@ build/state/sandboxes/<id>/
   memory-ublk.id/.log/.pid
   upper.ext4            私有可写文件系统
   upper-ublk.id
-  overlay.qcow2         仅旧 blk 模式
   console.log qemu.log vfsd.log qmp.sock gate.sock
 ```
 
@@ -96,7 +92,7 @@ make artifacts
 
 ```bash
 asdax template build (--image <docker 镜像> | --rootfs <目录>) --name <模板名> \
-  [--mode dax|nodax|ublk|blk] [--accel tcg|kvm] [--window 2G] \
+  [--mode dax|nodax|ublk] [--accel tcg|kvm] [--window 2G] \
   [--memory 1G] [--smp 2] [--disk 20G] [--env K=V] [--force]
 ```
 

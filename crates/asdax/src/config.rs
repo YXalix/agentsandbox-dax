@@ -1,16 +1,9 @@
 //! Paths to the artefacts built by `scripts/`, and to the on-disk state.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Args;
-
-/// Defaults are workspace-relative so that `asdax` works from any directory.
-const PROJECT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-
-fn project_path(rel: &str) -> PathBuf {
-    normalize(Path::new(PROJECT_DIR).join(rel))
-}
 
 fn normalize(path: PathBuf) -> PathBuf {
     let mut normalized = PathBuf::new();
@@ -65,7 +58,6 @@ pub struct Config {
     pub virtiofsd: PathBuf,
     pub kernel: PathBuf,
     pub initrd: PathBuf,
-    pub qemu_img: PathBuf,
     pub ublk: PathBuf,
     pub ublk_cow: PathBuf,
     pub mkfs_erofs: PathBuf,
@@ -81,7 +73,6 @@ impl Config {
             virtiofsd: normalize(artefacts.virtiofsd.clone()),
             kernel: normalize(artefacts.kernel.clone()),
             initrd: normalize(artefacts.initrd.clone()),
-            qemu_img: project_path("build/bin/qemu-img"),
             ublk: normalize(artefacts.ublk.clone()),
             ublk_cow: normalize(artefacts.ublk_cow.clone()),
             mkfs_erofs: normalize(artefacts.mkfs_erofs.clone()),
@@ -97,7 +88,6 @@ impl Config {
             ("virtiofsd", &self.virtiofsd),
             ("guest kernel", &self.kernel),
             ("guest initramfs", &self.initrd),
-            ("qemu-img", &self.qemu_img),
             ("ublk", &self.ublk),
             ("asdax-ublk-cow", &self.ublk_cow),
             ("mkfs.erofs", &self.mkfs_erofs),

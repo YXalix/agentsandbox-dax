@@ -2,7 +2,6 @@
 //! then destroy.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,7 +26,6 @@ use crate::proxy::{self, HttpClient};
 use crate::qemu::{Mode, Root, Vm, VmOptions, diagnose};
 use crate::template::{self, TemplateMeta};
 use crate::ublk;
-use crate::util;
 
 /// envd shipped in the guest initramfs (tools-image/mkinitramfs.sh).
 pub const ENVD_VERSION: &str = "0.6.1";
@@ -152,7 +150,7 @@ impl App {
             end_at: now.saturating_add(time::Duration::try_from(req.timeout)?),
             cpu_count: meta.smp,
             memory_mb: meta.memory_mib,
-            disk_size_mb: disk_size_mb(&self.cfg, &meta),
+            disk_size_mb: meta.disk >> 20,
         };
         info!(
             "sandbox {} ({}) ready on port {port} in {:.2}s",
@@ -226,37 +224,14 @@ impl App {
         envs: &BTreeMap<String, String>,
     ) -> Result<Vm> {
         std::fs::create_dir_all(dir)?;
-        if meta.mode.uses_erofs() {
-            anyhow::ensure!(
-                meta.backing.is_file(),
-                "template '{}' uses the legacy rootfs layout; rebuild it with EROFS",
-                meta.name
-            );
-        }
+        anyhow::ensure!(
+            meta.backing.is_file(),
+            "template '{}' uses the legacy rootfs layout; rebuild it with EROFS",
+            meta.name
+        );
         let mut devices = Vec::new();
         let prepared = async {
             let root = match meta.mode {
-                Mode::Blk => {
-                    let file = dir.join("overlay.qcow2");
-                    let backing =
-                        format!("backing_file={},backing_fmt=raw", meta.backing.display());
-                    util::run(
-                        &self.cfg.qemu_img,
-                        &[
-                            OsStr::new("create"),
-                            OsStr::new("-f"),
-                            OsStr::new("qcow2"),
-                            OsStr::new("-o"),
-                            OsStr::new(&backing),
-                            file.as_os_str(),
-                        ],
-                    )
-                    .await?;
-                    Root::Blk {
-                        file,
-                        format: "qcow2",
-                    }
-                }
                 Mode::Ublk => {
                     let id = meta
                         .rootfs_device
@@ -425,16 +400,6 @@ async fn delete_stale_devices(cfg: &Config, dir: &Path) {
             error!("deleting stale ublk device {id}: {error:#}");
         }
     }
-}
-
-/// Free space the sandbox's writes can use.
-fn disk_size_mb(_cfg: &Config, meta: &TemplateMeta) -> u64 {
-    if meta.mode == Mode::Blk {
-        return std::fs::metadata(&meta.backing)
-            .map(|disk| disk.len() >> 20)
-            .unwrap_or(0);
-    }
-    meta.disk >> 20
 }
 
 /// Kill VMs left behind by a previous asdax and drop their directories.

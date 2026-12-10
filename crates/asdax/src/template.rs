@@ -5,7 +5,6 @@
 //!   `snapshot.vmstate`  guest state with PID 1 waiting on the gate
 //!   `rootfs/`           docker export (when built with `--image`)
 //!   `rootfs.erofs`      read-only lower of ublk and virtiofs templates
-//!   `rootfs.ext4`       base image of a legacy blk template
 //!   `memory.raw`        template RAM, shared through per-sandbox COW devices
 
 use std::collections::BTreeMap;
@@ -45,7 +44,7 @@ pub struct TemplateMeta {
     pub accel: Accel,
     /// Guest CPU model; part of the snapshot's device state.
     pub cpu: String,
-    /// Read-only EROFS lower, or the legacy ext4 image for blk.
+    /// Read-only EROFS lower.
     pub backing: PathBuf,
     /// Shared direct-I/O EROFS device in ublk mode.
     #[serde(default)]
@@ -172,7 +171,7 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     }
     anyhow::ensure!(
         args.mode != Mode::Nodax || args.accel != Accel::Tcg,
-        "nodax is not supported with TCG; use --mode blk for a TCG control, or --accel kvm for nodax"
+        "nodax is not supported with TCG; use --accel kvm for nodax"
     );
     Ok(())
 }
@@ -251,21 +250,13 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         None => warn!("no /init, /sbin/init, /bin/init or /bin/sh in the rootfs"),
     }
 
-    let backing = if args.mode == Mode::Blk {
-        let disk = dir.join("rootfs.ext4");
-        std::fs::File::create(&disk)?.set_len(args.disk)?;
-        ublk::make_ext4(&disk, Some(&rootfs)).await?;
-        disk
-    } else {
-        let image = dir.join("rootfs.erofs");
-        util::run(&cfg.mkfs_erofs, &[image.as_os_str(), rootfs.as_os_str()]).await?;
-        if !args.mode.uses_ublk() {
-            let lower = dir.join("lower");
-            std::fs::create_dir_all(&lower)?;
-            mount_erofs(&image, &lower).await?;
-        }
-        image
-    };
+    let backing = dir.join("rootfs.erofs");
+    util::run(&cfg.mkfs_erofs, &[backing.as_os_str(), rootfs.as_os_str()]).await?;
+    if !args.mode.uses_ublk() {
+        let lower = dir.join("lower");
+        std::fs::create_dir_all(&lower)?;
+        mount_erofs(&backing, &lower).await?;
+    }
     info!(
         "rootfs ready in {:.1}s ({} mode)",
         started.elapsed().as_secs_f64(),
@@ -284,10 +275,6 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     let built = async {
         let mut devices = Vec::new();
         let root = match meta.mode {
-            Mode::Blk => Root::Blk {
-                file: meta.backing.clone(),
-                format: "raw",
-            },
             Mode::Ublk => {
                 let (upper, device) = ublk::create_upper(cfg, &scratch, meta.disk).await?;
                 devices.push(device);
