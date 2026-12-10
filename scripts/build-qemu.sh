@@ -48,5 +48,10 @@ if [ ! -f "$OUT/build.ninja" ]; then
 fi
 
 ninja -C "$OUT" -j"$JOBS" qemu-system-aarch64 qemu-img
+if [ ! -f "$OUT/compile_commands.json" ]; then
+    ninja -C "$OUT" -t compdb > "$OUT/compile_commands.json"
+fi
 \cp -f "$OUT/qemu-system-aarch64" "$OUT/qemu-img" "$ROOT/build/bin/" </dev/null
+\cp -f "$OUT/compile_commands.json" "$SRC/compile_commands.json" </dev/null
 echo "installed $ROOT/build/bin/qemu-system-aarch64, qemu-img"
+echo "installed $SRC/compile_commands.json"

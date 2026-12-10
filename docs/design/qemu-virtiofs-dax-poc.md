@@ -40,7 +40,7 @@ virtiofsd 的 vhost-user DMA 要求共享 guest RAM，不能使用 `MAP_PRIVATE`
 
 两种沙箱恢复都设置 `x-ignore-shared`，因此不重复接收整份 RAM。
 
-COW target 复用 AgentENV 的 ublk 控制、队列、io_uring 和 buffer 实现，raw COW 算法来自同项目历史 `BasicCowTarget`，位于 `crates/asdax-ublk`。构建要求存在相邻目录 `/root/github/AgentENV/storage`，可通过修改 `crates/asdax-ublk/Cargo.toml` 的相对路径适配其他 checkout 位置。
+COW target 复用 AgentENV 的 ublk 控制、队列、io_uring 和 buffer 实现，raw COW 算法来自同项目历史 `BasicCowTarget`，位于 `crates/asdax-ublk`。所需实现已内置于 `crates/storage-util` 和 `crates/uvm-ublk`，来源为 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`；ublk crate 只保留 COW 所需核心模块，不引入 OverlayBD，构建不依赖其他 checkout。
 
 ## 3. direct-I/O 边界
 

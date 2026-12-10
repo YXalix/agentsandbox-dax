@@ -1,0 +1,194 @@
+# agentsandbox-dax
+
+`agentsandbox-dax` 是一个用于验证沙箱内存与文件页共享收益的独立 Rust 项目。它使用 QEMU、ublk、EROFS、overlayfs 和 virtiofs DAX，提供兼容 E2B SDK 2.46.0 的沙箱创建、命令执行和销毁接口，命令行工具名为 `asdax`。
+
+当前目标是验证：多个沙箱从同一个模板恢复时，virtiofs DAX 能否通过共享宿主机 page cache，减少各 guest 重复保存 rootfs、可执行文件和动态库页面所产生的内存开销。
+
+详细设计见 [QEMU + ublk COW + EROFS/overlayfs 沙箱](docs/design/qemu-virtiofs-dax-poc.md)。
+
+## 工作模式
+
+| 模式 | rootfs lower | 模板内存 | 用途 |
+| --- | --- | --- | --- |
+| `ublk` | 同模板共享的 direct-I/O ublk EROFS 设备 | 共享 buffered ublk，各 QEMU 使用 `MAP_PRIVATE` | 纯块设备对照组 |
+| `dax` | 宿主机只读 EROFS，经 virtiofs DAX 暴露给 guest | 每沙箱 direct-I/O ublk COW，QEMU 共享映射 | 验证宿主机文件 page cache 跨 guest 共享 |
+| `nodax` | 与 `dax` 相同，但不启用 DAX | 与 `dax` 相同 | virtiofs 无 DAX 对照组；仅支持 KVM |
+
+三种模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后 upper 被删除。
+
+纯 `ublk` 已经会共享模板内存设备的宿主机 page cache。`dax` 的主要增量收益是 rootfs 文件页共享，不能把两种模式的全部内存差异都解释为 virtiofsd 的收益。
+
+## 当前能力与限制
+
+- 支持从 Docker 镜像或已有 rootfs 目录构建模板。
+- 模板由 `memory.raw`、`snapshot.vmstate` 和 `rootfs.erofs` 组成，恢复快照时不重复传输整份 RAM。
+- 支持 E2B SDK 创建、列表、查询、命令与文件接口、超时、kill，以及 envd 反向代理。
+- 仅支持 continuous 生命周期，尚未实现 pause/resume 和暂停后的持久化。
+- 当前构建目标为 aarch64；TCG 可做功能验证，性能测试需要 `/dev/kvm` 和 `--accel kvm`，且模板必须按实际加速器重新构建。
+- `nodax + TCG` 会在模板构建时直接报错。
+- envd 使用 `-isnotfc` 启动，不使用 Firecracker MMDS，同时不启用 AgentENV 的内存限制、OOM watcher 和 CPU manager。
+- OSWorld 等大型桌面镜像需要先验证镜像 init、桌面和输入环境；小型 BusyBox 镜像不能证明这些镜像已经兼容。
+
+## 环境要求
+
+- Linux aarch64，root 权限。
+- 支持 edition 2024 的 Rust 工具链和 Cargo。
+- 宿主机加载 `ublk_drv`，支持 EROFS 挂载，并安装系统 `ublk` 工具，默认路径为 `/usr/local/sbin/ublk`。
+- 构建 QEMU、内核和 initramfs 所需的基础编译工具。
+- 使用 `--image` 构建模板时需要可用的 Docker；使用 `--rootfs` 时不需要。
+- Rust 构建所需的源码均在本仓库内，不依赖相邻目录。`crates/storage-util` 和 `crates/uvm-ublk` 内置自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`，仅保留 COW 所需模块；MIT 许可证随各 crate 附带。
+
+## 构建
+
+```bash
+make artifacts
+make release
+```
+
+主要产物：
+
+```text
+target/release/asdax
+build/bin/asdax-ublk-cow
+build/bin/qemu-system-aarch64
+build/bin/virtiofsd
+build/bin/mkfs.erofs
+build/kernel/Image
+build/initramfs.cpio.gz
+```
+
+QEMU 和内核构建脚本还会为 clangd 生成编译数据库，并复制到各自的源码根目录：
+
+```text
+build/qemu-11.1.4/compile_commands.json
+build/linux-7.3.8/compile_commands.json
+```
+
+修改构建配置后重新运行对应脚本即可刷新。文件名采用 clangd 标准的 `compile_commands.json`（复数）。
+
+常用检查：
+
+```bash
+make check-workspace
+make test-workspace
+make fmt-check
+```
+
+## 快速开始
+
+### 1. 构建 BusyBox 测试模板
+
+```bash
+dev/mk-testroot.sh
+
+target/release/asdax template build \
+  --rootfs build/testroot --name test-ublk \
+  --mode ublk --memory 1G --smp 2 --disk 1G
+
+target/release/asdax template build \
+  --rootfs build/testroot --name test-dax \
+  --mode dax --window 2G --memory 1G --smp 2 --disk 1G
+
+target/release/asdax template list
+```
+
+以上默认使用 TCG。到 KVM 机器上测试时添加 `--accel kvm`，不要复用 TCG 模板快照。
+
+从 Docker 镜像构建时，把 `--rootfs build/testroot` 替换为例如 `--image alpine:3.20`。
+
+### 2. 启动服务
+
+```bash
+target/release/asdax serve \
+  --listen 127.0.0.1:8000 \
+  --port-range 22000-22100
+```
+
+### 3. 运行 SDK 冒烟测试
+
+在另一个终端执行：
+
+```bash
+ASDAX_API_URL=http://127.0.0.1:8000 \
+  uv run --with e2b==2.46.0 python3 dev/sdk-smoke.py test-ublk
+
+ASDAX_API_URL=http://127.0.0.1:8000 \
+  uv run --with e2b==2.46.0 python3 dev/sdk-smoke.py test-dax
+```
+
+测试覆盖创建、前后台命令、文件读写、列表分页、TTL、kill 和资源清理。
+
+## 模板和运行状态
+
+默认状态目录为 `build/state/`：
+
+```text
+build/state/templates/<name>/
+  meta.json
+  memory.raw
+  snapshot.vmstate
+  rootfs.erofs
+  lower/                 # dax/nodax 的宿主机 EROFS 挂载点
+
+build/state/sandboxes/<id>/
+  memory-cow.raw         # dax/nodax 的稀疏私有内存 upper
+  upper.ext4
+  qemu.log
+  vfsd.log
+  console.log
+  qmp.sock
+```
+
+可通过全局参数或对应 `ASDAX_*` 环境变量覆盖 QEMU、virtiofsd、内核、initramfs、ublk 和状态目录路径，详见：
+
+```bash
+target/release/asdax --help
+target/release/asdax template build --help
+```
+
+## OSWorld 内存对比实验
+
+配套轨迹回放项目位于：
+
+```text
+/root/openEuler/agent-workload-benchmark-suite
+```
+
+其中 `artifacts/osworld/traces/` 已包含 ARM64/x86 各 18 条轨迹，`image-map.json` 默认把全部轨迹绑定到同一个 `osworld` 模板。测试时应从同一个 OSWorld Docker 镜像分别构建 `osworld-ublk` 和 `osworld-dax`，再生成两份对应的 image map。
+
+建议使用 suite 的 `developer bench --mode continuous`：它先把 N 个沙箱全部就位，再进入固定测量窗口，避免不同轨迹陆续结束导致实际并发数变化。基本形式为：
+
+```bash
+python -m benchmark.agent_replay.runner developer bench \
+  --api-url http://127.0.0.1:8000 \
+  --mode continuous \
+  --base-count 4 --ratios 1 \
+  --trajectory-dir artifacts/osworld/traces \
+  --image-map /tmp/osworld-dax-map.json \
+  --prewarm-concurrency 2 \
+  --warmup 60s --duration 10m \
+  --sandbox-metrics --metrics-interval-sec 2 \
+  --no-observability-per-vm \
+  --output-dir benchmark/agent_replay/report/runs/osworld-dax-n4
+```
+
+对 `ublk` 使用相同参数和独立输出目录，建议测试 `N=1,2,4,8`，每组至少重复三次并交替执行顺序。不要在测量时使用 `--drop-caches-every`。
+
+主要比较固定窗口内的：
+
+- `MemTotal - MemFree`：包含 page cache 的宿主机实际占用；
+- `MemTotal - MemAvailable`：不可直接回收部分的近似值；
+- guest `mem_used/mem_cache`；
+- 随 N 增长的每沙箱边际内存，而不只是单个峰值。
+
+当前 suite 的 per-VM 监控只识别 Firecracker，因此上面的最小流程使用 `--no-observability-per-vm`。若要分析 QEMU/virtiofsd PSS 和共享页，需要先扩展 `benchmark/agent_replay/observability/spotbox_monitor.py`，从 `build/state/sandboxes/<id>/` 的 PID 文件采集 QEMU、virtiofsd 和 ublk COW 进程。
+
+不要仅凭 QEMU RSS 或宿主机 `Cached` 判断收益：共享页会重复计入各 QEMU 的 RSS，而 DAX 将缓存移到宿主机后，宿主机 `Cached` 反而可能升高。
+
+## 开发工具
+
+- `dev/sdk-smoke.py`：E2B SDK 端到端冒烟。
+- `dev/dax-smoke.sh`：不经过服务的 virtiofs DAX/nodax 启动验证。
+- `dev/overlay-smoke.sh`：overlay 与写隔离验证。
+- `dev/tcg-debug/`：TCG 问题诊断工具。
+- `plans/handoffs/`：历史调查和交接记录，其中旧 `blk` 名称对应当前 `ublk` 模式，命令应以本 README 和当前 `--help` 为准。

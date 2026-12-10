@@ -16,12 +16,12 @@ dashmap = "6"
 futures-util = "0.3"
 io-uring = "0.7.9"
 libc = "0.2"
-storage-util = { path = "../../../AgentENV/storage/util", features = ["io-uring"] }
+storage-util = { path = "../storage-util", features = ["io-uring"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-log = "0.2"
 ublk-sys = { package = "libublk-rs-sys", git = "https://github.com/ublk-org/libublk-rs.git", rev = "c6a3e06" }
-uvm-ublk = { path = "../../../AgentENV/storage/ublk" }
+uvm-ublk = { path = "../uvm-ublk" }
 
 [dev-dependencies]
 rand = "0.10"

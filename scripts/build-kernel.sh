@@ -30,4 +30,8 @@ mkdir -p "$OUT"
 cp "$ROOT/kernel/aarch64-dax.config" "$OUT/.config"
 make -C "$SRC" O="$OUT" ARCH=arm64 olddefconfig
 make -C "$SRC" O="$OUT" ARCH=arm64 -j"$JOBS" Image
+make -C "$SRC" O="$OUT" ARCH=arm64 -j"$JOBS" compile_commands.json
 cp "$OUT/arch/arm64/boot/Image" "$ROOT/build/kernel/Image"
+cp "$OUT/compile_commands.json" "$SRC/compile_commands.json"
+echo "installed $ROOT/build/kernel/Image"
+echo "installed $SRC/compile_commands.json"
