@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUSYBOX="${BUSYBOX:-$ROOT/build/dl/busybox/busybox}"
-ENVD="${ENVD:-/root/openEuler/ublkd/tproproxy/devkit/artifacts/v0.1.0/tt-artifacts-aarch64/envd}"
+ENVD="${ENVD:-$ROOT/build/bin/envd}"
 
 [ -x "$BUSYBOX" ] || { echo "busybox not found at $BUSYBOX (run scripts/fetch-busybox.sh)" >&2; exit 1; }
 [ -x "$ENVD" ] || { echo "envd not found at $ENVD" >&2; exit 1; }

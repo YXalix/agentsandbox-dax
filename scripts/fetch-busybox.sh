@@ -4,7 +4,7 @@
 # digest; the layer's content digest is verified.
 set -euo pipefail
 
-IMAGE_DIGEST="${BUSYBOX_IMAGE_DIGEST:-sha256:a4b7bbbb14a7e50bec3f6cbc4e256c0c9b6792a7ae7062637bdfc25793817d4ff}"
+IMAGE_DIGEST="${BUSYBOX_IMAGE_DIGEST:-sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build/dl/busybox/busybox"
 

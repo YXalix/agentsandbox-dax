@@ -2,10 +2,13 @@ SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := build
 
-.PHONY: build busybox
+.PHONY: build busybox envd
 
-build: busybox
+build: busybox envd
 	./mkinitramfs.sh
 
 busybox:
 	../scripts/fetch-busybox.sh
+
+envd:
+	../scripts/build-envd.sh
