@@ -1,5 +1,6 @@
 //! QEMU and virtiofsd command lines and process life cycle.
 
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep};
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::qmp::Qmp;
@@ -85,6 +87,7 @@ fn qemu_args(
     cfg: &Config,
     meta: &TemplateMeta,
     dir: &Path,
+    runtime_dir: &Path,
     port: u16,
     root: &Root,
     memory: &Path,
@@ -93,8 +96,8 @@ fn qemu_args(
     let private_memory = incoming && meta.mode.uses_private_memory();
     let mut args = base_args(meta, memory, private_memory);
     let mut append = "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp".to_string();
-    extend_root_args(&mut args, &mut append, meta, dir, root);
-    extend_common_args(&mut args, cfg, dir, port, append);
+    extend_root_args(&mut args, &mut append, meta, runtime_dir, root);
+    extend_common_args(&mut args, cfg, dir, runtime_dir, port, append);
     if incoming {
         args.extend(["-incoming".into(), "defer".into()]);
     }
@@ -133,7 +136,7 @@ fn extend_root_args(
     args: &mut Vec<String>,
     append: &mut String,
     meta: &TemplateMeta,
-    dir: &Path,
+    runtime_dir: &Path,
     root: &Root,
 ) {
     match root {
@@ -144,7 +147,10 @@ fn extend_root_args(
             }
             args.extend([
                 "-chardev".into(),
-                format!("socket,id=char0,path={}", dir.join("vfsd.sock").display()),
+                format!(
+                    "socket,id=char0,path={}",
+                    runtime_dir.join("vfsd.sock").display()
+                ),
                 "-device".into(),
                 match meta.mode {
                     Mode::Dax => format!(
@@ -184,7 +190,14 @@ fn extend_root_args(
     }
 }
 
-fn extend_common_args(args: &mut Vec<String>, cfg: &Config, dir: &Path, port: u16, append: String) {
+fn extend_common_args(
+    args: &mut Vec<String>,
+    cfg: &Config,
+    dir: &Path,
+    runtime_dir: &Path,
+    port: u16,
+    append: String,
+) {
     args.extend([
         "-kernel".into(),
         cfg.kernel.display().to_string(),
@@ -204,10 +217,13 @@ fn extend_common_args(args: &mut Vec<String>, cfg: &Config, dir: &Path, port: u1
         "-serial".into(),
         format!(
             "unix:{},server=on,wait=off",
-            dir.join("gate.sock").display()
+            runtime_dir.join("gate.sock").display()
         ),
         "-qmp".into(),
-        format!("unix:{},server=on,wait=off", dir.join("qmp.sock").display()),
+        format!(
+            "unix:{},server=on,wait=off",
+            runtime_dir.join("qmp.sock").display()
+        ),
         "-display".into(),
         "none".into(),
         "-monitor".into(),
@@ -224,12 +240,49 @@ pub struct VmOptions<'a> {
     pub incoming: bool,
 }
 
+struct RuntimeDir {
+    path: PathBuf,
+}
+
+impl RuntimeDir {
+    fn create(cfg: &Config, state_dir: &Path) -> Result<Self> {
+        let path = cfg.runtime_dir.join(Uuid::new_v4().simple().to_string());
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&path)?;
+        let runtime = Self { path };
+        let link = state_dir.join("runtime");
+        let _ = std::fs::remove_file(&link);
+        symlink(&runtime.path, &link)?;
+        Ok(runtime)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for RuntimeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+pub fn remove_stale_runtime_dir(cfg: &Config, state_dir: &Path) {
+    let Ok(path) = std::fs::read_link(state_dir.join("runtime")) else {
+        return;
+    };
+    if path.starts_with(&cfg.runtime_dir) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
 /// A running VM together with its virtiofsd, if any.
 pub struct Vm {
     pub qemu: Child,
     pub virtiofsd: Option<Child>,
     devices: Vec<ublk::Device>,
-    dir: PathBuf,
+    runtime_dir: RuntimeDir,
     qmp: Qmp,
 }
 
@@ -249,8 +302,9 @@ impl Vm {
             incoming,
         } = options;
         std::fs::create_dir_all(dir)?;
+        let runtime_dir = RuntimeDir::create(cfg, dir)?;
 
-        let vfsd_sock = dir.join("vfsd.sock");
+        let vfsd_sock = runtime_dir.join("vfsd.sock");
         let mut virtiofsd = None;
         if let Root::VirtioFs { shared, .. } = root {
             let _ = std::fs::remove_file(&vfsd_sock);
@@ -275,7 +329,16 @@ impl Vm {
         }
 
         let mut command = Command::new(&cfg.qemu);
-        command.args(qemu_args(cfg, meta, dir, port, root, memory, incoming));
+        command.args(qemu_args(
+            cfg,
+            meta,
+            dir,
+            &runtime_dir.path,
+            port,
+            root,
+            memory,
+            incoming,
+        ));
         let mut qemu = match util::spawn(command, &dir.join("qemu.log")) {
             Ok(qemu) => qemu,
             Err(error) => {
@@ -286,7 +349,7 @@ impl Vm {
                 return Err(error);
             }
         };
-        let qmp_sock = dir.join("qmp.sock");
+        let qmp_sock = runtime_dir.join("qmp.sock");
         let ready = async {
             util::wait_file(&qmp_sock, &mut qemu, "qmp socket").await?;
             Qmp::connect(&qmp_sock).await
@@ -308,7 +371,7 @@ impl Vm {
             qemu,
             virtiofsd,
             devices,
-            dir: dir.to_path_buf(),
+            runtime_dir,
             qmp,
         })
     }
@@ -338,7 +401,7 @@ impl Vm {
         self.wait_migration("migrate-incoming").await?;
         // The source was stopped, so the destination comes up paused.
         self.qmp.execute("cont", json!({})).await?;
-        let mut gate = UnixStream::connect(self.dir.join("gate.sock")).await?;
+        let mut gate = UnixStream::connect(self.runtime_dir.join("gate.sock")).await?;
         gate.write_all(b"go\n").await?;
         Ok(())
     }
@@ -434,6 +497,7 @@ mod tests {
             ublk_cow: "/build/asdax-ublk-cow".into(),
             mkfs_erofs: "/build/mkfs.erofs".into(),
             state_dir: "/state".into(),
+            runtime_dir: "/run".into(),
             ports: (20_000, 40_000),
         }
     }
@@ -461,6 +525,7 @@ mod tests {
             &config(),
             &dax_meta(),
             Path::new("/state/vm"),
+            Path::new("/run/vm"),
             20_000,
             &Root::VirtioFs {
                 shared: "/state/lower".into(),
@@ -486,7 +551,7 @@ mod tests {
             "-machine".into(),
             "memory-backend=mem".into(),
             "-chardev".into(),
-            "socket,id=char0,path=/state/vm/vfsd.sock".into(),
+            "socket,id=char0,path=/run/vm/vfsd.sock".into(),
             "-device".into(),
             "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr=0x2,cache-size=2147483648".into(),
             "-drive".into(),
@@ -506,9 +571,9 @@ mod tests {
             "-serial".into(),
             "file:/state/vm/console.log".into(),
             "-serial".into(),
-            "unix:/state/vm/gate.sock,server=on,wait=off".into(),
+            "unix:/run/vm/gate.sock,server=on,wait=off".into(),
             "-qmp".into(),
-            "unix:/state/vm/qmp.sock,server=on,wait=off".into(),
+            "unix:/run/vm/qmp.sock,server=on,wait=off".into(),
             "-display".into(),
             "none".into(),
             "-monitor".into(),
@@ -518,5 +583,39 @@ mod tests {
             "defer".into(),
         ];
         assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn runtime_dir_is_removed_on_drop() {
+        let root = std::env::temp_dir().join(format!("asdax-runtime-test-{}", Uuid::new_v4()));
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut cfg = config();
+        cfg.runtime_dir = root.join("run");
+        let path = {
+            let runtime = RuntimeDir::create(&cfg, &state_dir).unwrap();
+            assert_eq!(
+                std::fs::read_link(state_dir.join("runtime")).unwrap(),
+                runtime.path
+            );
+            runtime.path.clone()
+        };
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_runtime_dir_is_removed_through_state_link() {
+        let root = std::env::temp_dir().join(format!("asdax-runtime-test-{}", Uuid::new_v4()));
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut cfg = config();
+        cfg.runtime_dir = root.join("run");
+        let runtime = RuntimeDir::create(&cfg, &state_dir).unwrap();
+        let path = runtime.path.clone();
+        std::mem::forget(runtime);
+        remove_stale_runtime_dir(&cfg, &state_dir);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

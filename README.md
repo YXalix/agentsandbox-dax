@@ -138,8 +138,10 @@ build/state/sandboxes/<id>/
   qemu.log
   vfsd.log
   console.log
-  qmp.sock
+  runtime -> /tmp/asdax/<uuid>
 ```
+
+`qmp.sock`、`gate.sock` 和 `vfsd.sock` 位于 `runtime` 指向的短路径，不使用沙箱状态目录，因此 checkout 路径超过 Unix socket 的 `SUN_LEN` 限制也能启动。运行目录随 VM 销毁自动删除，服务重启时也会通过 `runtime` 链接清理陈旧目录。可用 `ASDAX_RUNTIME_DIR` 或全局 `--runtime-dir` 修改位置。
 
 可通过全局参数或对应 `ASDAX_*` 环境变量覆盖 QEMU、virtiofsd、内核、initramfs、ublk 和状态目录路径，详见：
 

@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::Config;
 use crate::overlay;
 use crate::proxy::{self, HttpClient};
-use crate::qemu::{Mode, Root, Vm, VmOptions, diagnose};
+use crate::qemu::{Mode, Root, Vm, VmOptions, diagnose, remove_stale_runtime_dir};
 use crate::template::{self, TemplateMeta};
 use crate::ublk;
 
@@ -426,6 +426,7 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
     }
     std::thread::sleep(Duration::from_millis(200));
     for dir in entries {
+        remove_stale_runtime_dir(cfg, &dir);
         delete_stale_devices(cfg, &dir).await;
         let _ = overlay::umount(&dir.join("merged"));
         let _ = std::fs::remove_dir_all(&dir);

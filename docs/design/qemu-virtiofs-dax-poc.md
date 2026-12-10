@@ -67,8 +67,11 @@ build/state/sandboxes/<id>/
   memory-ublk.id/.log/.pid
   upper.ext4            私有可写文件系统
   upper-ublk.id
-  console.log qemu.log vfsd.log qmp.sock gate.sock
+  console.log qemu.log vfsd.log
+  runtime -> /tmp/asdax/<uuid>  # qmp.sock、gate.sock、vfsd.sock 的实际目录
 ```
+
+socket 使用 `/tmp/asdax` 下的短路径，避免长 checkout 触发 `SUN_LEN`；可用 `ASDAX_RUNTIME_DIR` 覆盖。运行目录随 VM 销毁删除，服务重启时按 `runtime` 链接清理遗留目录。
 
 纯 ublk 的共享 EROFS/内存设备和 virtiofs 的模板 EROFS 挂载在模板重建时释放。沙箱 QEMU、virtiofsd、内存 COW（如有）和 upper 设备按逆序销毁；服务重启会按沙箱目录中的设备 ID 清理遗留对象。
 

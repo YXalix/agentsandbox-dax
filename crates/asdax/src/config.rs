@@ -50,6 +50,13 @@ pub struct Artefacts {
     #[arg(long, global = true, env = "ASDAX_STATE_DIR",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/state"))]
     pub state_dir: PathBuf,
+    #[arg(
+        long,
+        global = true,
+        env = "ASDAX_RUNTIME_DIR",
+        default_value = "/tmp/asdax"
+    )]
+    pub runtime_dir: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +69,7 @@ pub struct Config {
     pub ublk_cow: PathBuf,
     pub mkfs_erofs: PathBuf,
     pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
     /// Range of host ports for the per-sandbox envd forwards.
     pub ports: (u16, u16),
 }
@@ -77,6 +85,7 @@ impl Config {
             ublk_cow: normalize(artefacts.ublk_cow.clone()),
             mkfs_erofs: normalize(artefacts.mkfs_erofs.clone()),
             state_dir: normalize(artefacts.state_dir.clone()),
+            runtime_dir: normalize(artefacts.runtime_dir.clone()),
             ports: (20000, 40000),
         })
     }
