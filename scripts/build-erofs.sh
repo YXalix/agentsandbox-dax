@@ -12,8 +12,36 @@ ARCHIVE="$ROOT/build/dl/erofs-utils-$VERSION.tar.gz"
 SRC="$ROOT/build/erofs-utils-$VERSION"
 OUT="$ROOT/build/erofs-utils-$VERSION-build"
 PREFIX="$ROOT/build/erofs-utils-install"
+LIBTOOL_VERSION=2.4.7
+LIBTOOL_SHA256=4f7f217f057ce655ff22559ad221a0fd8ef84ad1fc5fcb6990cecc333aa1635d
+LIBTOOL_ARCHIVE="$ROOT/build/dl/libtool-$LIBTOOL_VERSION.tar.xz"
+LIBTOOL_SRC="$ROOT/build/libtool-$LIBTOOL_VERSION"
+LIBTOOL_OUT="$ROOT/build/libtool-$LIBTOOL_VERSION-build"
+LIBTOOL_PREFIX="$ROOT/build/libtool-install"
 
 mkdir -p "$ROOT/build/dl" "$ROOT/build/bin"
+if [ ! -f "$LIBTOOL_ARCHIVE" ]; then
+    curl -fsSL --retry 3 -o "$LIBTOOL_ARCHIVE.download" \
+        "https://ftp.gnu.org/gnu/libtool/libtool-$LIBTOOL_VERSION.tar.xz"
+    mv "$LIBTOOL_ARCHIVE.download" "$LIBTOOL_ARCHIVE"
+fi
+echo "$LIBTOOL_SHA256  $LIBTOOL_ARCHIVE" | sha256sum -c -
+if [ ! -x "$LIBTOOL_PREFIX/bin/libtoolize" ]; then
+    if [ ! -f "$LIBTOOL_SRC/configure" ]; then
+        rm -rf "$LIBTOOL_SRC"
+        mkdir -p "$LIBTOOL_SRC"
+        tar -xJf "$LIBTOOL_ARCHIVE" -C "$LIBTOOL_SRC" --strip-components=1
+    fi
+    mkdir -p "$LIBTOOL_OUT"
+    if [ ! -f "$LIBTOOL_OUT/Makefile" ]; then
+        (cd "$LIBTOOL_OUT" && "$LIBTOOL_SRC/configure" --prefix="$LIBTOOL_PREFIX")
+    fi
+    make -C "$LIBTOOL_OUT" -j"$JOBS"
+    make -C "$LIBTOOL_OUT" install
+fi
+export PATH="$LIBTOOL_PREFIX/bin:$PATH"
+export ACLOCAL_PATH="$LIBTOOL_PREFIX/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
+
 if [ ! -f "$ARCHIVE" ]; then
     curl -fsSL -o "$ARCHIVE.download" "$URL"
     mv "$ARCHIVE.download" "$ARCHIVE"
@@ -27,7 +55,7 @@ if [ ! -f "$SRC/autogen.sh" ]; then
 fi
 
 if [ ! -f "$SRC/configure" ]; then
-    (cd "$SRC" && ./autogen.sh)
+    (cd "$SRC" && libtoolize --copy && ./autogen.sh)
 fi
 mkdir -p "$OUT"
 cd "$OUT"

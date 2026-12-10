@@ -34,7 +34,7 @@
 - Linux aarch64，root 权限。
 - 支持 edition 2024 的 Rust 工具链和 Cargo。
 - 宿主机加载 `ublk_drv`，支持 EROFS 挂载，并安装系统 `ublk` 工具，默认路径为 `/usr/local/sbin/ublk`。
-- 构建 QEMU、内核和 initramfs 所需的基础编译工具。
+- 构建 QEMU、内核和 initramfs 所需的基础编译工具；EROFS 引导需要 Autoconf、Automake 和 pkg-config，libtool 会由构建脚本在项目内自动构建。
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
 - 使用 `--image` 构建模板时需要可用的 Docker；使用 `--rootfs` 时不需要。
 - Rust 构建所需的源码均在本仓库内，不依赖相邻目录。`crates/storage-util` 和 `crates/uvm-ublk` 内置自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`，仅保留 COW 所需模块；MIT 许可证随各 crate 附带。
