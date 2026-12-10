@@ -54,8 +54,14 @@ if [ ! -f "$SRC/autogen.sh" ]; then
     tar -xzf "$ARCHIVE" -C "$SRC" --strip-components=1
 fi
 
-if [ ! -f "$SRC/configure" ]; then
-    (cd "$SRC" && libtoolize --copy && ./autogen.sh)
+if [ ! -f "$SRC/configure" ] || \
+    [ ! -f "$SRC/config/compile" ] || \
+    [ ! -f "$SRC/config/ar-lib" ] || \
+    [ ! -f "$SRC/config/missing" ] || \
+    [ ! -f "$SRC/config/install-sh" ] || \
+    [ ! -f "$SRC/config/config.guess" ] || \
+    [ ! -f "$SRC/config/config.sub" ]; then
+    (cd "$SRC" && libtoolize --copy --force && ./autogen.sh)
 fi
 mkdir -p "$OUT"
 cd "$OUT"
