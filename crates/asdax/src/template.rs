@@ -631,9 +631,13 @@ fn users(dir: &Path, meta: &TemplateMeta) -> Vec<(u32, String)> {
         .flatten()
         .map(ublk::device_path)
         .collect();
-    // A pmem sandbox's QEMU names the shared image on its command line as
-    // the mem-path of the pmem backend.
-    devices.push(meta.backing.clone());
+    // A pmem sandbox's QEMU names the shared image as the mem-path of its
+    // pmem backend.  Only there: in ublk mode the template's own loop
+    // daemon holds the backing until release_shared tears it down, and in
+    // dax/nodax the sandboxes only see the mounted lower.
+    if meta.mode == Mode::Pmem {
+        devices.push(meta.backing.clone());
+    }
     let mut users = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = entry
@@ -758,7 +762,7 @@ mod tests {
     struct Running(std::process::Child);
 
     impl Running {
-        fn spawn(flag: &str, path: &Path) -> Self {
+        fn spawn(flag: &str, path: impl AsRef<std::ffi::OsStr>) -> Self {
             let child = std::process::Command::new("sh")
                 .args(["-c", "read never", flag])
                 .arg(path)
@@ -805,6 +809,40 @@ mod tests {
         args.iter()
             .flat_map(|arg| [arg.as_bytes(), &[0]].concat())
             .collect()
+    }
+
+    /// The backing image only counts as a user hint for pmem templates: in
+    /// ublk mode the template's own loop daemon holds it until
+    /// release_shared tears it down, and it must not block deletion.
+    #[test]
+    fn counts_the_backing_image_as_a_user_only_for_pmem() {
+        let root = temp_root("pmem-users").canonicalize().unwrap();
+        let dir = root.join("base");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut meta = meta();
+        meta.mode = Mode::Pmem;
+        meta.backing = dir.join("rootfs.erofs");
+        let image = dir.join("rootfs.erofs").display().to_string();
+
+        // A pmem sandbox's QEMU maps the image as its pmem backend; the
+        // template itself holds nothing of the sort.
+        let sandbox = Running::spawn(
+            "-object",
+            &format!("memory-backend-file,id=pmem,size=8192,mem-path={image},share=on,readonly=on"),
+        );
+        assert_eq!(users(&dir, &meta).len(), 1);
+        drop(sandbox);
+
+        // In ublk mode only the shared devices count: the template's own
+        // loop daemon legitimately holds the backing until release_shared
+        // tears it down, so it must not block deletion.
+        meta.mode = Mode::Ublk;
+        let daemon = Running::spawn("-f", &image);
+        assert_eq!(users(&dir, &meta), vec![]);
+
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
