@@ -1,0 +1,127 @@
+From: Zi Yan <ziy@nvidia.com>
+Subject: [PATCH 2/2] mm/truncate: unmap DAX entries before invalidating them
+
+invalidate_inode_pages2_range() invalidates the clean DAX entries in the
+range through dax_invalidate_mapping_entry_sync() and only unmaps the range
+afterwards.  Dropping the last association of an entry releases its folio by
+dissolving the folio into order-0 ones.  If the entry is still mapped,
+
+1. dax_folio_put() warns;
+2. if the folio order is PMD, folio_remove_rmap_pmd() during the unmap
+   afterwards operates on an order-0 folio (the original head page) and
+   corrupts the original first tail page metadata.
+
+To fix it, unmap DAX ranges before invalidating them, as the page cache path
+does for mapped folios.  In __dax_invalidate_entry(), when invalidating, skip
+an entry if the code is dropping its last association but its folio still has
+outstanding references.  -EBUSY is returned for the skipped entries.  The
+unmap before invalidation works because any remap of the folio between the
+unmap and invalidation will bump the folio refcount.
+
+This is hit at every FUSE DAX open: fuse_open() calls
+invalidate_inode_pages2() when FOPEN_KEEP_CACHE is not set, which invalidates
+DAX entries that backing_file_open() has just mapped executable.  The guest
+then logs:
+
+  WARNING: fs/dax.c:452 at dax_disassociate_entry+0x78/0x98
+  __dax_invalidate_entry
+  dax_invalidate_mapping_entry_sync
+  invalidate_inode_pages2_range
+  invalidate_inode_pages2
+  fuse_open
+
+Fixes: 38607c62b34b ("fs/dax: properly refcount fs dax pages")
+Cc: stable@vger.kernel.org
+Signed-off-by: Zi Yan <ziy@nvidia.com>
+---
+ fs/dax.c      | 28 ++++++++++++++++++++++++++--
+ mm/truncate.c | 16 +++++++++++-----
+ 2 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/fs/dax.c b/fs/dax.c
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -529,6 +529,24 @@
+ 		return NULL;
+ }
+ 
++/*
++ * Determine if an entry can be disassociated. It cannot be if it is its folio's
++ * last association and the folio still has a reference.
++ */
++static bool dax_can_disassociate(void *entry)
++{
++	struct folio *folio;
++
++	if (dax_is_zero_entry(entry) || dax_is_empty_entry(entry))
++		return true;
++
++	folio = dax_to_folio(entry);
++	if (dax_folio_is_shared(folio) && folio->share > 1)
++		return true;
++
++	return !folio_ref_count(folio);
++}
++
+ /**
+  * dax_lock_folio - Lock the DAX entry corresponding to a folio
+  * @folio: The folio whose entry we want to lock
+@@ -863,9 +881,14 @@
+ 	entry = get_next_unlocked_entry(&xas, 0);
+ 	if (!entry || WARN_ON_ONCE(!xa_is_value(entry)))
+ 		goto out;
++	/*
++	 * Removing the last association of a folio releases the folio, so make
++	 * sure the folio has no reference.
++	 */
+ 	if (!trunc &&
+ 	    (xas_get_mark(&xas, PAGECACHE_TAG_DIRTY) ||
+-	     xas_get_mark(&xas, PAGECACHE_TAG_TOWRITE)))
++	     xas_get_mark(&xas, PAGECACHE_TAG_TOWRITE) ||
++	     !dax_can_disassociate(entry)))
+ 		goto out;
+ 	dax_disassociate_entry(entry, mapping, trunc);
+ 	xas_store(&xas, NULL);
+@@ -1027,7 +1050,8 @@
+ EXPORT_SYMBOL_GPL(dax_break_layout_final);
+ 
+ /*
+- * Invalidate DAX entry if it is clean.
++ * Invalidate DAX entry if it is clean and dropping it would not release a folio
++ * that is still in use.
+  */
+ int dax_invalidate_mapping_entry_sync(struct address_space *mapping,
+ 				      pgoff_t index)
+diff --git a/mm/truncate.c b/mm/truncate.c
+--- a/mm/truncate.c
++++ b/mm/truncate.c
+@@ -693,6 +693,15 @@
+ 	if (mapping_empty(mapping))
+ 		return 0;
+ 
++	/*
++	 * Invalidating a DAX entry can release its folio, so unmap DAX entries
++	 * before invalidating them. dax_invalidate_mapping_entry_sync() skips
++	 * the last association of a folio that still has references, e.g.
++	 * because it was faulted in again in the meantime.
++	 */
++	if (dax_mapping(mapping))
++		unmap_mapping_pages(mapping, start, end - start + 1, false);
++
+ 	folio_batch_init(&fbatch);
+ 	index = start;
+ 	while (find_get_entries(mapping, &index, end, &fbatch, indices)) {
+@@ -748,11 +757,8 @@
+ 		cond_resched();
+ 	}
+ 	/*
+-	 * For DAX we invalidate page tables after invalidating page cache.  We
+-	 * could invalidate page tables while invalidating each entry however
+-	 * that would be expensive. And doing range unmapping before doesn't
+-	 * work as we have no cheap way to find whether page cache entry didn't
+-	 * get remapped later.
++	 * For DAX, also zap the mappings that were faulted in while we were
++	 * invalidating.
+ 	 */
+ 	if (dax_mapping(mapping)) {
+ 		unmap_mapping_pages(mapping, start, end - start + 1, false);

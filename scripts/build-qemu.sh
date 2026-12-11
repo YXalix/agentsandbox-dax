@@ -77,5 +77,11 @@ if [ ! -f "$OUT/compile_commands.json" ]; then
 fi
 \cp -f "$OUT/qemu-system-aarch64" "$OUT/qemu-img" "$ROOT/build/bin/" </dev/null
 \cp -f "$OUT/compile_commands.json" "$SRC/compile_commands.json" </dev/null
+# Option ROMs in the relocated datadir (build/bin/../share/qemu): without
+# them any default device (including the default NIC) aborts with
+# `failed to find romfile "efi-virtio.rom"`.
+mkdir -p "$ROOT/build/share/qemu"
+find "$SRC/pc-bios" -maxdepth 1 -name '*.rom' -exec cp -f {} "$ROOT/build/share/qemu/" \;
 echo "installed $ROOT/build/bin/qemu-system-aarch64, qemu-img"
+echo "installed $ROOT/build/share/qemu (option ROMs)"
 echo "installed $SRC/compile_commands.json"

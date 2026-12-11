@@ -1,0 +1,24 @@
+From: agentsandbox-dax <noreply@localhost>
+Subject: [PATCH 3/2] arm/virt: select VIRTIO_PMEM_SUPPORTED
+
+The virt machine selects VIRTIO_MEM_SUPPORTED but not VIRTIO_PMEM_SUPPORTED,
+so virtio-pmem is compiled out for aarch64-softmmu and -device
+virtio-pmem-pci does not exist.  The device itself needs no machine-specific
+code beyond the generic virtio-md-pci plumbing the virt machine already
+builds for virtio-mem; i386/pc selects VIRTIO_PMEM_SUPPORTED the same way.
+
+This gives the guest a virtio-pmem FS-DAX device to verify the FS-DAX shared
+vmemmap kernel patches against.
+
+Written against QEMU v11.1.4.
+---
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -34,6 +34,7 @@ config ARM_VIRT
+     select ACPI_PCIHP
+     select ACPI_PCI_BRIDGE
++    select VIRTIO_PMEM_SUPPORTED
+     select VIRTIO_MEM_SUPPORTED
+     select ACPI_CXL
+     select ACPI_HMAT

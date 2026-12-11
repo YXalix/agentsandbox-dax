@@ -98,7 +98,7 @@ target/release/asdax template list
 
 以上默认使用 TCG。到 KVM 机器上测试时添加 `--accel kvm`，不要复用 TCG 模板快照。
 
-从 Docker 镜像构建时，把 `--rootfs build/testroot` 替换为例如 `--image alpine:3.20`。
+从 Docker 镜像构建时，把 `--rootfs build/testroot` 替换为例如 `--image alpine:3.20`。镜像没有 `ENTRYPOINT`/`CMD` 也可以构建：导入时只用 `docker create` 加一个占位命令（`/bin/true`）创建临时容器后 `docker export`，容器不会启动。
 
 不再需要的模板用 `target/release/asdax template delete <name>` 删除，可一次给出多个名字。
 
@@ -164,18 +164,36 @@ curl --noproxy '*' http://127.0.0.1:8000/health
 
 ### 排查 KVM DAX 外部中止
 
-如果旧模板在 `console.log` 的 `dcache_clean_pou`、`fuse_dax_fault` 或 `dax_copy_to_iter` 中报告 `synchronous external abort`，或者 `qemu.log` 报告 `kvm run failed Bad address`，请切换到当前 ext4 模板和可写共享映射：
+如果 `console.log` 在 `dcache_clean_pou`、`fuse_dax_fault` 或 `dax_copy_to_iter` 中报告 `synchronous external abort`，说明 guest 正在执行 virtiofs DAX 窗口里的文件。`__sync_icache_dcache()` 对 ZONE_DEVICE folio 调用 `folio_address()` 得到的是线性映射别名，对它做 cache maintenance 会让 guest 在 stage 2 触发外部中止。`patches/kernel/0001-arm64-skip-icache-sync-for-zone-device.patch` 让 arm64 跳过 ZONE_DEVICE folio 的 icache 同步；DAX provider 自己负责这类页的一致性。
+
+修复涉及 guest 内核，必须重建内核、virtiofsd 和模板（快照绑定内核与 QEMU 参数，旧快照不能复用）：
 
 ```bash
-make release virtiofsd qemu initramfs
+make kernel release virtiofsd initramfs
 target/release/asdax template build \
   --rootfs build/testroot --name test-dax --mode dax \
   --accel kvm --window 2G --memory 1G --smp 2 --disk 1G --force
 ```
 
-当前 virtiofsd 对 DAX `setupmapping` 统一使用 `O_RDWR`，QEMU 根据可写 fd 建立 `PROT_READ|PROT_WRITE + MAP_SHARED` 的 VMA 和可写 memslot，不再使用只读 EROFS、私有 COW 或 `0003` 的 NISV 指令跳过 workaround。guest 自己的只读页表和 overlayfs 写隔离不变。QEMU 补丁仍会在回复 `SHMEM_MAP` 前提交 MemoryRegion，并避免 vhost memtable 更新造成 backend 死锁。
+同时确认 `build/bin/virtiofsd` 与当前源码一致。当前 virtiofsd 对 DAX `setupmapping` 统一使用 `O_RDWR`，QEMU 据此建立 `PROT_READ|PROT_WRITE + MAP_SHARED` 的 VMA 和可写 memslot，不再使用只读 EROFS、私有 COW 或 `0003` 的 NISV 指令跳过 workaround。guest 自己的只读页表和 overlayfs 写隔离不变。QEMU 补丁仍会在回复 `SHMEM_MAP` 前提交 MemoryRegion，并避免 vhost memtable 更新造成 backend 死锁。
 
-旧的 EROFS 模板必须重建，TCG 快照也不能直接用于 KVM。两个并发沙箱的 TCG 功能回归已确认同一文件的 QEMU 映射为 `rw-s`，且 `Shared_Clean` 非零、`Private_*` 为零；真实 ARM64 KVM 的启动和内存收益仍需在目标机复测。
+旧的 EROFS 模板必须重建，TCG 快照也不能直接用于 KVM。并发 SDK 冒烟已确认同一文件的 QEMU 映射为 `rw-s`；真实 ARM64 KVM 上 `test-dax` 的创建、命令、文件、TTL 与销毁均已通过。
+
+### DAX invalidate refcount 告警
+
+如果 guest 在 `fuse_open` 路径打印 `WARNING: fs/dax.c:452 at dax_disassociate_entry`，这是 DAX 页引用计数改造（`fs/dax: properly refcount fs dax pages`）的已知排序问题：`invalidate_inode_pages2_range()` 先失效 DAX entry、之后才 unmap PTE，而失效最后一个关联会拆分/释放 folio。FUSE 打开文件时默认调用 `invalidate_inode_pages2()`，overlayfs 的 `backing_file_open()` 因此会在文件仍被执行映射时触发它。PTE 场景只是误报，PMD DAX folio 场景还可能破坏原 tail page 元数据。
+
+`patches/kernel/0002-mm-truncate-unmap-dax-entries-before-invalidating.patch` 是上游修复（Zi Yan, `mm/truncate: unmap DAX entries before invalidating them`）：先 unmap DAX 范围，再失效 entry；若仍有并发引用则跳过并返回 `-EBUSY`，交由调用方重试。
+
+### FS-DAX pmem 共享 vmemmap（上游系列 1157080）
+
+`patches/kernel/0003` 到 `0006` 是上游系列 “mm: Reduce struct page overhead for FS-DAX pmem”（Muchun Song, [patchwork 1157080](https://patchwork.kernel.org/series/1157080/)），面向 `VIRTIO_PMEM + FS_DAX` 的 pmem 设备：注册时把整段 vmemmap 映到一页共享只读元数据（`0005`，含把 `ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP` 改名为 `ARCH_SUPPORTS_VMEMMAP_REMAP` 的 `0003`），DAX 缺页时再把命中的元数据页物化成私有可写副本（`0006`），`0004` 则避免干净页上无意义的 PG_hwpoison 原子清位。struct page 开销因此从“整个 pmem 设备”变为“实际缺页的工作集”。
+
+对 7.3.8 的适配点：arm64 原本没有 vmemmap 运行时 remap 的 opt-in，`0003` 额外让 arm64 select `ARCH_SUPPORTS_VMEMMAP_REMAP`（否则共享模式在 guest 上静默不生效）；`pmem_attach_disk()` 的 nd_pfn 命名空间分支也打开 `PGMAP_VMEMMAP_OPTIMIZATION`（virtio-pmem 走的就是这条路径）。副作用是 arm64 的 HugeTLB vmemmap 优化随同一依赖变为可用——沙箱 guest 不使用 hugetlbfs，仅编译可见。范围未按 memory block 对齐时自动回退到经典模式。
+
+验证需要 QEMU 侧有 virtio-pmem 设备：`patches/qemu/0003-arm-virt-select-virtio-pmem-supported.patch` 给 `virt` 机器补上 `VIRTIO_PMEM_SUPPORTED`（上游只有 i386/pc 选了它），否则 aarch64-softmmu 编不出 `virtio-pmem-pci`。改完跑 `make qemu` 重建。
+
+用 `make pmem-smoke`（= `dev/pmem-smoke.sh`，TCG 即可）对比：guest 挂 2 GiB virtio-pmem，mkfs 后 `-o dax` 挂载 ext2（busybox 无 ext4 mkfs；内核 `EXT4_USE_FOR_EXT2` 让 ext4 驱动接管），先量注册后的 `MemFree`，再用 mmap 触发 256 MiB 的 DAX 缺页（块 IO 不走 fault 路径，不物化 vmemmap）。TCG 实测：共享内核注册后比经典内核多出约 32 MiB 空闲内存（等于 2 GiB pmem 的 struct page 全量 vmemmap），256 MiB 缺页时共享内核额外付出约 4 MiB 元数据物化加页表（缺页 64 MiB 时 dmesg 可见 256 次 `materialized`，物化粒度 256 KiB/页），基线为 0；两个内核的 256 MiB 读写 md5 一致，无内核告警。`MemFree` 净值会被并发回写/回收噪声抵消，做定量时建议配合 `dmesg` 物化计数。基线内核用 `dev/kernel-ab.sh 0006` 一键生成（存于 `build/ab/0006-*/Image`，随后自动还原规范内核）。收益取决于工作集稀疏程度：不缺页的部分不付 struct page 成本，每 guest 最多省 16 KiB/MiB × pmem 大小。
 
 ## 模板和运行状态
 

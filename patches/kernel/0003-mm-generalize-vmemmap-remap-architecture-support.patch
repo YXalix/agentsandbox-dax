@@ -1,0 +1,144 @@
+From: Muchun Song <songmuchun@bytedance.com>
+Subject: [PATCH 1/4] mm: generalize vmemmap remap architecture support
+
+ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP is named after its first user, but
+the underlying requirement is not HugeTLB-specific. Generic MM only needs
+to know whether an architecture can safely remap populated vmemmap PTEs at
+run time.
+
+Rename the architecture opt-in to ARCH_SUPPORTS_VMEMMAP_REMAP and make
+HugeTLB vmemmap optimization depend on that generic capability. This also
+prepares for FS-DAX vmemmap optimization, which relies on the same runtime
+remap support.
+
+Adapted to Linux v7.3.8:
+- 7.3.8 grows ARCH_WANT_HUGETLB_VMEMMAP_PREINIT selects next to the renamed
+  option (x86, fs/Kconfig) and a standalone ARCH_WANT_HUGETLB_VMEMMAP_PREINIT
+  config (mm/Kconfig); those stay untouched.
+- Select ARCH_SUPPORTS_VMEMMAP_REMAP from arm64 as well: this kernel is the
+  arm64 guest and pgmap_vmemmap_shared_page_alloc() only enables the FS-DAX
+  shared vmemmap mode when the capability is present. arm64 keeps vmemmap
+  PTEs in the virtually mapped memmap region and remaps them with the same
+  set_pte_at() + flush_tlb_kernel_range() plumbing the other 64-bit
+  architectures use. HugeTLB vmemmap optimization becomes reachable on
+  arm64 through the same dependency; the sandbox guests do not use
+  hugetlbfs.
+
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Reviewed-by: Oscar Salvador <osalvador@suse.de>
+Reviewed-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
+---
+ arch/loongarch/Kconfig   |     2 +-
+ arch/riscv/Kconfig       |     2 +-
+ arch/x86/Kconfig         |     2 +-
+ arch/arm64/Kconfig       |     1 +
+ fs/Kconfig               |     2 +-
+ mm/Kconfig               |     6 ++++--
+ 6 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/arch/loongarch/Kconfig b/arch/loongarch/Kconfig
+index 2067d1f..88976aa 100644
+--- a/arch/loongarch/Kconfig
++++ b/arch/loongarch/Kconfig
+@@ -73,6 +73,7 @@ config LOONGARCH
+ 	select ARCH_SUPPORTS_RT
+ 	select ARCH_SUPPORTS_SCHED_SMT if SMP
+ 	select ARCH_SUPPORTS_SCHED_MC  if SMP
++	select ARCH_SUPPORTS_VMEMMAP_REMAP if 64BIT
+ 	select ARCH_USE_BUILTIN_BSWAP
+ 	select ARCH_USE_CMPXCHG_LOCKREF
+ 	select ARCH_USE_MEMTEST
+@@ -81,7 +82,6 @@ config LOONGARCH
+ 	select ARCH_WANT_DEFAULT_BPF_JIT if HAVE_EBPF_JIT
+ 	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
+ 	select ARCH_WANT_LD_ORPHAN_WARN
+-	select ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP if 64BIT
+ 	select ARCH_WANTS_NO_INSTR
+ 	select ARCH_WANTS_THP_SWAP if HAVE_ARCH_TRANSPARENT_HUGEPAGE
+ 	select BUILDTIME_TABLE_SORT
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+index 5874ca3..c77b9f6 100644
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -77,6 +77,7 @@ config RISCV
+ 	select ARCH_SUPPORTS_RT
+ 	select ARCH_SUPPORTS_SHADOW_CALL_STACK if HAVE_SHADOW_CALL_STACK
+ 	select ARCH_SUPPORTS_SCHED_MC if SMP
++	select ARCH_SUPPORTS_VMEMMAP_REMAP
+ 	select ARCH_USE_CMPXCHG_LOCKREF if 64BIT
+ 	select ARCH_USE_MEMTEST
+ 	select ARCH_USE_QUEUED_RWLOCKS
+@@ -89,7 +90,6 @@ config RISCV
+ 	select ARCH_WANT_HUGE_PMD_SHARE if 64BIT
+ 	select ARCH_WANT_LD_ORPHAN_WARN
+ 	select ARCH_WANT_OPTIMIZE_DAX_VMEMMAP
+-	select ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP
+ 	select ARCH_WANTS_NO_INSTR
+ 	select ARCH_WANTS_THP_SWAP if HAVE_ARCH_TRANSPARENT_HUGEPAGE
+ 	select ARCH_WEAK_RELEASE_ACQUIRE if ARCH_USE_QUEUED_SPINLOCKS
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 657107f..68b3a6a 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -134,6 +134,7 @@ config X86
+ 	select ARCH_SUPPORTS_LTO_CLANG
+ 	select ARCH_SUPPORTS_LTO_CLANG_THIN
+ 	select ARCH_SUPPORTS_RT
++	select ARCH_SUPPORTS_VMEMMAP_REMAP	if X86_64
+ 	select ARCH_USE_BUILTIN_BSWAP
+ 	select ARCH_USE_CMPXCHG_LOCKREF
+ 	select ARCH_USE_MEMTEST
+@@ -149,7 +150,6 @@ config X86
+ 	select ARCH_WANT_HUGE_PMD_SHARE		if X86_64
+ 	select ARCH_WANT_LD_ORPHAN_WARN
+ 	select ARCH_WANT_OPTIMIZE_DAX_VMEMMAP	if X86_64
+-	select ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP	if X86_64
+ 	select ARCH_WANT_HUGETLB_VMEMMAP_PREINIT if X86_64
+ 	select ARCH_WANTS_THP_SWAP		if X86_64
+ 	select ARCH_HAS_PARANOID_L1D_FLUSH
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index d353c67..81c52f9 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -87,6 +87,7 @@ config ARM64
+ 	select ARCH_SUPPORTS_SCHED_SMT
+ 	select ARCH_SUPPORTS_SCHED_CLUSTER
+ 	select ARCH_SUPPORTS_SCHED_MC
++	select ARCH_SUPPORTS_VMEMMAP_REMAP
+ 	select ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+ 	select ARCH_WANT_COMPAT_IPC_PARSE_VERSION if COMPAT
+ 	select ARCH_WANT_DEFAULT_BPF_JIT
+diff --git a/fs/Kconfig b/fs/Kconfig
+index e05917a..cb03378 100644
+--- a/fs/Kconfig
++++ b/fs/Kconfig
+@@ -276,7 +276,7 @@ config HUGETLB_PAGE
+ 
+ config HUGETLB_PAGE_OPTIMIZE_VMEMMAP
+ 	def_bool HUGETLB_PAGE
+-	depends on ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP
++	depends on ARCH_SUPPORTS_VMEMMAP_REMAP
+ 	depends on SPARSEMEM_VMEMMAP
+ 	select SPARSEMEM_VMEMMAP_PREINIT if ARCH_WANT_HUGETLB_VMEMMAP_PREINIT
+ 
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 604c581..9b82fb6 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -465,12 +465,14 @@ config SPARSEMEM_VMEMMAP_PREINIT
+ 	bool
+ #
+ # Select this config option from the architecture Kconfig, if it is preferred
+-# to enable the feature of HugeTLB/dev_dax vmemmap optimization.
++# to enable the feature of dev_dax vmemmap optimization.
+ #
+ config ARCH_WANT_OPTIMIZE_DAX_VMEMMAP
+ 	bool
+ 
+-config ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP
++# Select this from architectures where generic MM can safely remap populated
++# vmemmap PTEs at run time.
++config ARCH_SUPPORTS_VMEMMAP_REMAP
+ 	bool
+ 
+ config ARCH_WANT_HUGETLB_VMEMMAP_PREINIT
