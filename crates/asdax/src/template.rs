@@ -526,11 +526,24 @@ pub fn list(cfg: &Config) -> Result<()> {
         })
         .unwrap_or_default();
     names.sort();
+    let mut listed = 0;
     for name in &names {
-        let meta = load(cfg, name)?;
-        let snapshot = std::fs::metadata(cfg.template(name).join(SNAPSHOT))
-            .with_context(|| format!("template '{name}' has no {SNAPSHOT}"))?
-            .len();
+        // A leftover of an interrupted or ancient build must not hide the
+        // rest; it stays deletable.
+        let meta = match load(cfg, name) {
+            Ok(meta) => meta,
+            Err(error) => {
+                warn!("skipping template '{name}': {error:#}");
+                continue;
+            }
+        };
+        let snapshot = match std::fs::metadata(cfg.template(name).join(SNAPSHOT)) {
+            Ok(metadata) => metadata.len(),
+            Err(_) => {
+                warn!("skipping template '{name}': has no {SNAPSHOT}");
+                continue;
+            }
+        };
         println!(
             "{:<24} {:<6} window {:>5} MiB  mem {:>5} MiB  smp {}  {:<3}  snapshot {:>6} MiB",
             name,
@@ -541,9 +554,15 @@ pub fn list(cfg: &Config) -> Result<()> {
             meta.accel.name(),
             snapshot >> 20,
         );
+        listed += 1;
     }
     if names.is_empty() {
         println!("no templates in {}", cfg.templates().display());
+    } else if listed == 0 {
+        println!(
+            "no usable templates in {} (see warnings above)",
+            cfg.templates().display()
+        );
     }
     Ok(())
 }
@@ -716,6 +735,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(meta.lower_fs, LowerFs::Ext4);
+    }
+
+    /// A template with an unreadable meta or no snapshot is skipped with a
+    /// warning; the rest of the list still shows.
+    #[test]
+    fn lists_broken_templates_without_failing() {
+        let root = temp_root("list");
+        let cfg = crate::config::test_config(root.to_str().unwrap());
+        std::fs::create_dir_all(cfg.template("broken")).unwrap();
+        std::fs::write(cfg.template("broken").join(META), b"{not json").unwrap();
+        std::fs::create_dir_all(cfg.template("no-snapshot")).unwrap();
+        std::fs::write(cfg.template("no-snapshot").join(META), b"{}").unwrap();
+
+        list(&cfg).unwrap();
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A shell blocked on stdin with `flag path` on its command line, stopped
