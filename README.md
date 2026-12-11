@@ -171,7 +171,9 @@ curl --noproxy '*' http://127.0.0.1:8000/health
 make qemu
 ```
 
-根因是 `SHMEM_MAP` 先回复成功、后提交 MemoryRegion，guest 可能在 KVM memslot 建立前访问 DAX 页。当前补丁在回复前提交映射，并避免 vhost memtable 更新造成 backend 死锁。只读文件的 MemoryRegion 与宿主机 VMA 也保持一致，避免可写 memslot 与只读 VMA 组合导致 `KVM_RUN = EFAULT`。不要为了绕过该错误改用可写 `MAP_PRIVATE`，否则首次读取可能触发 COW，失去跨沙箱 page cache 共享。只需重编 QEMU 并创建新沙箱，不需要重建内核或模板。
+一类原因是 `SHMEM_MAP` 先回复成功、后提交 MemoryRegion，guest 可能在 KVM memslot 建立前访问 DAX 页。当前补丁在回复前提交映射，并避免 vhost memtable 更新造成 backend 死锁。只读文件的 MemoryRegion 与宿主机 VMA 也保持一致，避免可写 memslot 与只读 VMA 组合导致 `KVM_RUN = EFAULT`。不要为了绕过该错误改用可写 `MAP_PRIVATE`，否则首次读取可能触发 COW，失去跨沙箱 page cache 共享。
+
+此外，真实 ARM64 KVM 可能把只读 memslot 上的 `DC CVAU` 作为 NISV 异常交给 QEMU。临时补丁 `0003` 先根据 fault IPA 确认目标属于只读 `VirtioSharedMemoryMapping`，再解码并跳过这条 clean-only 指令，而不是向 guest 注入外部中止；普通 RAM、可写映射和其他 NISV 异常仍走原处理路径。该补丁只覆盖 `DC CVAU`，不是完整的缓存维护指令模拟。只需重编 QEMU 并创建新沙箱，不需要重建内核或模板。
 
 ## 模板和运行状态
 
