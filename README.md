@@ -120,6 +120,24 @@ ASDAX_API_URL=http://127.0.0.1:8000 \
 
 测试覆盖创建、前后台命令、文件读写、列表分页、TTL、kill 和资源清理。
 
+### 排查创建卡住
+
+服务端会立即记录 `sandbox ... creating`，并在 `RUST_LOG=debug` 下记录 devices、virtiofsd、QMP、snapshot 和 envd 各阶段。创建超过 180 秒会返回错误并清理资源，不再无限等待：
+
+```bash
+RUST_LOG=debug target/release/asdax serve \
+  --listen 127.0.0.1:8000 \
+  --port-range 22000-22100
+```
+
+如果日志里连 `creating` 都没有，说明请求未到达当前服务，应先检查监听地址和代理环境。本机测试可绕过代理：
+
+```bash
+export NO_PROXY=localhost,127.0.0.1,::1
+export no_proxy="$NO_PROXY"
+curl --noproxy '*' http://127.0.0.1:8000/health
+```
+
 ## 模板和运行状态
 
 默认状态目录为 `build/state/`：

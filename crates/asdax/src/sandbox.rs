@@ -17,7 +17,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Instant, sleep, timeout};
-use tracing::{error, info};
+use tracing::{debug, error, info};
 use uuid::Uuid;
 
 use crate::Config;
@@ -29,6 +29,7 @@ use crate::ublk;
 
 /// envd shipped in the guest initramfs (tools-image/mkinitramfs.sh).
 pub const ENVD_VERSION: &str = "0.6.1";
+const CREATE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Anything addressed by an id that is not known.
 #[derive(Debug)]
@@ -122,9 +123,19 @@ impl App {
         let port = self.alloc_port()?;
         let dir = self.cfg.sandbox(&id);
         let started = Instant::now();
+        info!("sandbox {id} ({}) creating", meta.name);
         let mut envs = meta.image.env.clone();
         envs.extend(req.env_vars);
-        let vm = match self.start(&meta, port, &dir, &envs).await {
+        let vm = timeout(CREATE_TIMEOUT, self.start(&meta, port, &dir, &envs))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "sandbox creation timed out after {}s",
+                    CREATE_TIMEOUT.as_secs()
+                )
+            })
+            .and_then(|result| result);
+        let vm = match vm {
             Ok(started) => started,
             Err(error) => {
                 error!(
@@ -284,6 +295,7 @@ impl App {
                 return Err(error);
             }
         };
+        debug!("devices ready for {}", dir.display());
         let mut vm = Vm::start(
             &self.cfg,
             meta,
@@ -297,10 +309,13 @@ impl App {
             },
         )
         .await?;
+        debug!("VM ready for {}", dir.display());
         let ready = async {
             vm.restore(&self.cfg.template(&meta.name).join(template::SNAPSHOT))
                 .await?;
+            debug!("snapshot restored for {}", dir.display());
             self.wait_envd(port).await?;
+            debug!("envd ready for {}", dir.display());
             self.init_envd(port, meta, envs).await
         }
         .await;

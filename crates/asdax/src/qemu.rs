@@ -325,6 +325,7 @@ impl Vm {
                 remove_devices(cfg, devices).await;
                 return Err(error);
             }
+            tracing::debug!("virtiofsd socket ready at {}", vfsd_sock.display());
             virtiofsd = Some(child);
         }
 
@@ -366,6 +367,7 @@ impl Vm {
                 return Err(error);
             }
         };
+        tracing::debug!("QMP ready at {}", qmp_sock.display());
 
         Ok(Self {
             qemu,
