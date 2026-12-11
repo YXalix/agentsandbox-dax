@@ -1,13 +1,17 @@
 #!/bin/bash
 # Boot the test initramfs with an ext4 virtiofs lower and a ublk ext4 upper.
 #   dev/dax-smoke.sh [dax|nodax] [window size, default 2G]
+# ACCEL picks the accelerator (tcg by default; kvm needs /dev/kvm), TIMEOUT the
+# boot deadline in seconds, and SMOKE_DIR a directory for the images, logs and
+# sockets instead of build/.
 set -euo pipefail
 MODE="${1:-dax}"
 WINDOW="${2:-2G}"
+ACCEL="${ACCEL:-tcg}"
+TIMEOUT="${TIMEOUT:-120}"
 P="$(cd "$(dirname "$0")/.." && pwd)"
-D="$(mktemp -d "$P/build/smoke.XXXXXX")"
+D="$(mktemp -d "${SMOKE_DIR:-$P/build}/smoke.XXXXXX")"
 VFSD="$P/target/debug/virtiofsd"
-QEMU="${QEMU:-$P/build/bin/qemu-system-aarch64}"
 UBLK="${UBLK:-/usr/local/sbin/ublk}"
 ROOTFS="${ROOTFS:-$P/build/testroot}"
 INITRD="${INITRD:-$P/build/initramfs.cpio.gz}"
@@ -49,25 +53,21 @@ fi
 VFSD_PID=$!
 for _ in $(seq 100); do [ -S "$D/vfsd.sock" ] && break; sleep 0.1; done
 
+# A kernel panic with -no-reboot also makes QEMU exit 0, so success is
+# decided by the TESTROOT INIT marker inside guest-boot.sh.
 set +e
-timeout 120 "$QEMU" -M virt -accel tcg -cpu max -smp 2 -m 1G \
+"$P/dev/guest-boot.sh" "$D" "$P/build/kernel/Image" "$INITRD" \
+  "console=ttyAMA0 reboot=k panic=-1 ip=dhcp ${GUEST_APPEND:-}" "$TIMEOUT" \
+  'TESTROOT INIT' \
+  -m 1G \
   -object memory-backend-memfd,id=mem,size=1G,share=on -machine memory-backend=mem \
-  -kernel "$P/build/kernel/Image" -initrd "$INITRD" \
-  -append "console=ttyAMA0 reboot=k panic=-1 ip=dhcp ${GUEST_APPEND:-}" \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -chardev socket,id=char0,path="$D/vfsd.sock" \
   -device "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr=0x2${QEMU_ARGS[*]}" \
   -drive "file=/dev/ublkb$UPPER_ID,if=none,id=upper,format=raw,cache=none" \
-  -device virtio-blk-pci,drive=upper,addr=0x3 \
-  -display none -monitor none -serial "file:$D/console.log" -no-reboot \
-  >"$D/qemu.log" 2>&1 </dev/null
+  -device virtio-blk-pci,drive=upper,addr=0x3
 STATUS=$?
 set -e
-echo "qemu exit=$STATUS"
-echo "--- guest console ---"; grep -E '^###' "$D/console.log" | cut -c1-600 || true
 echo "--- qemu stderr ---"; tail -5 "$D/qemu.log"
 echo "--- virtiofsd log ---"; tail -8 "$D/vfsd.log"
-if [ "$STATUS" -eq 124 ] && grep -q 'TESTROOT INIT' "$D/console.log"; then
-    exit 0
-fi
 exit "$STATUS"

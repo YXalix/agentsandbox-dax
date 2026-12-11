@@ -2,58 +2,65 @@ SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := check
 
+# Keep every recipe inside the repo root, no matter where make was invoked.
+ROOT := $(abspath $(dir $(firstword $(MAKEFILE_LIST))))
+
 CARGO ?= cargo
 JOBS ?= 4
 export CARGO_BUILD_JOBS = $(JOBS)
 export JOBS
 
 .PHONY: check check-workspace test test-workspace fmt fmt-check build release
-.PHONY: virtiofsd qemu kernel busybox initramfs ublk-cow artifacts
+.PHONY: virtiofsd qemu kernel busybox initramfs ublk-cow artifacts pmem-smoke
 
 check:
-	$(CARGO) check --locked
+	cd "$(ROOT)" && $(CARGO) check --locked
 
 check-workspace:
-	$(CARGO) check --workspace --locked
+	cd "$(ROOT)" && $(CARGO) check --workspace --locked
 
 test:
-	$(CARGO) test --locked
+	cd "$(ROOT)" && $(CARGO) test --locked
 
 test-workspace:
-	$(CARGO) test --workspace --locked
+	cd "$(ROOT)" && $(CARGO) test --workspace --locked
 
 fmt:
-	$(CARGO) fmt --all
+	cd "$(ROOT)" && $(CARGO) fmt --all
 
 fmt-check:
-	$(CARGO) fmt --all -- --check
+	cd "$(ROOT)" && $(CARGO) fmt --all -- --check
 
 build:
-	$(CARGO) build --locked
+	cd "$(ROOT)" && $(CARGO) build --locked
 
 release:
-	$(CARGO) build --release --locked -p agentsandbox-dax -p asdax-ublk
-	mkdir -p build/bin
-	cp target/release/asdax-ublk-cow build/bin/asdax-ublk-cow
+	cd "$(ROOT)" && $(CARGO) build --release --locked -p agentsandbox-dax -p asdax-ublk
+	cd "$(ROOT)" && mkdir -p build/bin && cp target/release/asdax-ublk-cow build/bin/asdax-ublk-cow
 
 virtiofsd:
-	scripts/build-virtiofsd.sh
+	cd "$(ROOT)" && scripts/build-virtiofsd.sh
 
 qemu:
-	scripts/build-qemu.sh
+	cd "$(ROOT)" && scripts/build-qemu.sh
 
 kernel:
-	scripts/build-kernel.sh
+	cd "$(ROOT)" && scripts/build-kernel.sh
 
 busybox:
-	scripts/fetch-busybox.sh
+	cd "$(ROOT)" && scripts/fetch-busybox.sh
 
 initramfs:
-	$(MAKE) -C tools-image
+	cd "$(ROOT)" && $(MAKE) -C tools-image
 
 ublk-cow:
-	$(CARGO) build -p asdax-ublk --locked
-	mkdir -p build/bin
-	cp target/debug/asdax-ublk-cow build/bin/asdax-ublk-cow
+	cd "$(ROOT)" && $(CARGO) build -p asdax-ublk --locked
+	cd "$(ROOT)" && mkdir -p build/bin && cp target/debug/asdax-ublk-cow build/bin/asdax-ublk-cow
 
 artifacts: qemu virtiofsd kernel initramfs ublk-cow
+
+# A/B-verify the FS-DAX shared vmemmap patches: run against the canonical
+# Image here, and against the baseline from `dev/kernel-ab.sh 0006` to
+# compare.  See dev/pmem-smoke.sh for what it measures.
+pmem-smoke:
+	cd "$(ROOT)" && ./dev/pmem-smoke.sh
