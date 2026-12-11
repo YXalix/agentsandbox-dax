@@ -14,10 +14,8 @@ mapping to a writable one by mapping the same range again.
   part of the range the file actually backs is mapped; the rest stays
   unassigned and the guest never touches it.  The mapping keeps the requested
   length, which is what overlap checks and SHMEM_UNMAP use.
-- A read-only fd is mapped PROT_READ. mmap(PROT_WRITE | MAP_SHARED) on it
-  fails with EACCES. The MemoryRegion stays writable, as with RAM_READONLY_FD,
-  so ARM64 KVM does not turn cache maintenance faults into MMIO exits; the
-  guest page tables enforce the mapping permissions.
+- A read-only fd is mapped PROT_READ and the MemoryRegion is read-only too,
+  keeping the KVM memslot and host VMA permissions consistent.
 - Accept a mapping that covers exactly the range of an existing one and
   replace it in the same memory transaction. Commit the transaction before
   replying, so the KVM memslot exists before the guest can access it. Exclude
@@ -146,7 +144,7 @@ index daa5607338..b3a27998d6 100644
  }
  
  VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
-@@ -3190,24 +3218,47 @@ VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
+@@ -3190,24 +3218,42 @@ VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
      VirtioSharedMemoryMapping *mapping;
      MemoryRegion *mr;
      g_autoptr(GString) mr_name = g_string_new(NULL);
@@ -166,12 +164,7 @@ index daa5607338..b3a27998d6 100644
 -    if (fd < 0) {
 -        error_report("Failed to duplicate fd: %s", strerror(errno));
 -        return NULL;
-+    /*
-+     * A read-only fd cannot be mapped PROT_WRITE | MAP_SHARED (mmap fails with
-+     * EACCES). Keep the MemoryRegion writable, as with RAM_READONLY_FD: the
-+     * guest page tables enforce the mapping permissions, and a read-only KVM
-+     * memslot makes ARM64 cache maintenance faults exit to userspace.
-+     */
++    /* Keep the MemoryRegion and host VMA permissions consistent. */
 +    if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
 +        prot |= PROT_WRITE;
 +    }
@@ -204,7 +197,7 @@ index daa5607338..b3a27998d6 100644
      }
  
      /* Create the VirtioSharedMemoryMapping */
-@@ -3218,20 +3267,14 @@ VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
+@@ -3218,20 +3267,17 @@ VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
      mapping->shmid = shmid;
      mapping->offset = shm_offset;
      mapping->len = len;
@@ -226,7 +219,9 @@ index daa5607338..b3a27998d6 100644
 -        return NULL;
 +    memory_region_init_ram_ptr(mr, OBJECT(mapping), mr_name->str,
 +                               map_len, host);
--    }
++    if (!(prot & PROT_WRITE)) {
++        memory_region_set_readonly(mr, true);
+     }
  
      mapping->mr = mr;
 @@ -3468,8 +3514,9 @@ void virtio_reset(VirtIODevice *vdev)
