@@ -387,7 +387,11 @@ async fn release_shared(cfg: &Config, dir: &Path, meta: Option<&TemplateMeta>) -
 async fn docker_export(image: &str, rootfs: &Path) -> Result<ImageSettings> {
     let container = format!("asdax-tpl-{}", uuid::Uuid::new_v4());
     let created = Command::new("docker")
-        .args(["create", "--name", &container, image])
+        // Some images (for example Dockerfiles with only FROM/COPY) have
+        // neither ENTRYPOINT nor CMD, and docker refuses to create them
+        // without a command. The container is only exported, never started,
+        // so any command works here.
+        .args(["create", "--name", &container, image, "/bin/true"])
         .output()
         .await?;
     anyhow::ensure!(
