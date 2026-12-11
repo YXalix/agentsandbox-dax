@@ -140,13 +140,13 @@ curl --noproxy '*' http://127.0.0.1:8000/health
 
 ### 排查 KVM DAX 外部中止
 
-如果 `console.log` 在 `dcache_clean_pou`、`sync_icache_aliases` 或 `fuse_dax_fault` 中报告 `synchronous external abort`，请更新到当前 QEMU 补丁并重新编译：
+如果 `console.log` 在 `dcache_clean_pou`、`fuse_dax_fault`、`dax_copy_to_iter` 或 DAX 映射的普通加载指令中报告 `synchronous external abort`，请更新到当前 QEMU 补丁并重新编译：
 
 ```bash
 make qemu
 ```
 
-旧补丁会把只读 DAX 文件映射注册成只读 KVM memslot，导致 ARM64 的缓存维护故障退出到 QEMU 并注入外部中止。当前补丁保留宿主机只读 `mmap`，但不把 MemoryRegion 标为只读；写入权限仍由 guest 页表控制。只需重编 QEMU 并创建新沙箱，不需要重建内核或模板。
+旧补丁有两个 KVM 问题：只读 memslot 会把 ARM64 缓存维护故障交给 QEMU；`SHMEM_MAP` 又先回复成功、后提交 MemoryRegion，guest 可能在 KVM memslot 建立前访问 DAX 页。当前补丁保留宿主机只读 `mmap`，由 guest 页表控制写入，并在回复前提交映射，同时避免 vhost memtable 更新造成 backend 死锁。只需重编 QEMU 并创建新沙箱，不需要重建内核或模板。
 
 ## 模板和运行状态
 

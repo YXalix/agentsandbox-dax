@@ -19,7 +19,9 @@ mapping to a writable one by mapping the same range again.
   so ARM64 KVM does not turn cache maintenance faults into MMIO exits; the
   guest page tables enforce the mapping permissions.
 - Accept a mapping that covers exactly the range of an existing one and
-  replace it in the same memory transaction.
+  replace it in the same memory transaction. Commit the transaction before
+  replying, so the KVM memslot exists before the guest can access it. Exclude
+  dynamic mappings from vhost memtable updates to avoid a backend deadlock.
 - virtio_reset() looks mappings up by their recorded length.  It used the size
   of the MemoryRegion, which is no longer the same thing, and spun forever.
 
@@ -54,6 +56,43 @@ index 2881cec72d..adb212809e 100644
      /* Add the mapping to the shared memory region */
      if (virtio_add_shmem_map(shmem, mapping) != 0) {
          error_report("Failed to add shared memory mapping");
+@@ -2001,17 +2012,16 @@ vhost_user_backend_handle_shmem_map(struct vhost_dev *dev,
+     }
+
+ send_reply_commit:
+-    /* Send reply and commit after transaction started */
++    /* Make the KVM memslot visible before the backend can wake the guest. */
++    memory_region_transaction_commit();
+     if (hdr->flags & VHOST_USER_NEED_REPLY_MASK) {
+         payload->u64 = !!ret;
+         hdr->size = sizeof(payload->u64);
+         if (!vhost_user_send_resp(ioc, hdr, payload, &local_err)) {
+             error_report_err(local_err);
+-            memory_region_transaction_commit();
+             return -EFAULT;
+         }
+     }
+-    memory_region_transaction_commit();
+     return 0;
+
+ send_reply:
+diff --git a/hw/virtio/vhost.c b/hw/virtio/vhost.c
+index af41841b529..e5c219be095 100644
+--- a/hw/virtio/vhost.c
++++ b/hw/virtio/vhost.c
+@@ -636,6 +636,12 @@ static bool vhost_section(struct vhost_dev *dev, MemoryRegionSection *section)
+ {
+     MemoryRegion *mr = section->mr;
+
++    /* SHMEM_MAP manages these regions without vhost memtable updates. */
++    if (object_dynamic_cast(memory_region_owner(mr),
++                            TYPE_VIRTIO_SHARED_MEMORY_MAPPING)) {
++        return false;
++    }
++
+     if (memory_region_is_ram(mr) && !memory_region_is_rom(mr)) {
+         uint8_t dirty_mask = memory_region_get_dirty_log_mask(mr);
+         uint8_t handled_dirty;
 diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
 index daa5607338..b3a27998d6 100644
 --- a/hw/virtio/virtio.c
