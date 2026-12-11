@@ -7,15 +7,16 @@
 - 本机 aarch64，**无 /dev/kvm**：TCG 能做功能验证和内存测量（单轮 guest 冒烟约 1–2 分钟，适合 run_in_background）；性能数字必须到 KVM 机器复测。
 - shell 中 `rm`/`cp` 被 alias 成 `-i`：脚本与自动化一律 `rm -f` / `\cp -f`，否则会静默卡在交互确认。
 - `make` 用 `make -C <仓库根> <目标>` 从任意目录调用（recipe 已带 ROOT 防护）；GNU make 不向上搜 Makefile——在无 Makefile 的子目录里裸跑 `make <目标>` 会报 no rule，在 `build/linux-7.3.8` 里裸跑会调到内核自己的 Makefile（报 `.config not found`），都不要做。
-- 产物位置：`build/kernel/Image`、`build/bin/{qemu-system-aarch64,virtiofsd,envd,asdax-ublk-cow}`、源码树 `build/linux-7.3.8{,-build}`、`build/qemu-11.1.4{,-build}`、tarball/busybox 在 `build/dl/`。
+- 产物位置：`build/kernel/Image`、`build/bin/{qemu-system-aarch64,virtiofsd,envd,asdax-ublk-cow,mkfs.erofs,regctl}`、源码树 `build/linux-7.3.8{,-build}`、`build/qemu-11.1.4{,-build}`、tarball/busybox 在 `build/dl/`。
+- `asdax template build --image` 不走 Docker：`regctl` 直拉 OCI blob，lower 按 manifest digest 缓存在 `build/state/cache/`（普通文件，可整目录删除）；`--lower erofs` 用 `mkfs.erofs`，默认仍是 ext4。
 
 ## 构建与补丁机制
 
-- guest 内核 = `linux-7.3.8` pristine tarball + `patches/kernel/*.patch`（按文件名顺序，`patch -p1`，非 git am）。脚本用 `build/.kernel-patch-stamp`（补丁集 hash）判断变更：stamp 变化即全量 restore 再重放；另有前向/反向 dry-run 兜底防手改源码。QEMU（qemu-11.1.4）与 `patches/qemu/*.patch` 同机制（无 stamp，靠 dry-run 幂等）。
-- **做 A/B 基线内核用 `dev/kernel-ab.sh <补丁号>`**（如 `dev/kernel-ab.sh 0006`）：自动移补丁、pristine 恢复、重建、把基线存到 `build/ab/<slug>/Image`、再还原规范内核。不要手工搬补丁文件——曾因"移除补丁不回退已应用改动"浪费过一轮构建。
+- guest 内核源码树是本地 git 仓库：`linux-7.3.8` pristine tarball 解压后提交为 `pristine` tag，`patches/kernel/*.patch` 按文件名顺序 `git am` 叠加。脚本用 `build/.kernel-patch-stamp`（补丁集 hash）判断变更：stamp 变化即 `git reset --hard pristine` 精确恢复再全量重放（被丢弃补丁的改动、包括它新增的文件都会被清掉）；stamp 未变则逐补丁幂等校验——反向可逆=已应用，正向可过=当场 `git am`，两者皆败（手改源码/中断的 am）才 reset 重放。QEMU（qemu-11.1.4）与 `patches/qemu/*.patch` 同机制（stamp 在 `build/.qemu-patch-stamp`）。改完源码出补丁：源码树里 `git commit` 后 `git format-patch` 到 `patches/<kernel|qemu>/`，或直接 `git diff pristine` 查看。
+- **做 A/B 基线内核用 `dev/kernel-ab.sh <补丁号>`**（如 `dev/kernel-ab.sh 0006`）：自动移补丁、靠 stamp 触发 reset 恢复、重建、把基线存到 `build/ab/<slug>/Image`、再还原规范内核。不要手工搬补丁文件——曾因"移除补丁不回退已应用改动"浪费过一轮构建。
 - 同源码重复构建 Image md5 也会变（UTS_VERSION 时间戳）；只有 md5 **相同**才能断言源码没变。
 - `kernel/aarch64-dax.config` 是完整 config：olddefconfig 新增的符号要手工补回该文件（对照 `build/linux-7.3.8-build/.config`），保持可复现。新 Kconfig 符号在里面 grep 确认。
-- 补丁文件格式：`From:` / `Subject: [PATCH n/m] 标题` / 正文（对 7.3.8 的适配点写在正文末尾）/ `---` / diffstat / diff；命名 `NNNN-slug.patch`。上游系列来源附 patchwork 链接。
+- 补丁文件格式：`From:` / `Subject: [PATCH n/m] 标题` / 正文（对 7.3.8 的适配点写在正文末尾）/ `---` / diff（可选 diffstat）——即 format-patch 格式，脚本用 `git am` 消费，diff 必须是 `git apply` 能严格接受的完整 hunk（上下文行数与 `@@` 声明一致，GNU `patch` 的宽容不适用）；命名 `NNNN-slug.patch`。上游系列来源附 patchwork 链接。
 
 ## 已踩过的坑（一次性教训，勿重复探索）
 

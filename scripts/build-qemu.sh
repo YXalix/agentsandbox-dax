@@ -11,6 +11,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCHIVE="$ROOT/build/dl/qemu-$QEMU_VERSION.tar.xz"
 SRC="$ROOT/build/qemu-$QEMU_VERSION"
 OUT="$ROOT/build/qemu-$QEMU_VERSION-build"
+# Identity for the pristine commit and the `git am` committer fields.
+GIT_ID=(-c user.name=asdax-build -c user.email=asdax@build.local -c commit.gpgsign=false)
 
 mkdir -p "$ROOT/build/dl" "$ROOT/build/bin"
 if [ ! -f "$ARCHIVE" ]; then
@@ -19,47 +21,68 @@ if [ ! -f "$ARCHIVE" ]; then
 fi
 echo "$QEMU_SHA256  $ARCHIVE" | sha256sum -c -
 
-if [ ! -f "$SRC/configure" ]; then
+# Same mechanism as build-kernel.sh: pristine tarball content committed to a
+# local git repo and tagged `pristine`, patches applied with `git am`, and any
+# out-of-sync detection resets the tree exactly with `git reset --hard
+# pristine` + full replay.  The stamp (unlike the kernel's, this is new) also
+# catches a *removed* patch, which the dry-run check cannot see.
+fresh_sources=false
+if [ ! -d "$SRC/.git" ]; then
     rm -rf "$SRC"
     mkdir -p "$SRC"
     tar -xJf "$ARCHIVE" -C "$SRC" --strip-components=1
+    git -C "$SRC" "${GIT_ID[@]}" init -q -b main
+    git -C "$SRC" add -Af
+    git -C "$SRC" "${GIT_ID[@]}" commit -qm "pristine qemu-$QEMU_VERSION"
+    git -C "$SRC" tag pristine
+    fresh_sources=true
 fi
 
 patch_files=("$ROOT"/patches/qemu/*.patch)
-# Remove the retired NISV workaround from build trees where it was applied.
-if grep -q kvm_arm_is_read_only_virtio_shmem "$SRC/target/arm/kvm.c" 2>/dev/null; then
-    tar -xJf "$ARCHIVE" -C "$SRC" --strip-components=1 \
-        "qemu-$QEMU_VERSION/target/arm/kvm.c"
-    touch "$SRC/target/arm/kvm.c"
-fi
-restore_sources=false
-for patch_file in "${patch_files[@]}"; do
-    if ! patch -d "$SRC" -p1 --dry-run --silent <"$patch_file" >/dev/null 2>&1 &&
-        ! patch -d "$SRC" -p1 -R --dry-run --silent <"$patch_file" >/dev/null 2>&1; then
-        restore_sources=true
-        break
-    fi
-done
+stamp_file="$ROOT/build/.qemu-patch-stamp"
+stamp_now="$(for f in "${patch_files[@]}"; do sha256sum "$f"; done | sha256sum | cut -d' ' -f1)"
+stamp_old="$(cat "$stamp_file" 2>/dev/null || true)"
 
-if $restore_sources; then
-    mapfile -t source_files < <(
-        sed -n "s|^--- a/|qemu-$QEMU_VERSION/|p" "${patch_files[@]}" | sort -u
-    )
-    echo "patch set changed; restoring patched files from $(basename "$ARCHIVE")"
-    tar -xJf "$ARCHIVE" -C "$SRC" --strip-components=1 "${source_files[@]}"
+sync_sources=false
+if $fresh_sources; then
+    echo "fresh sources; applying patch set"
+    sync_sources=true
+elif [ -n "$stamp_old" ] && [ "$stamp_old" != "$stamp_now" ]; then
+    echo "patch set changed; resetting $SRC to pristine and replaying"
+    sync_sources=true
 fi
 
-for patch_file in "${patch_files[@]}"; do
-    if patch -d "$SRC" -p1 --dry-run --silent <"$patch_file" >/dev/null 2>&1; then
-        patch -d "$SRC" -p1 --silent <"$patch_file"
+if $sync_sources; then
+    git -C "$SRC" am --abort >/dev/null 2>&1 || true
+    git -C "$SRC" reset --hard --quiet pristine
+    for patch_file in "${patch_files[@]}"; do
+        git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
         echo "applied $(basename "$patch_file")"
-    elif patch -d "$SRC" -p1 -R --dry-run --silent <"$patch_file" >/dev/null 2>&1; then
-        echo "already applied: $(basename "$patch_file")"
-    else
-        echo "cannot apply $(basename "$patch_file") cleanly" >&2
-        exit 1
-    fi
-done
+    done
+else
+    # Stamp unchanged: each patch must be already applied (reverse check
+    # passes) or is applied now (forward check passes).  A patch failing
+    # both means the tree is out of sync with the set (hand-edited sources,
+    # a crashed `git am`); recover with reset + full replay.
+    git -C "$SRC" am --abort >/dev/null 2>&1 || true
+    for patch_file in "${patch_files[@]}"; do
+        if git -C "$SRC" apply --check "$patch_file"; then
+            git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
+            echo "applied $(basename "$patch_file")"
+        elif ! git -C "$SRC" apply --check --reverse "$patch_file"; then
+            echo "$SRC out of sync with the patch set; resetting to pristine and replaying"
+            git -C "$SRC" am --abort >/dev/null 2>&1 || true
+            git -C "$SRC" reset --hard --quiet pristine
+            for patch_file in "${patch_files[@]}"; do
+                git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
+                echo "applied $(basename "$patch_file")"
+            done
+            break
+        fi
+    done
+fi
+
+printf '%s\n' "$stamp_now" > "$stamp_file"
 
 if [ ! -f "$OUT/build.ninja" ]; then
     mkdir -p "$OUT"

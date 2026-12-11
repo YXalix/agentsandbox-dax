@@ -12,6 +12,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCHIVE="$ROOT/build/dl/linux-$KERNEL_VERSION.tar.xz"
 SRC="$ROOT/build/linux-$KERNEL_VERSION"
 OUT="$ROOT/build/linux-$KERNEL_VERSION-build"
+# Identity for the pristine commit and the `git am` committer fields.
+GIT_ID=(-c user.name=asdax-build -c user.email=asdax@build.local -c commit.gpgsign=false)
 
 mkdir -p "$ROOT/build/dl" "$ROOT/build/kernel"
 if [ ! -f "$ARCHIVE" ]; then
@@ -20,11 +22,21 @@ if [ ! -f "$ARCHIVE" ]; then
 fi
 echo "$KERNEL_SHA256  $ARCHIVE" | sha256sum -c -
 
+# The source tree is a throwaway local git repo: the pristine tarball content
+# is committed once and tagged `pristine`, then patches/kernel/*.patch are
+# applied on top with `git am`.  Out-of-sync detection below recovers by
+# `git reset --hard pristine` + full replay, which restores every file
+# exactly — a dropped patch cannot leave its changes (or files it added)
+# behind, and hand-edited sources are reverted too.
 fresh_sources=false
-if [ ! -f "$SRC/Makefile" ]; then
+if [ ! -d "$SRC/.git" ]; then
     rm -rf "$SRC"
     mkdir -p "$SRC"
     tar -xJf "$ARCHIVE" -C "$SRC" --strip-components=1
+    git -C "$SRC" "${GIT_ID[@]}" init -q -b main
+    git -C "$SRC" add -Af
+    git -C "$SRC" "${GIT_ID[@]}" commit -qm "pristine linux-$KERNEL_VERSION"
+    git -C "$SRC" tag pristine
     fresh_sources=true
 fi
 
@@ -33,47 +45,48 @@ stamp_file="$ROOT/build/.kernel-patch-stamp"
 stamp_now="$(for f in "${patch_files[@]}"; do sha256sum "$f"; done | sha256sum | cut -d' ' -f1)"
 stamp_old="$(cat "$stamp_file" 2>/dev/null || true)"
 
-need_restore=false
+sync_sources=false
 if $fresh_sources; then
-    :
+    echo "fresh sources; applying patch set"
+    sync_sources=true
 elif [ -n "$stamp_old" ] && [ "$stamp_old" != "$stamp_now" ]; then
-    # The patch set changed.  The dry-run idempotency check below cannot
+    # The patch set changed.  The per-patch idempotency check below cannot
     # detect a *removed* patch: its hunks would still reverse-apply on files
     # it shares with the remaining patches, so its changes would silently
-    # linger.  On any stamp change, restore every file referenced by the
-    # current set from the pristine tarball.
-    need_restore=true
-else
-    # Safety net for hand-edited sources: any patch failing both the forward
-    # and the reverse dry-run means the tree is out of sync with the set.
+    # linger.  Reset to pristine and replay the whole set.
+    echo "patch set changed; resetting $SRC to pristine and replaying"
+    sync_sources=true
+fi
+
+if $sync_sources; then
+    git -C "$SRC" am --abort >/dev/null 2>&1 || true
+    git -C "$SRC" reset --hard --quiet pristine
     for patch_file in "${patch_files[@]}"; do
-        if ! patch -d "$SRC" -p1 --dry-run --silent <"$patch_file" >/dev/null 2>&1 &&
-            ! patch -d "$SRC" -p1 -R --dry-run --silent <"$patch_file" >/dev/null 2>&1; then
-            need_restore=true
+        git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
+        echo "applied $(basename "$patch_file")"
+    done
+else
+    # Stamp unchanged: each patch must be already applied (reverse check
+    # passes) or is applied now (forward check passes).  A patch failing
+    # both means the tree is out of sync with the set (hand-edited sources,
+    # a crashed `git am`); recover with reset + full replay.
+    git -C "$SRC" am --abort >/dev/null 2>&1 || true
+    for patch_file in "${patch_files[@]}"; do
+        if git -C "$SRC" apply --check "$patch_file"; then
+            git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
+            echo "applied $(basename "$patch_file")"
+        elif ! git -C "$SRC" apply --check --reverse "$patch_file"; then
+            echo "$SRC out of sync with the patch set; resetting to pristine and replaying"
+            git -C "$SRC" am --abort >/dev/null 2>&1 || true
+            git -C "$SRC" reset --hard --quiet pristine
+            for patch_file in "${patch_files[@]}"; do
+                git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
+                echo "applied $(basename "$patch_file")"
+            done
             break
         fi
     done
 fi
-
-if $need_restore; then
-    mapfile -t source_files < <(
-        sed -n "s|^--- a/|linux-$KERNEL_VERSION/|p" "${patch_files[@]}" | sort -u
-    )
-    echo "patch set changed; restoring patched files from $(basename "$ARCHIVE")"
-    tar -xJf "$ARCHIVE" -C "$SRC" --strip-components=1 "${source_files[@]}"
-fi
-
-for patch_file in "${patch_files[@]}"; do
-    if patch -d "$SRC" -p1 --dry-run --silent <"$patch_file" >/dev/null 2>&1; then
-        patch -d "$SRC" -p1 --silent <"$patch_file"
-        echo "applied $(basename "$patch_file")"
-    elif patch -d "$SRC" -p1 -R --dry-run --silent <"$patch_file" >/dev/null 2>&1; then
-        echo "already applied: $(basename "$patch_file")"
-    else
-        echo "cannot apply $(basename "$patch_file") cleanly" >&2
-        exit 1
-    fi
-done
 
 printf '%s\n' "$stamp_now" > "$stamp_file"
 

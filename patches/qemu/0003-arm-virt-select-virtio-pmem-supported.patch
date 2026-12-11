@@ -13,9 +13,11 @@ vmemmap kernel patches against.
 Written against QEMU v11.1.4.
 ---
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6f5b2add6..f628cc06b 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -34,6 +34,7 @@ config ARM_VIRT
+@@ -33,6 +33,7 @@ config ARM_VIRT
+     select ACPI_VIOT
      select ACPI_PCIHP
      select ACPI_PCI_BRIDGE
 +    select VIRTIO_PMEM_SUPPORTED
