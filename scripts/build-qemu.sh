@@ -25,7 +25,25 @@ if [ ! -f "$SRC/configure" ]; then
     tar -xJf "$ARCHIVE" -C "$SRC" --strip-components=1
 fi
 
-for patch_file in "$ROOT"/patches/qemu/*.patch; do
+patch_files=("$ROOT"/patches/qemu/*.patch)
+restore_sources=false
+for patch_file in "${patch_files[@]}"; do
+    if ! patch -d "$SRC" -p1 --dry-run --silent <"$patch_file" >/dev/null 2>&1 &&
+        ! patch -d "$SRC" -p1 -R --dry-run --silent <"$patch_file" >/dev/null 2>&1; then
+        restore_sources=true
+        break
+    fi
+done
+
+if $restore_sources; then
+    mapfile -t source_files < <(
+        sed -n "s|^--- a/|qemu-$QEMU_VERSION/|p" "${patch_files[@]}" | sort -u
+    )
+    echo "patch set changed; restoring patched files from $(basename "$ARCHIVE")"
+    tar -xJf "$ARCHIVE" -C "$SRC" --strip-components=1 "${source_files[@]}"
+fi
+
+for patch_file in "${patch_files[@]}"; do
     if patch -d "$SRC" -p1 --dry-run --silent <"$patch_file" >/dev/null 2>&1; then
         patch -d "$SRC" -p1 --silent <"$patch_file"
         echo "applied $(basename "$patch_file")"
