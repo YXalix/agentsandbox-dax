@@ -37,7 +37,7 @@ pub async fn serve(cfg: Config, listen: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-fn router(app: Arc<App>) -> Router {
+pub(crate) fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/templates/aliases/{alias}", get(template_alias))

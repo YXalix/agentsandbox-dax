@@ -160,7 +160,8 @@ pub fn parse_size(spec: &str) -> Result<u64> {
 /// Names become directory names, so keep them simple.
 pub fn validate_name(name: &str) -> Result<()> {
     anyhow::ensure!(
-        !name.is_empty()
+        !matches!(name, "." | "..")
+            && !name.is_empty()
             && name.len() <= 64
             && name
                 .bytes()
@@ -168,4 +169,36 @@ pub fn validate_name(name: &str) -> Result<()> {
         "invalid name '{name}' (use letters, digits, '.', '_' or '-')"
     );
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_config(state_dir: &str) -> Config {
+    Config {
+        qemu: "/build/qemu-system-aarch64".into(),
+        virtiofsd: "/build/virtiofsd".into(),
+        kernel: "/build/Image".into(),
+        initrd: "/build/initramfs.cpio.gz".into(),
+        ublk: "/build/ublk".into(),
+        ublk_cow: "/build/asdax-ublk-cow".into(),
+        mkfs_erofs: "/build/mkfs.erofs".into(),
+        state_dir: state_dir.into(),
+        runtime_dir: "/run".into(),
+        ports: (20_000, 40_000),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_name;
+
+    #[test]
+    fn keeps_names_inside_the_templates_directory() {
+        assert!(validate_name("osworld-dax.v2_1").is_ok());
+        assert!(validate_name("..v2").is_ok());
+
+        for name in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(validate_name(name).is_err(), "{name:?}");
+        }
+        assert!(validate_name(&"a".repeat(65)).is_err());
+    }
 }

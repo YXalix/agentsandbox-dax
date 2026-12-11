@@ -2,6 +2,7 @@
 //! root filesystems served by either virtiofs DAX or direct-I/O ublk.
 
 mod api;
+mod client;
 mod config;
 mod overlay;
 mod proxy;
@@ -28,6 +29,14 @@ use crate::config::{Artefacts, Config};
 struct Cli {
     #[command(flatten)]
     artefacts: Artefacts,
+    /// The running service that the sandbox commands talk to
+    #[arg(
+        long,
+        global = true,
+        env = "ASDAX_API_URL",
+        default_value = "http://127.0.0.1:8000"
+    )]
+    api_url: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -42,10 +51,15 @@ enum Command {
         #[arg(long, default_value = "20000-40000")]
         port_range: String,
     },
-    /// Build and inspect templates
+    /// Build, inspect and delete templates
     Template {
         #[command(subcommand)]
         command: TemplateCommand,
+    },
+    /// Create, list, inspect and delete sandboxes through a running service
+    Sandbox {
+        #[command(subcommand)]
+        command: client::SandboxCommand,
     },
 }
 
@@ -55,6 +69,8 @@ enum TemplateCommand {
     Build(template::BuildArgs),
     /// List templates
     List,
+    /// Delete templates and what they hold
+    Delete(template::DeleteArgs),
 }
 
 #[tokio::main]
@@ -79,14 +95,14 @@ async fn run() -> anyhow::Result<()> {
             cfg.ports = config::parse_port_range(&port_range)?;
             api::serve(cfg, listen).await
         }
-        Command::Template {
-            command: TemplateCommand::Build(args),
-        } => {
-            cfg.check()?;
-            template::build(&cfg, &args).await
-        }
-        Command::Template {
-            command: TemplateCommand::List,
-        } => template::list(&cfg),
+        Command::Template { command } => match command {
+            TemplateCommand::Build(args) => {
+                cfg.check()?;
+                template::build(&cfg, &args).await
+            }
+            TemplateCommand::List => template::list(&cfg),
+            TemplateCommand::Delete(args) => template::delete(&cfg, &args.names).await,
+        },
+        Command::Sandbox { command } => client::run(&cli.api_url, command).await,
     }
 }

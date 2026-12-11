@@ -24,7 +24,7 @@ use tracing::error;
 
 use crate::sandbox::{App, NotFound};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub type HttpClient = Client<HttpConnector, UnsyncBoxBody<Bytes, BoxError>>;
 

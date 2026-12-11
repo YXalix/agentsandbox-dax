@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use tokio::io::copy;
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::{Config, parse_size, validate_name};
 use crate::overlay;
@@ -156,6 +157,13 @@ pub struct BuildArgs {
     pub force: bool,
 }
 
+#[derive(Args, Debug)]
+pub struct DeleteArgs {
+    /// Names of the templates to delete
+    #[arg(value_name = "NAME", required = true)]
+    pub names: Vec<String>,
+}
+
 fn validate_build(args: &BuildArgs) -> Result<()> {
     validate_name(&args.name)?;
     anyhow::ensure!(
@@ -216,9 +224,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
             "template '{}' already exists, pass --force to rebuild",
             args.name
         );
-        if let Ok(meta) = load(cfg, &args.name) {
-            release_shared(cfg, &dir, &meta).await?;
-        }
+        release_shared(cfg, &dir, load(cfg, &args.name).ok().as_ref()).await?;
         std::fs::remove_dir_all(&dir)
             .with_context(|| format!("remove old template in {}", dir.display()))?;
     }
@@ -332,7 +338,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     .await;
     if let Err(error) = built {
         let diagnosis = diagnose(&scratch);
-        let _ = release_shared(cfg, &dir, &meta).await;
+        let _ = release_shared(cfg, &dir, Some(&meta)).await;
         let _ = std::fs::remove_dir_all(&dir);
         bail!("{error:#}\n{diagnosis}");
     }
@@ -362,9 +368,12 @@ async fn mount_erofs(image: &Path, lower: &Path) -> Result<()> {
     .await
 }
 
-async fn release_shared(cfg: &Config, dir: &Path, meta: &TemplateMeta) -> Result<()> {
-    for id in [meta.rootfs_device, meta.memory_device]
+/// Delete the ublk devices a template shares with its sandboxes and unmount
+/// its EROFS lower.
+async fn release_shared(cfg: &Config, dir: &Path, meta: Option<&TemplateMeta>) -> Result<()> {
+    for id in meta
         .into_iter()
+        .flat_map(|meta| [meta.rootfs_device, meta.memory_device])
         .flatten()
     {
         ublk::delete(cfg, id).await?;
@@ -442,7 +451,7 @@ async fn import(id: &str, rootfs: &Path) -> Result<ImageSettings> {
 }
 
 /// `K=V`
-fn parse_env(spec: &str) -> Result<(String, String)> {
+pub(crate) fn parse_env(spec: &str) -> Result<(String, String)> {
     let (key, value) = spec
         .split_once('=')
         .with_context(|| format!("environment variable '{spec}', expected K=V"))?;
@@ -483,6 +492,132 @@ pub fn list(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Delete templates together with what they hold: the ublk devices they share
+/// with their sandboxes, their EROFS mount, then the directory.
+pub async fn delete(cfg: &Config, names: &[String]) -> Result<()> {
+    let mut failed = 0;
+    for name in names {
+        if let Err(error) = remove(cfg, name).await {
+            error!("deleting template '{name}': {error:#}");
+            failed += 1;
+        }
+    }
+    anyhow::ensure!(
+        failed == 0,
+        "failed to delete {failed} of {} templates",
+        names.len()
+    );
+    Ok(())
+}
+
+async fn remove(cfg: &Config, name: &str) -> Result<()> {
+    validate_name(name)?;
+    let dir = cfg.template(name);
+    anyhow::ensure!(dir.is_dir(), "not found in {}", cfg.templates().display());
+    // meta.json is written last, so an interrupted build leaves a directory without it.
+    let meta = match load(cfg, name) {
+        Ok(meta) => Some(meta),
+        Err(_) => {
+            warn!(
+                "template '{name}' has no readable {META}; a device of an interrupted build may remain, see `ublk list`"
+            );
+            None
+        }
+    };
+    if let Some(meta) = &meta {
+        let users = users(&dir, meta);
+        anyhow::ensure!(
+            users.is_empty(),
+            "in use by {}; delete its sandboxes first (asdax sandbox list --template {name})",
+            users
+                .iter()
+                .map(|(pid, program)| format!("{program} ({pid})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    release_shared(cfg, &dir, meta.as_ref())
+        .await
+        .with_context(|| format!("release what template '{name}' holds"))?;
+    std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+    info!("template '{name}' deleted");
+    Ok(())
+}
+
+/// The processes that still use the template, as PID and program.  Deleting
+/// it under them takes the root filesystem or the memory of their sandboxes
+/// away.
+fn users(dir: &Path, meta: &TemplateMeta) -> Vec<(u32, String)> {
+    let Ok(dir) = dir.canonicalize() else {
+        return Vec::new();
+    };
+    let devices: Vec<PathBuf> = [meta.rootfs_device, meta.memory_device]
+        .into_iter()
+        .flatten()
+        .map(ublk::device_path)
+        .collect();
+    let mut users = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline"))
+            && uses(&cmdline, &entry.path(), &dir, &devices)
+        {
+            users.push((pid, program(&cmdline)));
+        }
+    }
+    users.sort_unstable();
+    users
+}
+
+/// How a process calls itself: the last component of its first argument.
+fn program(cmdline: &[u8]) -> String {
+    let first = cmdline.split(|byte| *byte == 0).next().unwrap_or_default();
+    Path::new(OsStr::from_bytes(first))
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Whether the process in `/proc/<pid>` names the template on its command
+/// line: a sandbox's QEMU opens the devices a ublk template shares, while its
+/// virtiofsd serves the EROFS lower and its memory COW helper reads
+/// `memory.raw`, both from the template directory.
+fn uses(cmdline: &[u8], proc: &Path, dir: &Path, devices: &[PathBuf]) -> bool {
+    let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+    args.iter().enumerate().any(|(i, arg)| {
+        devices.iter().any(|device| opens(arg, device))
+            || matches!(*arg, b"--shared-dir" | b"--origin")
+                && args[i + 1..]
+                    .first()
+                    .and_then(|path| argument(proc, path))
+                    .is_some_and(|path| path.starts_with(dir))
+    })
+}
+
+/// Whether one of QEMU's options names `device`:
+/// `-drive file=/dev/ublkb7,...` or `memory-backend-file,...,mem-path=/dev/ublkb7,...`.
+fn opens(arg: &[u8], device: &Path) -> bool {
+    let device = device.as_os_str().as_bytes();
+    arg.windows(device.len()).enumerate().any(|(i, window)| {
+        window == device
+            && arg[i + device.len()..]
+                .first()
+                .is_none_or(|next| *next == b',')
+    })
+}
+
+/// What the process names with `path`, resolved the way the kernel would:
+/// relative to its working directory.
+fn argument(proc: &Path, path: &[u8]) -> Option<PathBuf> {
+    std::fs::canonicalize(proc.join("cwd").join(OsStr::from_bytes(path))).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,5 +643,192 @@ mod tests {
         assert_eq!(image.env.get("EMPTY").map(String::as_str), Some(""));
         assert_eq!(image.workdir, None);
         assert_eq!(image.user.as_deref(), Some("root"));
+    }
+
+    /// A shell blocked on stdin with `flag path` on its command line, stopped
+    /// when dropped.
+    struct Running(std::process::Child);
+
+    impl Running {
+        fn spawn(flag: &str, path: &Path) -> Self {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "read never", flag])
+                .arg(path)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("asdax-{tag}-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn meta() -> TemplateMeta {
+        TemplateMeta {
+            name: "base".into(),
+            mode: Mode::Dax,
+            window: 2 << 30,
+            memory_mib: 1024,
+            smp: 2,
+            accel: Accel::Tcg,
+            cpu: "max".into(),
+            backing: "/state/templates/base/rootfs.erofs".into(),
+            rootfs_device: None,
+            memory_device: None,
+            disk: 20 << 30,
+            image: ImageSettings::default(),
+        }
+    }
+
+    fn cmdline(args: &[&str]) -> Vec<u8> {
+        args.iter()
+            .flat_map(|arg| [arg.as_bytes(), &[0]].concat())
+            .collect()
+    }
+
+    #[test]
+    fn matches_template_users_on_their_command_lines() {
+        let root = temp_root("users").canonicalize().unwrap();
+        for name in ["base/lower", "base-v1/lower"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("base").join(MEMORY), b"").unwrap();
+        let dir = root.join("base");
+        let path = |path: &Path| path.display().to_string();
+        let here = Path::new("/proc/self");
+        let no_devices = [];
+
+        // The virtiofsd serving the lower and the COW helper reading the memory.
+        assert!(uses(
+            &cmdline(&["virtiofsd", "--shared-dir", &path(&dir.join("lower"))]),
+            here,
+            &dir,
+            &no_devices
+        ));
+        assert!(uses(
+            &cmdline(&["asdax-ublk-cow", "--origin", &path(&dir.join(MEMORY))]),
+            here,
+            &dir,
+            &no_devices
+        ));
+        // Another template whose name extends this one's, and another flag.
+        assert!(!uses(
+            &cmdline(&[
+                "virtiofsd",
+                "--shared-dir",
+                &path(&root.join("base-v1/lower"))
+            ]),
+            here,
+            &dir,
+            &no_devices
+        ));
+        assert!(!uses(
+            &cmdline(&["asdax-ublk-cow", "--cow", &path(&dir.join(MEMORY))]),
+            here,
+            &dir,
+            &no_devices
+        ));
+        // Relative to the working directory of the process, as the kernel sees it.
+        assert!(uses(
+            &cmdline(&["--origin", "Cargo.toml"]),
+            here,
+            &std::env::current_dir().unwrap().canonicalize().unwrap(),
+            &no_devices
+        ));
+
+        // The QEMU of a sandbox of a ublk template opens the shared devices.
+        let devices = [ublk::device_path(7), ublk::device_path(30)];
+        assert!(uses(
+            &cmdline(&[
+                "-drive",
+                "file=/dev/ublkb7,if=none,id=lower,format=raw,cache=none,readonly=on"
+            ]),
+            here,
+            &dir,
+            &devices
+        ));
+        assert!(uses(
+            &cmdline(&[
+                "memory-backend-file,id=mem,size=1024M,mem-path=/dev/ublkb30,share=off,readonly=on,rom=off,discard-data=off"
+            ]),
+            here,
+            &dir,
+            &devices
+        ));
+        assert!(!uses(
+            &cmdline(&["-drive", "file=/dev/ublkb70,if=none,id=lower"]),
+            here,
+            &dir,
+            &devices
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_the_processes_of_a_template() {
+        let root = temp_root("proc");
+        std::fs::create_dir_all(root.join("base/lower")).unwrap();
+        std::fs::create_dir_all(root.join("other/lower")).unwrap();
+        let dir = root.join("base");
+
+        let user = Running::spawn("--shared-dir", &dir.join("lower"));
+        let _other = Running::spawn("--shared-dir", &root.join("other/lower"));
+        assert_eq!(users(&dir, &meta()), vec![(user.0.id(), "sh".into())]);
+
+        drop((user, _other));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_a_template_in_use() {
+        let root = temp_root("delete");
+        let cfg = crate::config::test_config(root.to_str().unwrap());
+        let dir = cfg.template("base");
+        std::fs::create_dir_all(dir.join("lower")).unwrap();
+        std::fs::write(dir.join(META), serde_json::to_vec(&meta()).unwrap()).unwrap();
+
+        let user = Running::spawn("--shared-dir", &dir.join("lower"));
+        let error = remove(&cfg, "base").await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "in use by sh ({}); delete its sandboxes first (asdax sandbox list --template base)",
+                user.0.id()
+            )
+        );
+        assert!(dir.join(META).is_file());
+
+        drop(user);
+        remove(&cfg, "base").await.unwrap();
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_removes_what_an_interrupted_build_left() {
+        let root = temp_root("delete");
+        let cfg = crate::config::test_config(root.to_str().unwrap());
+        let half_built = cfg.template("half-built");
+        std::fs::create_dir_all(half_built.join("build")).unwrap();
+
+        let error = delete(&cfg, &["half-built".into(), "..".into(), "missing".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "failed to delete 2 of 3 templates");
+        assert!(!half_built.exists());
+        // `..` is the directory of all templates; `missing` is not one.
+        assert_eq!(std::fs::read_dir(cfg.templates()).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

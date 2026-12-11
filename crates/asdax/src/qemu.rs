@@ -490,18 +490,7 @@ mod tests {
     use crate::template::ImageSettings;
 
     fn config() -> Config {
-        Config {
-            qemu: "/build/qemu-system-aarch64".into(),
-            virtiofsd: "/build/virtiofsd".into(),
-            kernel: "/build/Image".into(),
-            initrd: "/build/initramfs.cpio.gz".into(),
-            ublk: "/build/ublk".into(),
-            ublk_cow: "/build/asdax-ublk-cow".into(),
-            mkfs_erofs: "/build/mkfs.erofs".into(),
-            state_dir: "/state".into(),
-            runtime_dir: "/run".into(),
-            ports: (20_000, 40_000),
-        }
+        crate::config::test_config("/state")
     }
 
     fn dax_meta() -> TemplateMeta {

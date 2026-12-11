@@ -23,6 +23,9 @@
 - 支持从 Docker 镜像或已有 rootfs 目录构建模板。
 - 模板由 `memory.raw`、`snapshot.vmstate` 和 `rootfs.erofs` 组成，恢复快照时不重复传输整份 RAM。
 - 支持 E2B SDK 创建、列表、查询、命令与文件接口、超时、kill，以及 envd 反向代理。
+- `asdax sandbox` 不依赖 SDK，通过运行中的服务创建、列表、查询、设置超时和删除沙箱。
+- `asdax template delete` 删除模板并释放它占用的 ublk 设备和 EROFS 挂载；模板仍被沙箱进程使用时拒绝删除。
+- 服务端未实现 `POST /sandboxes/{id}/connect`，SDK 的 `Sandbox.connect` 无法接入已有沙箱，包括 `asdax sandbox create` 创建的。
 - 仅支持 continuous 生命周期，尚未实现 pause/resume 和暂停后的持久化。
 - 当前构建目标为 aarch64；TCG 可做功能验证，性能测试需要 `/dev/kvm` 和 `--accel kvm`，且模板必须按实际加速器重新构建。
 - `nodax + TCG` 会在模板构建时直接报错。
@@ -98,6 +101,8 @@ target/release/asdax template list
 
 从 Docker 镜像构建时，把 `--rootfs build/testroot` 替换为例如 `--image alpine:3.20`。
 
+不再需要的模板用 `target/release/asdax template delete <name>` 删除，可一次给出多个名字。
+
 ### 2. 启动服务
 
 ```bash
@@ -106,7 +111,27 @@ target/release/asdax serve \
   --port-range 22000-22100
 ```
 
-### 3. 运行 SDK 冒烟测试
+### 3. 用命令行管理沙箱
+
+```bash
+target/release/asdax sandbox create test-dax --timeout 600 --env FOO=bar
+target/release/asdax sandbox list
+target/release/asdax sandbox list --template test-dax
+target/release/asdax sandbox get <sandbox-id>
+target/release/asdax sandbox timeout <sandbox-id> 600
+target/release/asdax sandbox delete <sandbox-id>      # kill 是同一个命令
+```
+
+`sandbox` 子命令访问 `--api-url` 指向的运行中的服务（默认 `http://127.0.0.1:8000`，也可用 `ASDAX_API_URL`），接口与 E2B SDK 相同。`create` 只在标准输出打印沙箱 ID，便于脚本使用：
+
+```bash
+id=$(target/release/asdax sandbox create test-dax)
+target/release/asdax sandbox delete "$id"
+```
+
+这组命令只管理生命周期。SDK 只能对 `Sandbox.create` 返回的实例执行命令，`Sandbox.connect` 尚不可用；要对 CLI 创建的沙箱执行命令或读写文件，直接向服务发送带 `E2b-Sandbox-Id: <sandbox-id>` 请求头的 envd 请求。
+
+### 4. 运行 SDK 冒烟测试
 
 在另一个终端执行：
 
@@ -170,6 +195,8 @@ build/state/sandboxes/<id>/
 ```
 
 `qmp.sock`、`gate.sock` 和 `vfsd.sock` 位于 `runtime` 指向的短路径，不使用沙箱状态目录，因此 checkout 路径超过 Unix socket 的 `SUN_LEN` 限制也能启动。运行目录随 VM 销毁自动删除，服务重启时也会通过 `runtime` 链接清理陈旧目录。可用 `ASDAX_RUNTIME_DIR` 或全局 `--runtime-dir` 修改位置。
+
+`asdax template delete <name>...` 先删除模板共享的 ublk 设备并卸载 `lower`，再删除目录。`meta.json` 无法读取的模板（例如中断的构建留下的）同样可以删除，但其中断前创建的设备可能残留，可用 `ublk list` 检查。有沙箱进程仍在使用模板时命令会拒绝执行并给出进程号，先删除这些沙箱：`asdax sandbox list --template <name>`。
 
 可通过全局参数或对应 `ASDAX_*` 环境变量覆盖 QEMU、virtiofsd、内核、initramfs、ublk 和状态目录路径，详见：
 
