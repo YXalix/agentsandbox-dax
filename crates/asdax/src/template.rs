@@ -3,25 +3,24 @@
 //! Layout of `state/templates/<name>/`:
 //!   `meta.json`         what the sandbox VMs need to look like the template VM
 //!   `snapshot.vmstate`  guest state with PID 1 waiting on the gate
-//!   `rootfs/`           docker export (when built with `--image`)
-//!   `rootfs.ext4`       shared lower of ublk and virtiofs templates
+//!   `rootfs/`           unpacked image tree (when built with `--image`)
+//!   `rootfs.ext4`       shared ext4 lower of ublk and virtiofs templates
+//!   `rootfs.erofs`      shared EROFS lower, selected with `--lower erofs`
 //!   `memory.raw`        template RAM, shared through per-sandbox COW devices
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use tokio::io::copy;
-use tokio::process::Command;
 use tracing::{error, info, warn};
 
 use crate::config::{Config, parse_size, validate_name};
+use crate::oci;
 use crate::overlay;
 use crate::qemu::{Accel, Mode, Root, Vm, VmOptions, diagnose};
 use crate::ublk;
@@ -47,6 +46,10 @@ pub struct TemplateMeta {
     pub cpu: String,
     /// Shared ext4 lower; the guest mounts it read-only.
     pub backing: PathBuf,
+    /// Format the lower was built as; `ext4` for templates predating the
+    /// field.
+    #[serde(default)]
+    pub lower_fs: LowerFs,
     /// Shared direct-I/O ext4 device in ublk mode.
     #[serde(default)]
     pub rootfs_device: Option<u32>,
@@ -67,26 +70,50 @@ pub struct ImageSettings {
     pub user: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct DockerConfig {
-    env: Vec<String>,
-    workdir: Option<String>,
-    user: Option<String>,
-}
-
-impl From<DockerConfig> for ImageSettings {
-    fn from(config: DockerConfig) -> Self {
+impl ImageSettings {
+    /// Build from the raw ENV/WORKDIR/USER entries an image config carries.
+    pub(crate) fn from_parts(
+        env: Vec<String>,
+        workdir: Option<String>,
+        user: Option<String>,
+    ) -> Self {
         Self {
-            env: config
-                .env
+            env: env
                 .into_iter()
                 .map(|entry| match entry.split_once('=') {
                     Some((key, value)) => (key.to_string(), value.to_string()),
                     None => (entry, String::new()),
                 })
                 .collect(),
-            workdir: config.workdir.filter(|workdir| !workdir.is_empty()),
-            user: config.user.filter(|user| !user.is_empty()),
+            workdir: workdir.filter(|workdir| !workdir.is_empty()),
+            user: user.filter(|user| !user.is_empty()),
+        }
+    }
+}
+
+/// Format of the template's read-only lower: `ext4` is what the DAX writable
+/// mappings rely on, `erofs` is the smaller read-only image (the guest mounts
+/// either read-only below its overlayfs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum LowerFs {
+    #[default]
+    Ext4,
+    Erofs,
+}
+
+impl LowerFs {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Erofs => "erofs",
+        }
+    }
+
+    /// File name the lower takes inside the template directory.
+    pub fn backing_name(&self) -> &'static str {
+        match self {
+            Self::Ext4 => "rootfs.ext4",
+            Self::Erofs => "rootfs.erofs",
         }
     }
 }
@@ -125,6 +152,10 @@ pub struct BuildArgs {
     /// Use this directory as the rootfs layer, in place (it is not copied)
     #[arg(long, conflicts_with = "image")]
     pub rootfs: Option<PathBuf>,
+
+    /// Format of the read-only lower built from the rootfs
+    #[arg(long, value_enum, default_value_t = LowerFs::Ext4)]
+    pub lower: LowerFs,
 
     #[arg(long, value_enum, default_value_t = Mode::Dax)]
     pub mode: Mode,
@@ -207,6 +238,7 @@ fn template_meta(
         }
         .to_string(),
         backing,
+        lower_fs: args.lower,
         rootfs_device,
         memory_device: None,
         disk: args.disk,
@@ -233,40 +265,57 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     std::fs::create_dir_all(&scratch)?;
 
     let started = Instant::now();
+    let backing = dir.join(args.lower.backing_name());
     let (rootfs, mut image) = match (&args.image, &args.rootfs) {
-        (Some(image), _) => (
-            dir.join("rootfs"),
-            docker_export(image, &dir.join("rootfs")).await?,
-        ),
-        (None, Some(rootfs)) => (rootfs.canonicalize()?, ImageSettings::default()),
+        (Some(image), _) => {
+            // regctl pulls the image; oci.rs applies the layers, formats the
+            // lower (cached by manifest digest) and links it into `backing`.
+            // The unpacked tree stays in the scratch, unless the cached lower
+            // made the extraction unnecessary.
+            let source =
+                oci::convert_image_to_lower(cfg, image, args.lower, &scratch, &backing).await?;
+            (source.tree, source.settings)
+        }
+        (None, Some(rootfs)) => (Some(rootfs.canonicalize()?), ImageSettings::default()),
         (None, None) => bail!("pass --image or --rootfs"),
     };
     image.env.extend(args.env.clone());
-    anyhow::ensure!(
-        rootfs.is_dir(),
-        "rootfs {} is not a directory",
-        rootfs.display()
-    );
-    match ["init", "sbin/init", "bin/init", "bin/sh"]
-        .iter()
-        .find(|init| rootfs.join(init).symlink_metadata().is_ok())
-    {
-        // The order tools-image/pivot-init tries them.
-        Some(init) => info!("image init: /{init}"),
-        None => warn!("no /init, /sbin/init, /bin/init or /bin/sh in the rootfs"),
+    // The tree is absent on a lower cache hit; the cached image was built
+    // from it, so there is nothing left to check.
+    if let Some(rootfs) = &rootfs {
+        anyhow::ensure!(
+            rootfs.is_dir(),
+            "rootfs {} is not a directory",
+            rootfs.display()
+        );
+        match ["init", "sbin/init", "bin/init", "bin/sh"]
+            .iter()
+            .find(|init| rootfs.join(init).symlink_metadata().is_ok())
+        {
+            // The order tools-image/pivot-init tries them.
+            Some(init) => info!("image init: /{init}"),
+            None => warn!("no /init, /sbin/init, /bin/init or /bin/sh in the rootfs"),
+        }
     }
 
-    let backing = dir.join("rootfs.ext4");
-    ublk::make_rootfs(&backing, &rootfs).await?;
+    // The OCI path already built and linked the lower; a `--rootfs` input is
+    // formatted here, uncached.
+    if args.image.is_none() {
+        oci::format_lower(cfg, args.lower, rootfs.as_deref().unwrap(), &backing).await?;
+    }
     if !args.mode.uses_ublk() {
         let lower = dir.join("lower");
         std::fs::create_dir_all(&lower)?;
-        mount_ext4(&backing, &lower).await?;
+        match args.lower {
+            LowerFs::Ext4 => mount_ext4(&backing, &lower).await?,
+            LowerFs::Erofs => mount_erofs(&backing, &lower).await?,
+        }
     }
     info!(
-        "rootfs ready in {:.1}s ({} mode)",
+        "rootfs ready in {:.1}s ({} mode, {} lower)",
         started.elapsed().as_secs_f64(),
-        args.mode.name()
+        args.mode.name(),
+        args.lower.name()
     );
 
     let rootfs_device = if args.mode.uses_ublk() {
@@ -360,7 +409,26 @@ async fn mount_ext4(image: &Path, lower: &Path) -> Result<()> {
             OsStr::new("-t"),
             OsStr::new("ext4"),
             OsStr::new("-o"),
+            // Writable, so DAX `setupmapping` can always open its files
+            // O_RDWR and QEMU keeps a writable shared memslot.
             OsStr::new("loop,rw,noatime"),
+            image.as_os_str(),
+            lower.as_os_str(),
+        ],
+    )
+    .await
+}
+
+/// EROFS mounts read-only only; the DAX mappings through it are read-only
+/// too, which the QEMU dcache-clean patch covers under KVM.
+async fn mount_erofs(image: &Path, lower: &Path) -> Result<()> {
+    util::run(
+        Path::new("mount"),
+        &[
+            OsStr::new("-t"),
+            OsStr::new("erofs"),
+            OsStr::new("-o"),
+            OsStr::new("loop,ro"),
             image.as_os_str(),
             lower.as_os_str(),
         ],
@@ -380,78 +448,6 @@ async fn release_shared(cfg: &Config, dir: &Path, meta: Option<&TemplateMeta>) -
     }
     overlay::umount(&dir.join("lower"))?;
     Ok(())
-}
-
-/// `docker export` of `image` unpacked into `rootfs`, plus the image's
-/// environment.
-async fn docker_export(image: &str, rootfs: &Path) -> Result<ImageSettings> {
-    let container = format!("asdax-tpl-{}", uuid::Uuid::new_v4());
-    let created = Command::new("docker")
-        // Some images (for example Dockerfiles with only FROM/COPY) have
-        // neither ENTRYPOINT nor CMD, and docker refuses to create them
-        // without a command. The container is only exported, never started,
-        // so any command works here.
-        .args(["create", "--name", &container, image, "/bin/true"])
-        .output()
-        .await?;
-    anyhow::ensure!(
-        created.status.success(),
-        "docker create {image}: {}",
-        String::from_utf8_lossy(&created.stderr).trim()
-    );
-    let id = String::from_utf8_lossy(&created.stdout).trim().to_string();
-    let imported = import(&id, rootfs).await;
-    let removed = Command::new("docker")
-        .args(["rm", "-f", &id])
-        .output()
-        .await;
-    if let Ok(removed) = &removed
-        && !removed.status.success()
-    {
-        warn!(
-            "docker rm {id}: {}",
-            String::from_utf8_lossy(&removed.stderr).trim()
-        );
-    }
-    imported
-}
-
-async fn import(id: &str, rootfs: &Path) -> Result<ImageSettings> {
-    // The container's config, as far as a running sandbox needs it.
-    let inspected = Command::new("docker")
-        .args([
-            "inspect",
-            "--format",
-            r#"{"env":{{json .Config.Env}},"workdir":{{json .Config.WorkingDir}},"user":{{json .Config.User}}}"#,
-            id,
-        ])
-        .output()
-        .await?;
-    anyhow::ensure!(inspected.status.success(), "docker inspect {id} failed");
-    let config: DockerConfig = serde_json::from_slice(&inspected.stdout)?;
-    let image = ImageSettings::from(config);
-
-    std::fs::create_dir_all(rootfs)?;
-    let mut export = Command::new("docker")
-        .args(["export", id])
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut tar = Command::new("tar")
-        .args(["--xattrs", "--xattrs-include=*", "-xpf", "-", "-C"])
-        .arg(rootfs)
-        .stdin(Stdio::piped())
-        .spawn()?;
-    let mut stream = export.stdout.take().context("docker export stdout")?;
-    let mut stdin = tar.stdin.take().context("tar stdin")?;
-    let piped = copy(&mut stream, &mut stdin).await;
-    drop(stdin);
-    let (packed, exported) = tokio::join!(tar.wait(), export.wait());
-    anyhow::ensure!(
-        exported.as_ref().is_ok_and(|status| status.success())
-            && packed.as_ref().is_ok_and(|status| status.success()),
-        "docker export {id} failed (docker {exported:?}, tar {packed:?}, pipe {piped:?})"
-    );
-    Ok(image)
 }
 
 /// `K=V`
@@ -625,6 +621,7 @@ fn argument(proc: &Path, path: &[u8]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
 
     #[test]
     fn parses_environment_variable() {
@@ -637,16 +634,29 @@ mod tests {
     }
 
     #[test]
-    fn converts_docker_image_settings() {
-        let config: DockerConfig =
-            serde_json::from_str(r#"{"env":["PATH=/usr/bin","EMPTY"],"workdir":"","user":"root"}"#)
-                .unwrap();
-        let image = ImageSettings::from(config);
+    fn converts_image_config_settings() {
+        let image = ImageSettings::from_parts(
+            vec!["PATH=/usr/bin".into(), "EMPTY".into()],
+            String::new().into(),
+            Some("root".into()),
+        );
 
         assert_eq!(image.env.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert_eq!(image.env.get("EMPTY").map(String::as_str), Some(""));
         assert_eq!(image.workdir, None);
         assert_eq!(image.user.as_deref(), Some("root"));
+    }
+
+    /// Templates built before `lower_fs` existed keep loading as ext4.
+    #[test]
+    fn old_template_meta_defaults_to_ext4() {
+        let meta: TemplateMeta = serde_json::from_str(
+            r#"{"name":"base","mode":"ublk","window":0,"memory_mib":1024,"smp":2,
+                "accel":"tcg","cpu":"max","backing":"/state/templates/base/rootfs.ext4",
+                "disk":21474836480,"image":{"env":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.lower_fs, LowerFs::Ext4);
     }
 
     /// A shell blocked on stdin with `flag path` on its command line, stopped
@@ -688,6 +698,7 @@ mod tests {
             accel: Accel::Tcg,
             cpu: "max".into(),
             backing: "/state/templates/base/rootfs.ext4".into(),
+            lower_fs: LowerFs::Ext4,
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,

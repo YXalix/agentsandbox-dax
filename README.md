@@ -37,9 +37,9 @@
 - Linux aarch64，root 权限。
 - 支持 edition 2024 的 Rust 工具链和 Cargo。
 - 宿主机加载 `ublk_drv`，支持 ext4 挂载，并安装系统 `ublk` 工具，默认路径为 `/usr/local/sbin/ublk`。
-- 模板构建需要系统 `mke2fs` 和 `du`；构建 QEMU、内核和 initramfs 需要相应的基础编译工具。
+- 模板构建需要系统 `mke2fs`、`du`、`tar`、`gzip` 与 `zstd`，以及仓库内的 `build/bin/mkfs.erofs`（`make erofs`）和 `build/bin/regctl`（`make regctl`）；构建 QEMU、内核和 initramfs 需要相应的基础编译工具。
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
-- 使用 `--image` 构建模板时需要可用的 Docker；使用 `--rootfs` 时不需要。
+- 使用 `--image` 构建模板不需要 Docker：`regctl` 直接从 registry 拉取 OCI blob（认证沿用 docker 的凭据配置）；使用 `--rootfs` 时不需要网络。
 - Rust 构建所需的源码均在本仓库内，不依赖相邻目录。`crates/storage-util` 和 `crates/uvm-ublk` 内置自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`，仅保留 COW 所需模块；MIT 许可证随各 crate 附带。
 
 ## 构建
@@ -98,7 +98,7 @@ target/release/asdax template list
 
 以上默认使用 TCG。到 KVM 机器上测试时添加 `--accel kvm`，不要复用 TCG 模板快照。
 
-从 Docker 镜像构建时，把 `--rootfs build/testroot` 替换为例如 `--image alpine:3.20`。镜像没有 `ENTRYPOINT`/`CMD` 也可以构建：导入时只用 `docker create` 加一个占位命令（`/bin/true`）创建临时容器后 `docker export`，容器不会启动。
+从镜像构建时，把 `--rootfs build/testroot` 替换为例如 `--image alpine:3.20`。构建不经过 Docker：`regctl` 直接拉取该平台 manifest 与层 blob（镜像没有 `ENTRYPOINT`/`CMD` 也能构建，ENV/WORKDIR/USER 取自镜像 config），逐层应用（含 OCI whiteout）后按 `--lower` 指定的格式做成只读 lower：`ext4`（默认，行为同前）或 `erofs`。镜像按 manifest digest 缓存在 `build/state/cache/`：同镜像同格式重建直接链接缓存的 lower，OCI layout 也按 digest 复用；该目录是普通文件，可随时删除。
 
 不再需要的模板用 `target/release/asdax template delete <name>` 删除，可一次给出多个名字。
 
@@ -175,7 +175,7 @@ target/release/asdax template build \
   --accel kvm --window 2G --memory 1G --smp 2 --disk 1G --force
 ```
 
-同时确认 `build/bin/virtiofsd` 与当前源码一致。当前 virtiofsd 对 DAX `setupmapping` 统一使用 `O_RDWR`，QEMU 据此建立 `PROT_READ|PROT_WRITE + MAP_SHARED` 的 VMA 和可写 memslot，不再使用只读 EROFS、私有 COW 或 `0003` 的 NISV 指令跳过 workaround。guest 自己的只读页表和 overlayfs 写隔离不变。QEMU 补丁仍会在回复 `SHMEM_MAP` 前提交 MemoryRegion，并避免 vhost memtable 更新造成 backend 死锁。
+同时确认 `build/bin/virtiofsd` 与当前源码一致。lower 为 ext4（rw 挂载）时，virtiofsd 对 DAX `setupmapping` 使用 `O_RDWR`，QEMU 据此建立 `PROT_READ|PROT_WRITE + MAP_SHARED` 的 VMA 和可写 memslot；lower 为 erofs（ro 挂载）时 virtiofsd 回退 `O_RDONLY`，映射为只读，KVM 下由 QEMU 补丁 `0004`（对只读 virtio shmem 映射上的 DC CVAU NISV 退出跳过注入）兜底。guest 自己的只读页表和 overlayfs 写隔离不变。QEMU 补丁仍会在回复 `SHMEM_MAP` 前提交 MemoryRegion，并避免 vhost memtable 更新造成 backend 死锁。
 
 旧的 EROFS 模板必须重建，TCG 快照也不能直接用于 KVM。并发 SDK 冒烟已确认同一文件的 QEMU 映射为 `rw-s`；真实 ARM64 KVM 上 `test-dax` 的创建、命令、文件、TTL 与销毁均已通过。
 

@@ -44,6 +44,12 @@ pub struct Artefacts {
     #[arg(long, global = true, env = "ASDAX_UBLK_COW",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/asdax-ublk-cow"))]
     pub ublk_cow: PathBuf,
+    #[arg(long, global = true, env = "ASDAX_REGCTL",
+          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/regctl"))]
+    pub regctl: PathBuf,
+    #[arg(long, global = true, env = "ASDAX_MKFS_EROFS",
+          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/mkfs.erofs"))]
+    pub mkfs_erofs: PathBuf,
     #[arg(long, global = true, env = "ASDAX_STATE_DIR",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/state"))]
     pub state_dir: PathBuf,
@@ -64,6 +70,8 @@ pub struct Config {
     pub initrd: PathBuf,
     pub ublk: PathBuf,
     pub ublk_cow: PathBuf,
+    pub regctl: PathBuf,
+    pub mkfs_erofs: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
     /// Range of host ports for the per-sandbox envd forwards.
@@ -79,6 +87,8 @@ impl Config {
             initrd: normalize(artefacts.initrd.clone()),
             ublk: normalize(artefacts.ublk.clone()),
             ublk_cow: normalize(artefacts.ublk_cow.clone()),
+            regctl: normalize(artefacts.regctl.clone()),
+            mkfs_erofs: normalize(artefacts.mkfs_erofs.clone()),
             state_dir: normalize(artefacts.state_dir.clone()),
             runtime_dir: normalize(artefacts.runtime_dir.clone()),
             ports: (20000, 40000),
@@ -94,6 +104,8 @@ impl Config {
             ("guest initramfs", &self.initrd),
             ("ublk", &self.ublk),
             ("asdax-ublk-cow", &self.ublk_cow),
+            ("regctl", &self.regctl),
+            ("mkfs.erofs", &self.mkfs_erofs),
         ] {
             anyhow::ensure!(
                 path.exists(),
@@ -103,6 +115,12 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// Content-addressed OCI layouts and lower images used by template
+    /// builds; plain files, safe to delete at any time.
+    pub fn cache(&self) -> PathBuf {
+        self.state_dir.join("cache")
     }
 
     pub fn templates(&self) -> PathBuf {
@@ -174,6 +192,8 @@ pub(crate) fn test_config(state_dir: &str) -> Config {
         initrd: "/build/initramfs.cpio.gz".into(),
         ublk: "/build/ublk".into(),
         ublk_cow: "/build/asdax-ublk-cow".into(),
+        regctl: "/build/regctl".into(),
+        mkfs_erofs: "/build/mkfs.erofs".into(),
         state_dir: state_dir.into(),
         runtime_dir: "/run".into(),
         ports: (20_000, 40_000),

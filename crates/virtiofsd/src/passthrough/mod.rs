@@ -1816,8 +1816,16 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<(File, u64)> {
         // KVM performs cache maintenance even on read-only guest mappings. A writable host
         // descriptor lets QEMU use a writable shared memslot without changing guest permissions.
+        // Read-only filesystems (an EROFS lower) can only offer read-only descriptors;
+        // QEMU's read-only dcache-clean handling covers those mappings under KVM.
         let data = self.inodes.get(inode).ok_or_else(ebadf)?;
-        let file = self.open_inode(&data, libc::O_RDWR)?;
+        let file = match self.open_inode(&data, libc::O_RDWR) {
+            Ok(file) => file,
+            Err(error) if error.raw_os_error() == Some(libc::EROFS) => {
+                self.open_inode(&data, libc::O_RDONLY)?
+            }
+            Err(error) => return Err(error),
+        };
         Ok((file, foffset))
     }
 

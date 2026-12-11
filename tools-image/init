@@ -2,8 +2,8 @@
 # asdax guest init (PID 1), runs from the initramfs.
 #
 # Adapted from AgentENV tools-image/init. Two differences:
-#   - the root filesystem is guest overlayfs over an ext4 lower and an ext4
-#     upper;
+#   - the root filesystem is guest overlayfs over a read-only ext4 or EROFS
+#     lower and an ext4 upper;
 #   - in a template VM, PID 1 stops before touching the root filesystem and
 #     waits for one line on the second serial port.  The snapshot is taken
 #     there, so it holds no FUSE connection and no DAX mapping.
@@ -15,6 +15,7 @@
 #   aenv_gate=1             wait on /dev/ttyAMA1 before mounting the root
 #   aenv_root=virtiofs|ublk  (default virtiofs)
 #   aenv_dax=0              mount virtiofs without DAX (default: dax=always)
+#   aenv_lower=erofs        filesystem type of the ublk lower (default ext4)
 
 BB=/agentenv/bin/busybox
 die() { echo "INIT FATAL: $*" >&2; exec $BB sh; }
@@ -32,11 +33,13 @@ fi
 ROOT=virtiofs
 DAX=1
 GATE=0
+LOWER_FS=ext4
 for arg in $($BB cat /proc/cmdline); do
     case "$arg" in
         aenv_root=*) ROOT="${arg#aenv_root=}" ;;
         aenv_dax=*) DAX="${arg#aenv_dax=}" ;;
         aenv_gate=*) GATE="${arg#aenv_gate=}" ;;
+        aenv_lower=*) LOWER_FS="${arg#aenv_lower=}" ;;
     esac
 done
 
@@ -53,15 +56,15 @@ case "$ROOT" in
             UPPER_DEV=/dev/vda
             if [ "$DAX" = 1 ]; then
                 $BB mount -n -t virtiofs -o ro,dax=always rootfs /mnt/lower \
-                    || die "mount virtiofs ext4 lower with dax"
+                    || die "mount virtiofs lower with dax"
             else
                 $BB mount -n -t virtiofs -o ro rootfs /mnt/lower \
-                    || die "mount virtiofs ext4 lower"
+                    || die "mount virtiofs lower"
             fi
         else
             UPPER_DEV=/dev/vdb
-            $BB mount -n -t ext4 -o ro /dev/vda /mnt/lower \
-                || die "mount ublk ext4 lower"
+            $BB mount -n -t "$LOWER_FS" -o ro /dev/vda /mnt/lower \
+                || die "mount ublk $LOWER_FS lower"
         fi
         $BB mount -n -t ext4 -o rw "$UPPER_DEV" /mnt/upper \
             || die "mount ublk ext4 upper"

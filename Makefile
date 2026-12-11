@@ -11,7 +11,7 @@ export CARGO_BUILD_JOBS = $(JOBS)
 export JOBS
 
 .PHONY: check check-workspace test test-workspace fmt fmt-check build release
-.PHONY: virtiofsd qemu kernel busybox initramfs ublk-cow artifacts pmem-smoke
+.PHONY: virtiofsd qemu kernel busybox initramfs ublk-cow regctl erofs artifacts pmem-smoke
 
 check:
 	cd "$(ROOT)" && $(CARGO) check --locked
@@ -50,6 +50,10 @@ kernel:
 busybox:
 	cd "$(ROOT)" && scripts/fetch-busybox.sh
 
+# mkfs.erofs, for template lowers built with `--lower erofs`.
+erofs:
+	cd "$(ROOT)" && scripts/build-erofs.sh
+
 initramfs:
 	cd "$(ROOT)" && $(MAKE) -C tools-image
 
@@ -57,7 +61,11 @@ ublk-cow:
 	cd "$(ROOT)" && $(CARGO) build -p asdax-ublk --locked
 	cd "$(ROOT)" && mkdir -p build/bin && cp target/debug/asdax-ublk-cow build/bin/asdax-ublk-cow
 
-artifacts: qemu virtiofsd kernel initramfs ublk-cow
+# regctl, the registry client template builds pull docker images with.
+regctl:
+	cd "$(ROOT)" && scripts/fetch-regctl.sh
+
+artifacts: qemu virtiofsd kernel initramfs ublk-cow regctl erofs
 
 # A/B-verify the FS-DAX shared vmemmap patches: run against the canonical
 # Image here, and against the baseline from `dev/kernel-ab.sh 0006` to

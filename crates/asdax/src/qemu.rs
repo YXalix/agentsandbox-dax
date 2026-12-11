@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::qmp::Qmp;
-use crate::template::TemplateMeta;
+use crate::template::{LowerFs, TemplateMeta};
 use crate::ublk;
 use crate::util;
 
@@ -30,7 +30,7 @@ pub enum Mode {
     Dax,
     /// virtiofs without DAX: the guest keeps its own page cache.
     Nodax,
-    /// ext4 and the writable upper on separate direct-I/O ublk devices.
+    /// The lower and the writable upper on separate direct-I/O ublk devices.
     Ublk,
 }
 
@@ -170,6 +170,11 @@ fn extend_root_args(
         }
         Root::Ublk { lower, upper } => {
             append.push_str(" aenv_root=ublk");
+            // The guest mounts the shared lower device itself; only the
+            // EROFS format needs a non-default filesystem type.
+            if meta.lower_fs == LowerFs::Erofs {
+                append.push_str(" aenv_lower=erofs");
+            }
             args.extend([
                 "-drive".into(),
                 format!(
@@ -503,6 +508,7 @@ mod tests {
             accel: Accel::Tcg,
             cpu: "max".into(),
             backing: "/state/rootfs.ext4".into(),
+            lower_fs: crate::template::LowerFs::Ext4,
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,

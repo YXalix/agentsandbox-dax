@@ -4,6 +4,7 @@
 mod api;
 mod client;
 mod config;
+mod oci;
 mod overlay;
 mod proxy;
 mod qemu;

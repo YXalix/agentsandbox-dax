@@ -14,8 +14,8 @@ dax/nodax:  memory.raw → 每沙箱 direct-I/O COW ublk → QEMU share=on
 
 rootfs 分为两种：
 
-1. **dax / nodax**：宿主机以 `rw,noatime` 挂载 ext4，经 virtiofsd 暴露给 guest 的只读 lower；dax 使用 `dax=always`。宿主机可写挂载让 DAX `setupmapping` 能统一使用 `O_RDWR`，QEMU 因而建立 `PROT_READ|PROT_WRITE + MAP_SHARED` VMA 和可写 memslot，不需要私有 COW 或跳过缓存维护指令。每沙箱 upper 是一个 direct-I/O ublk，对应 guest `/dev/vda`。
-2. **ublk**：同一模板的 ext4 只创建一个共享 direct-I/O ublk，对应 guest `/dev/vda`；每沙箱 upper 是另一个 direct-I/O ublk，对应 `/dev/vdb`。
+1. **dax / nodax**：宿主机挂载 lower 后经 virtiofsd 暴露给 guest；dax 使用 `dax=always`。lower 为 ext4 时宿主机以 `rw,noatime` 挂载，DAX `setupmapping` 统一使用 `O_RDWR`，QEMU 建立 `PROT_READ|PROT_WRITE + MAP_SHARED` VMA 和可写 memslot，不需要私有 COW 或跳过缓存维护指令。lower 为 erofs 时宿主机只能 `ro` 挂载：virtiofsd 打开文件失败于 `EROFS` 时回退 `O_RDONLY`，映射随之变为只读——TCG 无影响，KVM 下由 QEMU 补丁 0004（对只读 virtio shmem 映射上的 DC CVAU NISV 退出跳过注入）兜底。每沙箱 upper 是一个 direct-I/O ublk，对应 guest `/dev/vda`。
+2. **ublk**：同一模板的 lower 镜像（ext4 或 erofs，guest 内按 `aenv_lower=` 选择文件系统类型以只读挂载）只创建一个共享 direct-I/O ublk，对应 guest `/dev/vda`；每沙箱 upper 是另一个 direct-I/O ublk，对应 `/dev/vdb`。
 
 guest 启动时挂载：
 
@@ -59,8 +59,9 @@ build/state/templates/<name>/
   meta.json             机器配置、模式、upper 容量、共享 rootfs/内存设备 ID
   memory.raw            模板 RAM
   snapshot.vmstate      不含整份 RAM 的 QEMU 设备状态
-  rootfs.ext4           共享 lower（dax/nodax/ublk）
-  lower/                dax/nodax 的宿主机 ext4 rw,noatime 挂载点
+  rootfs.ext4           共享 lower（--lower ext4，默认）
+  rootfs.erofs          共享 lower（--lower erofs）
+  lower/                dax/nodax 的宿主机 lower 挂载点（ext4 rw,noatime / erofs ro）
 
 build/state/sandboxes/<id>/
   memory-cow.raw        dax/nodax 稀疏的私有内存 upper；ublk 不创建
@@ -86,7 +87,8 @@ make artifacts
 相关目标：
 
 - `make ublk-cow`：构建 `build/bin/asdax-ublk-cow`。
-- 模板通过系统 `mke2fs -d` 生成稀疏 ext4 镜像，不再构建或依赖 `mkfs.erofs`。
+- `make erofs`：构建 `build/bin/mkfs.erofs`；`make regctl`：下载 pinned 的 `build/bin/regctl`（OCI registry 客户端，版本同 AgentENV setup 依赖清单）。
+- 模板 lower 有两种格式：`--lower ext4`（默认）用系统 `mke2fs -d` 生成稀疏镜像；`--lower erofs` 用 `mkfs.erofs` 生成只读镜像。guest 内核两者都支持（`CONFIG_EXT4_FS=y`、`CONFIG_EROFS_FS=y`，均含 xattr/ACL）。
 - guest 内核启用 `CONFIG_EXT4_FS=y` 和 xattr/ACL；guest 看到的是 virtio-blk，不需要在 guest 内启用 ublk。
 
 宿主机需要 `ublk_drv`、ext4 挂载能力、root 权限以及系统 `ublk` 工具（默认 `/usr/local/sbin/ublk`）。
@@ -94,9 +96,11 @@ make artifacts
 创建模板：
 
 ```bash
-asdax template build (--image <docker 镜像> | --rootfs <目录>) --name <模板名> \
-  [--mode dax|nodax|ublk] [--accel tcg|kvm] [--window 2G] \
+asdax template build (--image <镜像引用> | --rootfs <目录>) --name <模板名> \
+  [--mode dax|nodax|ublk] [--lower ext4|erofs] [--accel tcg|kvm] [--window 2G] \
   [--memory 1G] [--smp 2] [--disk 20G] [--env K=V] [--force]
+
+`--image` 不经过 Docker：`regctl` 直接拉取本机平台的 manifest 与层 blob（认证沿用 docker 凭据配置），逐层应用（OCI whiteout 物化为真实删除），再按 `--lower` 做成 lower。镜像按 manifest digest 缓存于 `build/state/cache/`（lower 图像与 OCI layout 分开存放），同镜像同格式重建直接硬链接缓存结果。
 ```
 
 nodax + TCG 仍在构建时拒绝；nodax 用 KVM 做对照。快照与加速器绑定，KVM 机器不能用 TCG 模板。
