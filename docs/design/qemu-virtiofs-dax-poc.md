@@ -1,11 +1,11 @@
-# QEMU + ublk COW + EROFS/overlayfs 沙箱
+# QEMU + ublk COW + ext4/overlayfs 沙箱
 
-> 当前实现：纯 ublk 使用共享 buffered ublk + `MAP_PRIVATE` 内存 COW；virtiofs 使用每沙箱 direct-I/O ublk COW + 共享 mmap。rootfs 使用 EROFS lower 和每沙箱 ext4 upper，在 guest 内组成 overlayfs。
+> 当前实现：纯 ublk 使用共享 buffered ublk + `MAP_PRIVATE` 内存 COW；virtiofs 使用每沙箱 direct-I/O ublk COW + 共享 mmap。rootfs 使用 ext4 lower 和每沙箱 ext4 upper，在 guest 内组成 overlayfs。
 > 验证环境：aarch64、TCG、QEMU 11.1.4、Linux 7.3.8、E2B SDK 2.46.0。KVM 仍需在目标机器重新构建模板并验证。
 
 ## 1. 架构
 
-模板都由 `memory.raw + snapshot.vmstate + rootfs.erofs` 组成，迁移流不包含整份 RAM。内存恢复根据 rootfs 通道分为两条路径：
+模板都由 `memory.raw + snapshot.vmstate + rootfs.ext4` 组成，迁移流不包含整份 RAM。内存恢复根据 rootfs 通道分为两条路径：
 
 ```text
 ublk:       memory.raw → 同模板一个 buffered ublk → 每 VM MAP_PRIVATE
@@ -14,14 +14,14 @@ dax/nodax:  memory.raw → 每沙箱 direct-I/O COW ublk → QEMU share=on
 
 rootfs 分为两种：
 
-1. **dax / nodax**：宿主机只读挂载 EROFS，经 virtiofsd 暴露给 guest；dax 使用 `dax=always`。每沙箱 upper 是一个 direct-I/O ublk，对应 guest `/dev/vda`。
-2. **ublk**：同一模板的 EROFS 只创建一个共享 direct-I/O ublk，对应 guest `/dev/vda`；每沙箱 upper 是另一个 direct-I/O ublk，对应 `/dev/vdb`。
+1. **dax / nodax**：宿主机以 `rw,noatime` 挂载 ext4，经 virtiofsd 暴露给 guest 的只读 lower；dax 使用 `dax=always`。宿主机可写挂载让 DAX `setupmapping` 能统一使用 `O_RDWR`，QEMU 因而建立 `PROT_READ|PROT_WRITE + MAP_SHARED` VMA 和可写 memslot，不需要私有 COW 或跳过缓存维护指令。每沙箱 upper 是一个 direct-I/O ublk，对应 guest `/dev/vda`。
+2. **ublk**：同一模板的 ext4 只创建一个共享 direct-I/O ublk，对应 guest `/dev/vda`；每沙箱 upper 是另一个 direct-I/O ublk，对应 `/dev/vdb`。
 
 guest 启动时挂载：
 
 ```text
-dax / nodax:  virtiofs EROFS lower + /dev/vda ext4 upper
-ublk:         /dev/vda EROFS lower + /dev/vdb ext4 upper
+dax / nodax:  virtiofs ext4 lower + /dev/vda ext4 upper
+ublk:         /dev/vda ext4 lower + /dev/vdb ext4 upper
               → overlayfs → pivot_root → envd / 镜像 init
 ```
 
@@ -44,7 +44,7 @@ COW target 复用 AgentENV 的 ublk 控制、队列、io_uring 和 buffer 实现
 
 ## 3. direct-I/O 边界
 
-- EROFS 的纯 ublk lower、每沙箱 ext4 upper：系统 `ublk loop`，target 默认 direct-I/O。
+- ext4 的纯 ublk lower、每沙箱 ext4 upper：系统 `ublk loop`，target 默认 direct-I/O。
 - 纯 ublk 的共享内存设备使用 buffered I/O，以块设备 page cache 服务所有私有映射。
 - dax/nodax 的内存 origin 和 cow：`BasicCowTarget` 强制 `O_DIRECT`。
 - QEMU virtio-blk：`cache=none`。
@@ -59,8 +59,8 @@ build/state/templates/<name>/
   meta.json             机器配置、模式、upper 容量、共享 rootfs/内存设备 ID
   memory.raw            模板 RAM
   snapshot.vmstate      不含整份 RAM 的 QEMU 设备状态
-  rootfs.erofs          只读 lower（dax/nodax/ublk）
-  lower/                dax/nodax 的宿主机只读 EROFS 挂载点
+  rootfs.ext4           共享 lower（dax/nodax/ublk）
+  lower/                dax/nodax 的宿主机 ext4 rw,noatime 挂载点
 
 build/state/sandboxes/<id>/
   memory-cow.raw        dax/nodax 稀疏的私有内存 upper；ublk 不创建
@@ -73,7 +73,7 @@ build/state/sandboxes/<id>/
 
 socket 使用 `/tmp/asdax` 下的短路径，避免长 checkout 触发 `SUN_LEN`；可用 `ASDAX_RUNTIME_DIR` 覆盖。运行目录随 VM 销毁删除，服务重启时按 `runtime` 链接清理遗留目录。
 
-纯 ublk 的共享 EROFS/内存设备和 virtiofs 的模板 EROFS 挂载在模板重建时释放。沙箱 QEMU、virtiofsd、内存 COW（如有）和 upper 设备按逆序销毁；服务重启会按沙箱目录中的设备 ID 清理遗留对象。
+纯 ublk 的共享 ext4/内存设备和 virtiofs 的模板 ext4 挂载在模板重建时释放。沙箱 QEMU、virtiofsd、内存 COW（如有）和 upper 设备按逆序销毁；服务重启会按沙箱目录中的设备 ID 清理遗留对象。
 
 旧的宿主机 overlayfs 模板与新 guest overlayfs 布局不兼容，需要用 `--force` 重建。
 
@@ -83,13 +83,13 @@ socket 使用 `/tmp/asdax` 下的短路径，避免长 checkout 触发 `SUN_LEN`
 make artifacts
 ```
 
-新增目标：
+相关目标：
 
-- `make erofs`：下载并校验 erofs-utils 1.8.9，在项目内构建 `build/bin/mkfs.erofs`，不安装系统包。
 - `make ublk-cow`：构建 `build/bin/asdax-ublk-cow`。
-- guest 内核启用 `CONFIG_EROFS_FS=y` 和 xattr/ACL；guest 看到的是 virtio-blk，不需要在 guest 内启用 ublk。
+- 模板通过系统 `mke2fs -d` 生成稀疏 ext4 镜像，不再构建或依赖 `mkfs.erofs`。
+- guest 内核启用 `CONFIG_EXT4_FS=y` 和 xattr/ACL；guest 看到的是 virtio-blk，不需要在 guest 内启用 ublk。
 
-宿主机需要 `ublk_drv`、EROFS 挂载能力、root 权限以及系统 `ublk` 工具（默认 `/usr/local/sbin/ublk`）。
+宿主机需要 `ublk_drv`、ext4 挂载能力、root 权限以及系统 `ublk` 工具（默认 `/usr/local/sbin/ublk`）。
 
 创建模板：
 
@@ -105,21 +105,22 @@ nodax + TCG 仍在构建时拒绝；nodax 用 KVM 做对照。快照与加速器
 
 - `crates/asdax/src/ublk.rs`：loop/COW 设备创建、等待、删除和异常清理。
 - `crates/asdax/src/qemu.rs`：私有/共享文件内存后端、两种 rootfs 设备拓扑、`x-ignore-shared` 快照恢复。
-- `crates/asdax/src/template.rs`：EROFS、共享 lower、模板 RAM 和设备状态制作。
+- `crates/asdax/src/template.rs`：ext4、共享 lower、模板 RAM 和设备状态制作。
 - `crates/asdax/src/sandbox.rs`：共享内存设备复用或每沙箱内存 COW、ext4 upper 和生命周期。
-- `tools-image/init`：guest 内 EROFS/ext4/overlayfs 挂载与 pivot_root。
+- `tools-image/init`：guest 内 ext4/ext4/overlayfs 挂载与 pivot_root。
 - `crates/asdax-ublk`：direct-I/O raw COW target 和独立 ublk 服务进程。
 
-virtiofsd 不使用 `--readonly` 包装层：该层没有实现 DAX `setupmapping`，会导致 guest exec 返回 `ENOSYS`。隔离由宿主机只读 EROFS 挂载和 guest 只读 lower 挂载保证。
+virtiofsd 不使用 `--readonly` 包装层：该层没有实现 DAX `setupmapping`，会导致 guest exec 返回 `ENOSYS`。`setupmapping` 打开的宿主 fd 始终为 `O_RDWR`，但 guest 的 lower 挂载和页表权限仍为只读，普通写入进入每沙箱 upper。宿主机可写 lower 意味着该模型只适用于可信沙箱技术验证，不能作为不可信租户的隔离边界。
 
 ## 7. 已验证
 
 - COW target 随机读写单元测试，真实 `/dev/ublkbN` direct-I/O 读写和 origin 隔离。
-- `test-ublk`：release 形态的 SDK 创建、前后台命令、文件读写、分页、TTL、kill、无残留通过；创建 0.589 s，首命令 0.118 s。
-- `test-dax-ublk`：同一组 SDK 测试通过；创建 0.745 s，首命令 0.128 s。
+- `test-ublk`：ext4 lower 下 release 形态的 SDK 创建、前后台命令、文件读写、分页、TTL、kill、无残留通过；创建 0.604 s，首命令 0.130 s。
+- `test-dax`：同一组 SDK 测试通过；创建 0.736 s，首命令 0.124 s。
+- 两个并发 DAX 沙箱的 QEMU 对同一 BusyBox inode 均使用 `rw-s`：每个 `Rss=832 KiB`、`Pss=416 KiB`、`Shared=832 KiB`、`Private=0 KiB`，确认同一份宿主 page cache 被共享，没有私有 COW。
 - 两个纯 ublk 沙箱同时使用同一个 `/dev/ublkb1`，QEMU 均为 `share=off,readonly=on,rom=off`，没有 `memory-cow.raw`；模板 origin 与沙箱写入隔离。
 - 两种模式的 guest 根均为 overlayfs；第二个沙箱看不到第一个沙箱的写入。
-- 多沙箱运行后 `memory.raw` 和 `rootfs.erofs` 哈希不变；dax/nodax 内存 cow 文件保持稀疏。
+- 多沙箱运行后 `memory.raw` 和 `rootfs.ext4` 哈希不变；dax/nodax 内存 cow 文件保持稀疏。
 - 磁盘 loop target 显示 `direct_io:1`，纯 ublk 内存 loop 显示 `direct_io:0`；沙箱销毁后只保留模板共享设备。
 
 以上延迟仅为本机 TCG 功能回归数据，不能作为 KVM 性能结论。
@@ -129,16 +130,16 @@ virtiofsd 不使用 `--readonly` 包装层：该层没有实现 DAX `setupmappin
 ```bash
 cargo test -p asdax-ublk --locked
 asdax template build --rootfs build/testroot --name test-ublk --mode ublk --disk 1G --force
-asdax template build --rootfs build/testroot --name test-dax-ublk --mode dax --disk 1G --force
+asdax template build --rootfs build/testroot --name test-dax --mode dax --disk 1G --force
 asdax serve --listen 127.0.0.1:8001 --port-range 22000-22100
 ASDAX_API_URL=http://127.0.0.1:8001 uv run --with e2b==2.46.0 python3 dev/sdk-smoke.py test-ublk
-ASDAX_API_URL=http://127.0.0.1:8001 uv run --with e2b==2.46.0 python3 dev/sdk-smoke.py test-dax-ublk
+ASDAX_API_URL=http://127.0.0.1:8001 uv run --with e2b==2.46.0 python3 dev/sdk-smoke.py test-dax
 ```
 
 ## 8. 限制
 
 - upper 和 dax/nodax 内存 cow 是临时数据，沙箱销毁即删除；ublk 的私有匿名页随 QEMU 退出释放。尚未实现沙箱暂停后持久化或再次发布模板。
-- 模板共享 lower 和宿主机 EROFS 挂载是节点本地资源，跨节点发布/引用计数不属于当前实现。
+- 模板共享 lower 和宿主机 ext4 挂载是节点本地资源，跨节点发布/引用计数不属于当前实现。
 - 镜像自己的 systemd 类 init 仍可能不适用于最小 VM，优先使用 alpine 等小型镜像。
 - envd 仍以 `-isnotfc` 启动，不等同于完整 AgentENV 的内存/CPU 管理能力。
 - 多队列 COW、性能调优、KVM 数字和跨节点部署仍需后续工作。

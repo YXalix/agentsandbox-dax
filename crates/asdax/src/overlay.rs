@@ -1,4 +1,4 @@
-//! Mount-point inspection and cleanup for template EROFS and legacy overlays.
+//! Mount-point inspection and cleanup for template ext4 and legacy overlays.
 
 use std::path::Path;
 

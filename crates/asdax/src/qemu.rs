@@ -30,7 +30,7 @@ pub enum Mode {
     Dax,
     /// virtiofs without DAX: the guest keeps its own page cache.
     Nodax,
-    /// EROFS and the writable upper on separate direct-I/O ublk devices.
+    /// ext4 and the writable upper on separate direct-I/O ublk devices.
     Ublk,
 }
 
@@ -70,9 +70,9 @@ impl Accel {
 
 #[derive(Clone, Debug)]
 pub enum Root {
-    /// Read-only EROFS share and a writable upper on /dev/vda.
+    /// Read-only ext4 share and a writable upper on /dev/vda.
     VirtioFs { shared: PathBuf, upper: PathBuf },
-    /// Read-only EROFS on /dev/vda and a writable upper on /dev/vdb.
+    /// Read-only ext4 on /dev/vda and a writable upper on /dev/vdb.
     Ublk { lower: PathBuf, upper: PathBuf },
 }
 
@@ -502,7 +502,7 @@ mod tests {
             smp: 2,
             accel: Accel::Tcg,
             cpu: "max".into(),
-            backing: "/state/rootfs.erofs".into(),
+            backing: "/state/rootfs.ext4".into(),
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,

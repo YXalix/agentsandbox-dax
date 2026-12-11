@@ -237,7 +237,7 @@ impl App {
         std::fs::create_dir_all(dir)?;
         anyhow::ensure!(
             meta.backing.is_file(),
-            "template '{}' uses the legacy rootfs layout; rebuild it with EROFS",
+            "template '{}' uses the legacy rootfs layout; rebuild it with ext4",
             meta.name
         );
         let mut devices = Vec::new();
@@ -246,7 +246,7 @@ impl App {
                 Mode::Ublk => {
                     let id = meta
                         .rootfs_device
-                        .context("ublk template has no shared EROFS device")?;
+                        .context("ublk template has no shared ext4 device")?;
                     let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
                     devices.push(device);
                     Root::Ublk {
@@ -258,7 +258,7 @@ impl App {
                     let lower = self.cfg.template(&meta.name).join("lower");
                     anyhow::ensure!(
                         overlay::is_mounted(&lower),
-                        "template EROFS lower {} is not mounted; rebuild the template",
+                        "template ext4 lower {} is not mounted; rebuild the template",
                         lower.display()
                     );
                     let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;

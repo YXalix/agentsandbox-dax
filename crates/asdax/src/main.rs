@@ -1,4 +1,4 @@
-//! asdax: QEMU microVM sandboxes with ublk COW memory and EROFS/overlayfs
+//! asdax: QEMU microVM sandboxes with ublk COW memory and ext4/overlayfs
 //! root filesystems served by either virtiofs DAX or direct-I/O ublk.
 
 mod api;
@@ -24,7 +24,7 @@ use crate::config::{Artefacts, Config};
 #[command(
     name = "asdax",
     version,
-    about = "QEMU + ublk COW + EROFS/overlayfs sandbox service speaking the E2B API"
+    about = "QEMU + ublk COW + ext4/overlayfs sandbox service speaking the E2B API"
 )]
 struct Cli {
     #[command(flatten)]

@@ -26,6 +26,12 @@ if [ ! -f "$SRC/configure" ]; then
 fi
 
 patch_files=("$ROOT"/patches/qemu/*.patch)
+# Remove the retired NISV workaround from build trees where it was applied.
+if grep -q kvm_arm_is_read_only_virtio_shmem "$SRC/target/arm/kvm.c" 2>/dev/null; then
+    tar -xJf "$ARCHIVE" -C "$SRC" --strip-components=1 \
+        "qemu-$QEMU_VERSION/target/arm/kvm.c"
+    touch "$SRC/target/arm/kvm.c"
+fi
 restore_sources=false
 for patch_file in "${patch_files[@]}"; do
     if ! patch -d "$SRC" -p1 --dry-run --silent <"$patch_file" >/dev/null 2>&1 &&

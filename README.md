@@ -1,30 +1,30 @@
 # agentsandbox-dax
 
-`agentsandbox-dax` 是一个用于验证沙箱内存与文件页共享收益的独立 Rust 项目。它使用 QEMU、ublk、EROFS、overlayfs 和 virtiofs DAX，提供兼容 E2B SDK 2.46.0 的沙箱创建、命令执行和销毁接口，命令行工具名为 `asdax`。
+`agentsandbox-dax` 是一个用于验证沙箱内存与文件页共享收益的独立 Rust 项目。它使用 QEMU、ublk、ext4、overlayfs 和 virtiofs DAX，提供兼容 E2B SDK 2.46.0 的沙箱创建、命令执行和销毁接口，命令行工具名为 `asdax`。
 
 当前目标是验证：多个沙箱从同一个模板恢复时，virtiofs DAX 能否通过共享宿主机 page cache，减少各 guest 重复保存 rootfs、可执行文件和动态库页面所产生的内存开销。
 
-详细设计见 [QEMU + ublk COW + EROFS/overlayfs 沙箱](docs/design/qemu-virtiofs-dax-poc.md)。
+详细设计见 [QEMU + ublk COW + ext4/overlayfs 沙箱](docs/design/qemu-virtiofs-dax-poc.md)。
 
 ## 工作模式
 
 | 模式 | rootfs lower | 模板内存 | 用途 |
 | --- | --- | --- | --- |
-| `ublk` | 同模板共享的 direct-I/O ublk EROFS 设备 | 共享 buffered ublk，各 QEMU 使用 `MAP_PRIVATE` | 纯块设备对照组 |
-| `dax` | 宿主机只读 EROFS，经 virtiofs DAX 暴露给 guest | 每沙箱 direct-I/O ublk COW，QEMU 共享映射 | 验证宿主机文件 page cache 跨 guest 共享 |
+| `ublk` | 同模板共享的 direct-I/O ublk ext4 设备 | 共享 buffered ublk，各 QEMU 使用 `MAP_PRIVATE` | 纯块设备对照组 |
+| `dax` | 宿主机可写挂载 ext4，经 virtiofs DAX 暴露给 guest 的只读 lower | 每沙箱 direct-I/O ublk COW，QEMU 共享映射 | 验证宿主机文件 page cache 跨 guest 共享 |
 | `nodax` | 与 `dax` 相同，但不启用 DAX | 与 `dax` 相同 | virtiofs 无 DAX 对照组；仅支持 KVM |
 
-三种模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后 upper 被删除。
+三种模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后 upper 被删除。`dax/nodax` 的宿主机 ext4 lower 使用 `rw,noatime` 挂载，仅用于让 DAX `setupmapping` 能以 `O_RDWR` 打开文件并建立可写共享 memslot；guest 中的 lower 仍为只读。这个权限模型面向可信沙箱验证，不适用于需要防止 guest 或 virtiofsd 篡改共享 lower 的不可信租户。
 
 纯 `ublk` 已经会共享模板内存设备的宿主机 page cache。`dax` 的主要增量收益是 rootfs 文件页共享，不能把两种模式的全部内存差异都解释为 virtiofsd 的收益。
 
 ## 当前能力与限制
 
 - 支持从 Docker 镜像或已有 rootfs 目录构建模板。
-- 模板由 `memory.raw`、`snapshot.vmstate` 和 `rootfs.erofs` 组成，恢复快照时不重复传输整份 RAM。
+- 模板由 `memory.raw`、`snapshot.vmstate` 和 `rootfs.ext4` 组成，恢复快照时不重复传输整份 RAM。
 - 支持 E2B SDK 创建、列表、查询、命令与文件接口、超时、kill，以及 envd 反向代理。
 - `asdax sandbox` 不依赖 SDK，通过运行中的服务创建、列表、查询、设置超时和删除沙箱。
-- `asdax template delete` 删除模板并释放它占用的 ublk 设备和 EROFS 挂载；模板仍被沙箱进程使用时拒绝删除。
+- `asdax template delete` 删除模板并释放它占用的 ublk 设备和 ext4 挂载；模板仍被沙箱进程使用时拒绝删除。
 - 服务端未实现 `POST /sandboxes/{id}/connect`，SDK 的 `Sandbox.connect` 无法接入已有沙箱，包括 `asdax sandbox create` 创建的。
 - 仅支持 continuous 生命周期，尚未实现 pause/resume 和暂停后的持久化。
 - 当前构建目标为 aarch64；TCG 可做功能验证，性能测试需要 `/dev/kvm` 和 `--accel kvm`，且模板必须按实际加速器重新构建。
@@ -36,8 +36,8 @@
 
 - Linux aarch64，root 权限。
 - 支持 edition 2024 的 Rust 工具链和 Cargo。
-- 宿主机加载 `ublk_drv`，支持 EROFS 挂载，并安装系统 `ublk` 工具，默认路径为 `/usr/local/sbin/ublk`。
-- 构建 QEMU、内核和 initramfs 所需的基础编译工具；EROFS 引导需要 Autoconf、Automake 和 pkg-config，libtool 会由构建脚本在项目内自动构建。
+- 宿主机加载 `ublk_drv`，支持 ext4 挂载，并安装系统 `ublk` 工具，默认路径为 `/usr/local/sbin/ublk`。
+- 模板构建需要系统 `mke2fs` 和 `du`；构建 QEMU、内核和 initramfs 需要相应的基础编译工具。
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
 - 使用 `--image` 构建模板时需要可用的 Docker；使用 `--rootfs` 时不需要。
 - Rust 构建所需的源码均在本仓库内，不依赖相邻目录。`crates/storage-util` 和 `crates/uvm-ublk` 内置自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`，仅保留 COW 所需模块；MIT 许可证随各 crate 附带。
@@ -56,7 +56,6 @@ target/release/asdax
 build/bin/asdax-ublk-cow
 build/bin/qemu-system-aarch64
 build/bin/virtiofsd
-build/bin/mkfs.erofs
 build/bin/envd
 build/kernel/Image
 build/initramfs.cpio.gz
@@ -165,15 +164,18 @@ curl --noproxy '*' http://127.0.0.1:8000/health
 
 ### 排查 KVM DAX 外部中止
 
-如果 `console.log` 在 `dcache_clean_pou`、`fuse_dax_fault` 或 `dax_copy_to_iter` 中报告 `synchronous external abort`，或者 `qemu.log` 在 DAX 访问时报告 `kvm run failed Bad address`，请更新到当前 QEMU 补丁并重新编译：
+如果旧模板在 `console.log` 的 `dcache_clean_pou`、`fuse_dax_fault` 或 `dax_copy_to_iter` 中报告 `synchronous external abort`，或者 `qemu.log` 报告 `kvm run failed Bad address`，请切换到当前 ext4 模板和可写共享映射：
 
 ```bash
-make qemu
+make release virtiofsd qemu initramfs
+target/release/asdax template build \
+  --rootfs build/testroot --name test-dax --mode dax \
+  --accel kvm --window 2G --memory 1G --smp 2 --disk 1G --force
 ```
 
-一类原因是 `SHMEM_MAP` 先回复成功、后提交 MemoryRegion，guest 可能在 KVM memslot 建立前访问 DAX 页。当前补丁在回复前提交映射，并避免 vhost memtable 更新造成 backend 死锁。只读文件的 MemoryRegion 与宿主机 VMA 也保持一致，避免可写 memslot 与只读 VMA 组合导致 `KVM_RUN = EFAULT`。不要为了绕过该错误改用可写 `MAP_PRIVATE`，否则首次读取可能触发 COW，失去跨沙箱 page cache 共享。
+当前 virtiofsd 对 DAX `setupmapping` 统一使用 `O_RDWR`，QEMU 根据可写 fd 建立 `PROT_READ|PROT_WRITE + MAP_SHARED` 的 VMA 和可写 memslot，不再使用只读 EROFS、私有 COW 或 `0003` 的 NISV 指令跳过 workaround。guest 自己的只读页表和 overlayfs 写隔离不变。QEMU 补丁仍会在回复 `SHMEM_MAP` 前提交 MemoryRegion，并避免 vhost memtable 更新造成 backend 死锁。
 
-此外，真实 ARM64 KVM 可能把只读 memslot 上的 `DC CVAU` 作为 NISV 异常交给 QEMU。临时补丁 `0003` 先根据 fault IPA 确认目标属于只读 `VirtioSharedMemoryMapping`，再解码并跳过这条 clean-only 指令，而不是向 guest 注入外部中止；普通 RAM、可写映射和其他 NISV 异常仍走原处理路径。该补丁只覆盖 `DC CVAU`，不是完整的缓存维护指令模拟。只需重编 QEMU 并创建新沙箱，不需要重建内核或模板。
+旧的 EROFS 模板必须重建，TCG 快照也不能直接用于 KVM。两个并发沙箱的 TCG 功能回归已确认同一文件的 QEMU 映射为 `rw-s`，且 `Shared_Clean` 非零、`Private_*` 为零；真实 ARM64 KVM 的启动和内存收益仍需在目标机复测。
 
 ## 模板和运行状态
 
@@ -184,8 +186,8 @@ build/state/templates/<name>/
   meta.json
   memory.raw
   snapshot.vmstate
-  rootfs.erofs
-  lower/                 # dax/nodax 的宿主机 EROFS 挂载点
+  rootfs.ext4
+  lower/                 # dax/nodax 的宿主机 ext4 rw,noatime 挂载点
 
 build/state/sandboxes/<id>/
   memory-cow.raw         # dax/nodax 的稀疏私有内存 upper

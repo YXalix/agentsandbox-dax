@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot the test initramfs with an EROFS virtiofs lower and a ublk ext4 upper.
+# Boot the test initramfs with an ext4 virtiofs lower and a ublk ext4 upper.
 #   dev/dax-smoke.sh [dax|nodax] [window size, default 2G]
 set -euo pipefail
 MODE="${1:-dax}"
@@ -26,9 +26,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$P/build/bin/mkfs.erofs" "$D/rootfs.erofs" "$ROOTFS"
+ROOTFS_KIB="$(du -sk --apparent-size "$ROOTFS" | cut -f1)"
+truncate -s "$((ROOTFS_KIB + ROOTFS_KIB / 5 + 131072))K" "$D/rootfs.ext4"
+mke2fs -q -F -t ext4 -d "$ROOTFS" "$D/rootfs.ext4"
 mkdir -p "$D/lower"
-mount -t erofs -o loop,ro "$D/rootfs.erofs" "$D/lower"
+mount -t ext4 -o loop,rw,noatime "$D/rootfs.ext4" "$D/lower"
 truncate -s 1G "$D/upper.ext4"
 mke2fs -q -F -t ext4 "$D/upper.ext4"
 ADD="$("$UBLK" add -t loop -f "$D/upper.ext4")"

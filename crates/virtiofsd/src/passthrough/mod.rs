@@ -1812,18 +1812,12 @@ impl FileSystem for PassthroughFs {
         _handle: Handle,
         foffset: u64,
         _len: u64,
-        flags: SetupmappingFlags,
+        _flags: SetupmappingFlags,
     ) -> io::Result<(File, u64)> {
-        // Open the file behind the inode rather than reusing `handle`: the frontend maps
-        // through this descriptor, so it has to be writable whenever the guest may write
-        // through the window, whatever mode the guest happened to open the file in.
+        // KVM performs cache maintenance even on read-only guest mappings. A writable host
+        // descriptor lets QEMU use a writable shared memslot without changing guest permissions.
         let data = self.inodes.get(inode).ok_or_else(ebadf)?;
-        let open_flags = if flags.contains(SetupmappingFlags::WRITE) {
-            libc::O_RDWR
-        } else {
-            libc::O_RDONLY
-        };
-        let file = self.open_inode(&data, open_flags)?;
+        let file = self.open_inode(&data, libc::O_RDWR)?;
         Ok((file, foffset))
     }
 

@@ -4,7 +4,7 @@
 //!   `meta.json`         what the sandbox VMs need to look like the template VM
 //!   `snapshot.vmstate`  guest state with PID 1 waiting on the gate
 //!   `rootfs/`           docker export (when built with `--image`)
-//!   `rootfs.erofs`      read-only lower of ublk and virtiofs templates
+//!   `rootfs.ext4`       shared lower of ublk and virtiofs templates
 //!   `memory.raw`        template RAM, shared through per-sandbox COW devices
 
 use std::collections::BTreeMap;
@@ -45,9 +45,9 @@ pub struct TemplateMeta {
     pub accel: Accel,
     /// Guest CPU model; part of the snapshot's device state.
     pub cpu: String,
-    /// Read-only EROFS lower.
+    /// Shared ext4 lower; the guest mounts it read-only.
     pub backing: PathBuf,
-    /// Shared direct-I/O EROFS device in ublk mode.
+    /// Shared direct-I/O ext4 device in ublk mode.
     #[serde(default)]
     pub rootfs_device: Option<u32>,
     /// Shared buffered memory device mapped privately by each ublk sandbox.
@@ -256,12 +256,12 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         None => warn!("no /init, /sbin/init, /bin/init or /bin/sh in the rootfs"),
     }
 
-    let backing = dir.join("rootfs.erofs");
-    util::run(&cfg.mkfs_erofs, &[backing.as_os_str(), rootfs.as_os_str()]).await?;
+    let backing = dir.join("rootfs.ext4");
+    ublk::make_rootfs(&backing, &rootfs).await?;
     if !args.mode.uses_ublk() {
         let lower = dir.join("lower");
         std::fs::create_dir_all(&lower)?;
-        mount_erofs(&backing, &lower).await?;
+        mount_ext4(&backing, &lower).await?;
     }
     info!(
         "rootfs ready in {:.1}s ({} mode)",
@@ -353,14 +353,14 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     Ok(())
 }
 
-async fn mount_erofs(image: &Path, lower: &Path) -> Result<()> {
+async fn mount_ext4(image: &Path, lower: &Path) -> Result<()> {
     util::run(
         Path::new("mount"),
         &[
             OsStr::new("-t"),
-            OsStr::new("erofs"),
+            OsStr::new("ext4"),
             OsStr::new("-o"),
-            OsStr::new("loop,ro"),
+            OsStr::new("loop,rw,noatime"),
             image.as_os_str(),
             lower.as_os_str(),
         ],
@@ -369,7 +369,7 @@ async fn mount_erofs(image: &Path, lower: &Path) -> Result<()> {
 }
 
 /// Delete the ublk devices a template shares with its sandboxes and unmount
-/// its EROFS lower.
+/// its ext4 lower.
 async fn release_shared(cfg: &Config, dir: &Path, meta: Option<&TemplateMeta>) -> Result<()> {
     for id in meta
         .into_iter()
@@ -493,7 +493,7 @@ pub fn list(cfg: &Config) -> Result<()> {
 }
 
 /// Delete templates together with what they hold: the ublk devices they share
-/// with their sandboxes, their EROFS mount, then the directory.
+/// with their sandboxes, their ext4 mount, then the directory.
 pub async fn delete(cfg: &Config, names: &[String]) -> Result<()> {
     let mut failed = 0;
     for name in names {
@@ -586,7 +586,7 @@ fn program(cmdline: &[u8]) -> String {
 
 /// Whether the process in `/proc/<pid>` names the template on its command
 /// line: a sandbox's QEMU opens the devices a ublk template shares, while its
-/// virtiofsd serves the EROFS lower and its memory COW helper reads
+/// virtiofsd serves the ext4 lower and its memory COW helper reads
 /// `memory.raw`, both from the template directory.
 fn uses(cmdline: &[u8], proc: &Path, dir: &Path, devices: &[PathBuf]) -> bool {
     let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
@@ -683,7 +683,7 @@ mod tests {
             smp: 2,
             accel: Accel::Tcg,
             cpu: "max".into(),
-            backing: "/state/templates/base/rootfs.erofs".into(),
+            backing: "/state/templates/base/rootfs.ext4".into(),
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,

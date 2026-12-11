@@ -44,9 +44,6 @@ pub struct Artefacts {
     #[arg(long, global = true, env = "ASDAX_UBLK_COW",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/asdax-ublk-cow"))]
     pub ublk_cow: PathBuf,
-    #[arg(long, global = true, env = "ASDAX_MKFS_EROFS",
-          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/mkfs.erofs"))]
-    pub mkfs_erofs: PathBuf,
     #[arg(long, global = true, env = "ASDAX_STATE_DIR",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/state"))]
     pub state_dir: PathBuf,
@@ -67,7 +64,6 @@ pub struct Config {
     pub initrd: PathBuf,
     pub ublk: PathBuf,
     pub ublk_cow: PathBuf,
-    pub mkfs_erofs: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
     /// Range of host ports for the per-sandbox envd forwards.
@@ -83,7 +79,6 @@ impl Config {
             initrd: normalize(artefacts.initrd.clone()),
             ublk: normalize(artefacts.ublk.clone()),
             ublk_cow: normalize(artefacts.ublk_cow.clone()),
-            mkfs_erofs: normalize(artefacts.mkfs_erofs.clone()),
             state_dir: normalize(artefacts.state_dir.clone()),
             runtime_dir: normalize(artefacts.runtime_dir.clone()),
             ports: (20000, 40000),
@@ -99,7 +94,6 @@ impl Config {
             ("guest initramfs", &self.initrd),
             ("ublk", &self.ublk),
             ("asdax-ublk-cow", &self.ublk_cow),
-            ("mkfs.erofs", &self.mkfs_erofs),
         ] {
             anyhow::ensure!(
                 path.exists(),
@@ -180,7 +174,6 @@ pub(crate) fn test_config(state_dir: &str) -> Config {
         initrd: "/build/initramfs.cpio.gz".into(),
         ublk: "/build/ublk".into(),
         ublk_cow: "/build/asdax-ublk-cow".into(),
-        mkfs_erofs: "/build/mkfs.erofs".into(),
         state_dir: state_dir.into(),
         runtime_dir: "/run".into(),
         ports: (20_000, 40_000),

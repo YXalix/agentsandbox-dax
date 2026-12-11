@@ -106,6 +106,31 @@ pub async fn create_upper(cfg: &Config, dir: &Path, size: u64) -> Result<(PathBu
     Ok((device.path(), device))
 }
 
+pub async fn make_rootfs(backing: &Path, rootfs: &Path) -> Result<()> {
+    let output = Command::new("du")
+        .args(["-sk", "--apparent-size"])
+        .arg(rootfs)
+        .output()
+        .await
+        .context("measure rootfs with du")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "du {} failed: {}",
+        rootfs.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let used_kib = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .context("parse du output")?
+        .parse::<u64>()
+        .context("parse rootfs size")?;
+    let used = used_kib.saturating_mul(1024);
+    let image_size = used.saturating_add(used / 5).saturating_add(128 << 20);
+    std::fs::File::create(backing)?.set_len(image_size)?;
+    make_ext4(backing, Some(rootfs)).await
+}
+
 pub async fn make_ext4(backing: &Path, rootfs: Option<&Path>) -> Result<()> {
     let mut args = vec![
         OsStr::new("-q"),
