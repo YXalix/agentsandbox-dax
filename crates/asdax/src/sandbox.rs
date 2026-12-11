@@ -254,6 +254,21 @@ impl App {
                         upper,
                     }
                 }
+                // The shared lower is the template's image file; every
+                // sandbox QEMU maps it read-only through its pmem backend.
+                Mode::Pmem => {
+                    anyhow::ensure!(
+                        meta.backing_size > 0,
+                        "pmem template '{}' does not record a backing size; rebuild it",
+                        meta.name
+                    );
+                    let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
+                    devices.push(device);
+                    Root::Pmem {
+                        lower: meta.backing.clone(),
+                        upper,
+                    }
+                }
                 _ => {
                     let lower = self.cfg.template(&meta.name).join("lower");
                     anyhow::ensure!(

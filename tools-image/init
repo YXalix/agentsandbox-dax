@@ -13,7 +13,7 @@
 #
 # Kernel command line:
 #   aenv_gate=1             wait on /dev/ttyAMA1 before mounting the root
-#   aenv_root=virtiofs|ublk  (default virtiofs)
+#   aenv_root=virtiofs|ublk|pmem  (default virtiofs)
 #   aenv_dax=0              mount virtiofs without DAX (default: dax=always)
 #   aenv_lower=erofs        filesystem type of the ublk lower (default ext4)
 
@@ -50,7 +50,7 @@ if [ "$GATE" = 1 ]; then
 fi
 
 case "$ROOT" in
-    virtiofs|ublk)
+    virtiofs|ublk|pmem)
         $BB mkdir -p /mnt/lower /mnt/upper /mnt/user
         if [ "$ROOT" = virtiofs ]; then
             UPPER_DEV=/dev/vda
@@ -61,6 +61,12 @@ case "$ROOT" in
                 $BB mount -n -t virtiofs -o ro rootfs /mnt/lower \
                     || die "mount virtiofs lower"
             fi
+        elif [ "$ROOT" = pmem ]; then
+            # The lower lives in the virtio-pmem device: reads go through
+            # FS-DAX straight onto the host page cache every sandbox maps.
+            UPPER_DEV=/dev/vda
+            $BB mount -n -t erofs -o ro,dax=always /dev/pmem0 /mnt/lower \
+                || die "mount pmem erofs lower with dax"
         else
             UPPER_DEV=/dev/vdb
             $BB mount -n -t "$LOWER_FS" -o ro /dev/vda /mnt/lower \

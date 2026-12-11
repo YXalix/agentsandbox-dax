@@ -32,6 +32,10 @@ pub enum Mode {
     Nodax,
     /// The lower and the writable upper on separate direct-I/O ublk devices.
     Ublk,
+    /// The shared EROFS lower in a virtio-pmem device: the guest mounts it
+    /// with `dax=always`, so reads land directly on the host page cache the
+    /// QEMU of every sandbox of the template maps.
+    Pmem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -55,6 +59,7 @@ impl Mode {
             Self::Dax => "dax",
             Self::Nodax => "nodax",
             Self::Ublk => "ublk",
+            Self::Pmem => "pmem",
         }
     }
 }
@@ -74,6 +79,9 @@ pub enum Root {
     VirtioFs { shared: PathBuf, upper: PathBuf },
     /// Read-only ext4 on /dev/vda and a writable upper on /dev/vdb.
     Ublk { lower: PathBuf, upper: PathBuf },
+    /// The shared read-only EROFS lower in a virtio-pmem device and a
+    /// writable upper on /dev/vda.
+    Pmem { lower: PathBuf, upper: PathBuf },
 }
 
 fn file_uri(path: &Path) -> String {
@@ -111,6 +119,15 @@ fn base_args(meta: &TemplateMeta, memory: &Path, private_memory: bool) -> Vec<St
     } else {
         ("on", "off")
     };
+    // The virtio-pmem device counts as a memory device: it only attaches with
+    // pluggable slots declared up front.
+    let m = match meta.mode {
+        Mode::Pmem => format!(
+            "{mib}M,slots=4,maxmem={}M",
+            mib + u32::try_from(meta.backing_size >> 20).unwrap_or(0)
+        ),
+        _ => format!("{mib}M"),
+    };
     vec![
         "-M".into(),
         "virt".into(),
@@ -121,7 +138,7 @@ fn base_args(meta: &TemplateMeta, memory: &Path, private_memory: bool) -> Vec<St
         "-smp".into(),
         meta.smp.to_string(),
         "-m".into(),
-        format!("{mib}M"),
+        m,
         "-object".into(),
         format!(
             "memory-backend-file,id=mem,size={mib}M,mem-path={},share={share},readonly={readonly},rom=off,discard-data=off",
@@ -183,6 +200,29 @@ fn extend_root_args(
                 ),
                 "-device".into(),
                 "virtio-blk-pci,drive=lower,addr=0x2".into(),
+                "-drive".into(),
+                format!(
+                    "file={},if=none,id=upper,format=raw,cache=none",
+                    upper.display()
+                ),
+                "-device".into(),
+                "virtio-blk-pci,drive=upper,addr=0x3".into(),
+            ]);
+        }
+        Root::Pmem { lower, upper } => {
+            append.push_str(" aenv_root=pmem");
+            // Every sandbox QEMU maps the same template image, read-only and
+            // shared: FS-DAX reads in the guest land directly on those host
+            // page-cache pages, one physical copy across all sandboxes.
+            args.extend([
+                "-object".into(),
+                format!(
+                    "memory-backend-file,id=pmem,size={},mem-path={},share=on,readonly=on,discard-data=off",
+                    meta.backing_size,
+                    lower.display()
+                ),
+                "-device".into(),
+                "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
                 "-drive".into(),
                 format!(
                     "file={},if=none,id=upper,format=raw,cache=none",
@@ -509,10 +549,21 @@ mod tests {
             cpu: "max".into(),
             backing: "/state/rootfs.ext4".into(),
             lower_fs: crate::template::LowerFs::Ext4,
+            backing_size: 0,
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,
             image: ImageSettings::default(),
+        }
+    }
+
+    fn pmem_meta() -> TemplateMeta {
+        TemplateMeta {
+            mode: Mode::Pmem,
+            lower_fs: crate::template::LowerFs::Erofs,
+            backing: "/state/templates/base/rootfs.erofs".into(),
+            backing_size: 3 << 20,
+            ..dax_meta()
         }
     }
 
@@ -561,6 +612,75 @@ mod tests {
             "/build/initramfs.cpio.gz".into(),
             "-append".into(),
             "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=virtiofs".into(),
+            "-netdev".into(),
+            "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
+            "-device".into(),
+            "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            "-serial".into(),
+            "file:/state/vm/console.log".into(),
+            "-serial".into(),
+            "unix:/run/vm/gate.sock,server=on,wait=off".into(),
+            "-qmp".into(),
+            "unix:/run/vm/qmp.sock,server=on,wait=off".into(),
+            "-display".into(),
+            "none".into(),
+            "-monitor".into(),
+            "none".into(),
+            "-no-reboot".into(),
+            "-incoming".into(),
+            "defer".into(),
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn builds_expected_pmem_command_line() {
+        let args = qemu_args(
+            &config(),
+            &pmem_meta(),
+            Path::new("/state/vm"),
+            Path::new("/run/vm"),
+            20_000,
+            &Root::Pmem {
+                lower: "/state/templates/base/rootfs.erofs".into(),
+                upper: "/state/upper.ext4".into(),
+            },
+            Path::new("/state/memory.raw"),
+            true,
+        );
+
+        let expected: Vec<String> = vec![
+            "-M".into(),
+            "virt".into(),
+            "-accel".into(),
+            "tcg".into(),
+            "-cpu".into(),
+            "max".into(),
+            "-smp".into(),
+            "2".into(),
+            "-m".into(),
+            // The virtio-pmem device needs slots to attach.
+            "128M,slots=4,maxmem=131M".into(),
+            "-object".into(),
+            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=on,readonly=off,rom=off,discard-data=off".into(),
+            "-machine".into(),
+            "memory-backend=mem".into(),
+            // The shared lower: every sandbox of the template maps the same
+            // image, read-only and shared, as its FS-DAX pmem device.
+            "-object".into(),
+            "memory-backend-file,id=pmem,size=3145728,mem-path=/state/templates/base/rootfs.erofs,share=on,readonly=on,discard-data=off".into(),
+            "-device".into(),
+            "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
+            "-drive".into(),
+            "file=/state/upper.ext4,if=none,id=upper,format=raw,cache=none".into(),
+            "-device".into(),
+            "virtio-blk-pci,drive=upper,addr=0x3".into(),
+            "-kernel".into(),
+            "/build/Image".into(),
+            "-initrd".into(),
+            "/build/initramfs.cpio.gz".into(),
+            "-append".into(),
+            "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=pmem".into(),
             "-netdev".into(),
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),

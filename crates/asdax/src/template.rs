@@ -50,6 +50,11 @@ pub struct TemplateMeta {
     /// field.
     #[serde(default)]
     pub lower_fs: LowerFs,
+    /// Size of the backing image in bytes.  Pmem mode maps exactly this much
+    /// of the image as the pmem device; it is recorded at build time (padded
+    /// up to 2 MiB) so every sandbox maps the same amount.  Zero elsewhere.
+    #[serde(default)]
+    pub backing_size: u64,
     /// Shared direct-I/O ext4 device in ublk mode.
     #[serde(default)]
     pub rootfs_device: Option<u32>,
@@ -205,6 +210,10 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
         args.mode != Mode::Dax || args.window.is_multiple_of(2 * MIB),
         "--window must be a multiple of 2M"
     );
+    anyhow::ensure!(
+        args.mode != Mode::Pmem || args.lower == LowerFs::Erofs,
+        "pmem requires --lower erofs: the image itself becomes the pmem device"
+    );
     if args.accel == Accel::Kvm {
         anyhow::ensure!(Path::new("/dev/kvm").exists(), "--accel kvm needs /dev/kvm");
     }
@@ -218,6 +227,7 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
 fn template_meta(
     args: &BuildArgs,
     backing: PathBuf,
+    backing_size: u64,
     rootfs_device: Option<u32>,
     image: ImageSettings,
 ) -> Result<TemplateMeta> {
@@ -239,6 +249,7 @@ fn template_meta(
         .to_string(),
         backing,
         lower_fs: args.lower,
+        backing_size,
         rootfs_device,
         memory_device: None,
         disk: args.disk,
@@ -303,7 +314,16 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     if args.image.is_none() {
         oci::format_lower(cfg, args.lower, rootfs.as_deref().unwrap(), &backing).await?;
     }
-    if !args.mode.uses_ublk() {
+    // The pmem backend maps the image as device RAM: pad it up to 2 MiB and
+    // record the exact size so every sandbox maps the same amount.
+    let backing_size = if args.mode == Mode::Pmem {
+        pad_for_pmem(&backing)?
+    } else {
+        0
+    };
+    // A pmem lower is never mounted on the host: QEMU maps the image file
+    // itself, and the cached OCI lower stays a plain file.
+    if !args.mode.uses_ublk() && args.mode != Mode::Pmem {
         let lower = dir.join("lower");
         std::fs::create_dir_all(&lower)?;
         match args.lower {
@@ -323,7 +343,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     } else {
         None
     };
-    let mut meta = template_meta(args, backing, rootfs_device, image)?;
+    let mut meta = template_meta(args, backing, backing_size, rootfs_device, image)?;
     let snapshot = dir.join(SNAPSHOT);
     let memory = dir.join(MEMORY);
     std::fs::File::create(&memory)?.set_len(args.memory)?;
@@ -335,6 +355,14 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                 devices.push(device);
                 Root::Ublk {
                     lower: ublk::device_path(meta.rootfs_device.unwrap()),
+                    upper,
+                }
+            }
+            Mode::Pmem => {
+                let (upper, device) = ublk::create_upper(cfg, &scratch, meta.disk).await?;
+                devices.push(device);
+                Root::Pmem {
+                    lower: dir.join(args.lower.backing_name()),
                     upper,
                 }
             }
@@ -434,6 +462,34 @@ async fn mount_erofs(image: &Path, lower: &Path) -> Result<()> {
         ],
     )
     .await
+}
+
+/// Pad the lower image up to the next 2 MiB boundary and return its new
+/// size.  The pmem backend maps the image as device RAM, which wants a
+/// huge-page-aligned size, and a read-only mapping cannot be resized by
+/// QEMU afterwards.  A cache-hit lower is hard-linked into the OCI cache,
+/// so padding always works on a private copy when the inode is shared.
+fn pad_for_pmem(backing: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    const MIB2: u64 = 2 << 20;
+    let metadata = std::fs::metadata(backing)?;
+    let len = metadata.len();
+    let rounded = len.div_ceil(MIB2) * MIB2;
+    if rounded != len {
+        if metadata.nlink() > 1 {
+            let copy = backing.with_extension("pad");
+            std::fs::copy(backing, &copy)
+                .with_context(|| format!("copy {} for padding", backing.display()))?;
+            std::fs::rename(&copy, backing)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(backing)
+            .with_context(|| format!("open {} for padding", backing.display()))?;
+        file.set_len(rounded)?;
+        file.sync_all()?;
+    }
+    Ok(rounded)
 }
 
 /// Delete the ublk devices a template shares with its sandboxes and unmount
@@ -551,11 +607,14 @@ fn users(dir: &Path, meta: &TemplateMeta) -> Vec<(u32, String)> {
     let Ok(dir) = dir.canonicalize() else {
         return Vec::new();
     };
-    let devices: Vec<PathBuf> = [meta.rootfs_device, meta.memory_device]
+    let mut devices: Vec<PathBuf> = [meta.rootfs_device, meta.memory_device]
         .into_iter()
         .flatten()
         .map(ublk::device_path)
         .collect();
+    // A pmem sandbox's QEMU names the shared image on its command line as
+    // the mem-path of the pmem backend.
+    devices.push(meta.backing.clone());
     let mut users = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = entry
@@ -699,6 +758,7 @@ mod tests {
             cpu: "max".into(),
             backing: "/state/templates/base/rootfs.ext4".into(),
             lower_fs: LowerFs::Ext4,
+            backing_size: 0,
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,

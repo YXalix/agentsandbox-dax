@@ -13,8 +13,11 @@
 | `ublk` | 同模板共享的 direct-I/O ublk ext4 设备 | 共享 buffered ublk，各 QEMU 使用 `MAP_PRIVATE` | 纯块设备对照组 |
 | `dax` | 宿主机可写挂载 ext4，经 virtiofs DAX 暴露给 guest 的只读 lower | 每沙箱 direct-I/O ublk COW，QEMU 共享映射 | 验证宿主机文件 page cache 跨 guest 共享 |
 | `nodax` | 与 `dax` 相同，但不启用 DAX | 与 `dax` 相同 | virtiofs 无 DAX 对照组；仅支持 KVM |
+| `pmem` | 同模板共享的 `rootfs.erofs` 文件，经 virtio-pmem 暴露给 guest（`dax=always` 挂载） | 每沙箱 direct-I/O ublk COW，QEMU 共享映射 | 不经 FUSE/virtiofsd 的宿主机 page cache 跨 guest 共享 |
 
-三种模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后 upper 被删除。`dax/nodax` 的宿主机 ext4 lower 使用 `rw,noatime` 挂载，仅用于让 DAX `setupmapping` 能以 `O_RDWR` 打开文件并建立可写共享 memslot；guest 中的 lower 仍为只读。这个权限模型面向可信沙箱验证，不适用于需要防止 guest 或 virtiofsd 篡改共享 lower 的不可信租户。
+所有模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后 upper 被删除。`dax/nodax` 的宿主机 ext4 lower 使用 `rw,noatime` 挂载，仅用于让 DAX `setupmapping` 能以 `O_RDWR` 打开文件并建立可写共享 memslot；guest 中的 lower 仍为只读。这个权限模型面向可信沙箱验证，不适用于需要防止 guest 或 virtiofsd 篡改共享 lower 的不可信租户。
+
+`pmem` 模式必须 `--lower erofs`：模板的 `rootfs.erofs` 在构建时补齐到 2 MiB 边界并记录大小（`backing_size`），每台沙箱的 QEMU 以 `memory-backend-file share=on,readonly=on` 直接映射同一个镜像文件作为 virtio-pmem 设备；guest 把 `/dev/pmem0` 以 `erofs -o ro,dax=always` 挂到 overlayfs 下面。FS-DAX 读取直接落在 QEMU 映射的宿主机 page cache 页上，因此同一模板的 N 台沙箱只付一份文件页，也不需要 virtiofsd。`dev/pmem-shared-smoke.sh [名字]` 用两台沙箱验证这一点：fincore 显示镜像只驻留一份、两台 QEMU 的 pagemap 在 pmem 后端 VMA 上解析出相同 PFN、guest `Cached` 读取前后保持不变。
 
 纯 `ublk` 已经会共享模板内存设备的宿主机 page cache。`dax` 的主要增量收益是 rootfs 文件页共享，不能把两种模式的全部内存差异都解释为 virtiofsd 的收益。
 
