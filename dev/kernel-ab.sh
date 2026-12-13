@@ -7,8 +7,8 @@
 # --keep-baseline the canonical (full patch set) kernel is rebuilt
 # afterwards, so build/kernel/Image always ends up canonical.
 #
-# Dropping the patch changes the patch-set stamp, which makes build-kernel.sh
-# `git reset --hard pristine` and replay the remaining set, so the dropped
+# Dropping the patch changes the patch-set stamp, which makes the next
+# build reset to `pristine` and replay the remaining set, so the dropped
 # patch's changes are really gone (including any files it added).
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,6 +23,7 @@ fi
 SLUG="$(basename "$MATCH" .patch)"
 OUTDIR="$P/build/ab/$SLUG"
 JOBS="${JOBS:-8}"
+export JOBS
 mkdir -p "$P/build/ab"
 
 mv -f "$MATCH" "$OUTDIR.patch.dropped"

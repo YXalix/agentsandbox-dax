@@ -12,8 +12,8 @@
 
 ## 构建与补丁机制
 
-- guest 内核源码树是本地 git 仓库：`linux-7.3.8` pristine tarball 解压后提交为 `pristine` tag，`patches/kernel/*.patch` 按文件名顺序 `git am` 叠加。脚本用 `build/.kernel-patch-stamp`（补丁集 hash）判断变更：stamp 变化即 `git reset --hard pristine` 精确恢复再全量重放（被丢弃补丁的改动、包括它新增的文件都会被清掉）；stamp 未变则逐补丁幂等校验——反向可逆=已应用，正向可过=当场 `git am`，两者皆败（手改源码/中断的 am）才 reset 重放。QEMU（qemu-11.1.4）与 `patches/qemu/*.patch` 同机制（stamp 在 `build/.qemu-patch-stamp`）。改完源码出补丁：源码树里 `git commit` 后 `git format-patch` 到 `patches/<kernel|qemu>/`，或直接 `git diff pristine` 查看。
-- **做 A/B 基线内核用 `dev/kernel-ab.sh <补丁号>`**（如 `dev/kernel-ab.sh 0006`）：自动移补丁、靠 stamp 触发 reset 恢复、重建、把基线存到 `build/ab/<slug>/Image`、再还原规范内核。不要手工搬补丁文件——曾因"移除补丁不回退已应用改动"浪费过一轮构建。
+- guest 内核源码树是本地 git 仓库：`linux-7.3.8` pristine tarball 解压后提交为 `pristine` tag，`patches/kernel/*.patch` 按文件名顺序 `git am` 叠加。补丁统一直走 `scripts/apply-patches.sh <src> <patches-dir> <stamp-file>`，QEMU（qemu-11.1.4）同机制（stamp 在 `build/.kernel-patch-stamp` / `build/.qemu-patch-stamp`，两字段「补丁集 sha256（文件内容+路径）+ 上次同步后的 HEAD sha」）：补丁集一致 + HEAD 等于记录值 + 树 `git status --porcelain` 干净 → 静默跳过；否则打一行原因、`git am --abort` + 清 `.git/rebase-{apply,merge}` 残留 + `reset --hard pristine` + `clean -fdq` + 全量重放并写 stamp。HEAD 字段保证重放半途失败（HEAD 停在中间）、外部手工 reset、手改脏树都不会被误判为「一致」而跳过。改补丁、删补丁（含其新增文件）触发 reset 被无条件抹平；重放中 `git am` 失败 = 补丁对系列 stale，带文件名报错退出且**不写 stamp**（下次构建自动重试）。`compile_commands.json` 已被 helper 写进源码树 `.git/info/exclude`，不算脏、不会被 clean 删掉。改完源码出补丁：源码树里 `git commit` 后 `git format-patch` 到 `patches/<kernel|qemu>/`（下次构建 stamp 变化即重放生效），或直接 `git diff pristine` 查看。
+- **做 A/B 基线内核用 `dev/kernel-ab.sh <补丁号>`**（如 `dev/kernel-ab.sh 0006`）：自动移补丁、重建（补丁集变化 → stamp 失配 → reset+全量重放，被移补丁的改动真正消失）、把基线存到 `build/ab/<slug>/Image`、再还原规范内核。不要手工搬补丁文件——曾因"移除补丁不回退已应用改动"浪费过一轮构建。
 - 同源码重复构建 Image md5 也会变（UTS_VERSION 时间戳）；只有 md5 **相同**才能断言源码没变。
 - `kernel/aarch64-dax.config` 是完整 config：olddefconfig 新增的符号要手工补回该文件（对照 `build/linux-7.3.8-build/.config`），保持可复现。新 Kconfig 符号在里面 grep 确认。
 - 补丁文件格式：`From:` / `Subject: [PATCH n/m] 标题` / 正文（对 7.3.8 的适配点写在正文末尾）/ `---` / diff（可选 diffstat）——即 format-patch 格式，脚本用 `git am` 消费，diff 必须是 `git apply` 能严格接受的完整 hunk（上下文行数与 `@@` 声明一致，GNU `patch` 的宽容不适用）；命名 `NNNN-slug.patch`。上游系列来源附 patchwork 链接。

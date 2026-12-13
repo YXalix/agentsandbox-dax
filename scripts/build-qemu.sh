@@ -21,12 +21,10 @@ if [ ! -f "$ARCHIVE" ]; then
 fi
 echo "$QEMU_SHA256  $ARCHIVE" | sha256sum -c -
 
-# Same mechanism as build-kernel.sh: pristine tarball content committed to a
-# local git repo and tagged `pristine`, patches applied with `git am`, and any
-# out-of-sync detection resets the tree exactly with `git reset --hard
-# pristine` + full replay.  The stamp (unlike the kernel's, this is new) also
-# catches a *removed* patch, which the dry-run check cannot see.
-fresh_sources=false
+# The source tree is a throwaway local git repo: pristine tarball committed
+# once and tagged `pristine`; scripts/apply-patches.sh then keeps the tree
+# at exactly pristine + patches/ (patch-set sha256 stamp decides whether a
+# reset-and-replay is needed at all).
 if [ ! -d "$SRC/.git" ]; then
     rm -rf "$SRC"
     mkdir -p "$SRC"
@@ -35,54 +33,9 @@ if [ ! -d "$SRC/.git" ]; then
     git -C "$SRC" add -Af
     git -C "$SRC" "${GIT_ID[@]}" commit -qm "pristine qemu-$QEMU_VERSION"
     git -C "$SRC" tag pristine
-    fresh_sources=true
 fi
 
-patch_files=("$ROOT"/patches/qemu/*.patch)
-stamp_file="$ROOT/build/.qemu-patch-stamp"
-stamp_now="$(for f in "${patch_files[@]}"; do sha256sum "$f"; done | sha256sum | cut -d' ' -f1)"
-stamp_old="$(cat "$stamp_file" 2>/dev/null || true)"
-
-sync_sources=false
-if $fresh_sources; then
-    echo "fresh sources; applying patch set"
-    sync_sources=true
-elif [ -n "$stamp_old" ] && [ "$stamp_old" != "$stamp_now" ]; then
-    echo "patch set changed; resetting $SRC to pristine and replaying"
-    sync_sources=true
-fi
-
-if $sync_sources; then
-    git -C "$SRC" am --abort >/dev/null 2>&1 || true
-    git -C "$SRC" reset --hard --quiet pristine
-    for patch_file in "${patch_files[@]}"; do
-        git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
-        echo "applied $(basename "$patch_file")"
-    done
-else
-    # Stamp unchanged: each patch must be already applied (reverse check
-    # passes) or is applied now (forward check passes).  A patch failing
-    # both means the tree is out of sync with the set (hand-edited sources,
-    # a crashed `git am`); recover with reset + full replay.
-    git -C "$SRC" am --abort >/dev/null 2>&1 || true
-    for patch_file in "${patch_files[@]}"; do
-        if git -C "$SRC" apply --check "$patch_file"; then
-            git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
-            echo "applied $(basename "$patch_file")"
-        elif ! git -C "$SRC" apply --check --reverse "$patch_file"; then
-            echo "$SRC out of sync with the patch set; resetting to pristine and replaying"
-            git -C "$SRC" am --abort >/dev/null 2>&1 || true
-            git -C "$SRC" reset --hard --quiet pristine
-            for patch_file in "${patch_files[@]}"; do
-                git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"
-                echo "applied $(basename "$patch_file")"
-            done
-            break
-        fi
-    done
-fi
-
-printf '%s\n' "$stamp_now" > "$stamp_file"
+"$ROOT/scripts/apply-patches.sh" "$SRC" "$ROOT/patches/qemu" "$ROOT/build/.qemu-patch-stamp"
 
 if [ ! -f "$OUT/build.ninja" ]; then
     mkdir -p "$OUT"

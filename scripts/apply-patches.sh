@@ -1,0 +1,64 @@
+#!/bin/bash
+# Shared patch-set sync for the pristine-tagged source trees (build-qemu.sh,
+# build-kernel.sh).  Usage:
+#   apply-patches.sh <src-dir> <patches-dir> <stamp-file>
+#
+# The stamp holds "<patch-set sha256> <HEAD sha>", both written right after
+# a successful sync: the first is the sha256 chain over the patch files
+# (content + names + count), the second bookmarks where that replay ended.
+# A run skips only when the patch set is unchanged, HEAD is exactly that
+# bookmark, and the tree is clean — so a replay that died halfway, an
+# externally reset tree or hand edits can never be skipped as "in sync";
+# they replay and heal instead.  Each replay touches the files the patches
+# change, so the following ninja/kbuild step incrementally rebuilds those —
+# the stamp is what keeps repeated builds from replaying at all.
+set -euo pipefail
+
+SRC="$1"
+PATCHES_DIR="$2"
+STAMP_FILE="$3"
+# Identity for the `git am` committer fields.
+GIT_ID=(-c user.name=asdax-build -c user.email=asdax@build.local -c commit.gpgsign=false)
+
+patch_files=()
+while IFS= read -r f; do patch_files+=("$f"); done < <(compgen -G "$PATCHES_DIR/*.patch" | sort)
+stamp_now="$(for f in "${patch_files[@]}"; do sha256sum "$f"; done | sha256sum | cut -d' ' -f1)"
+
+# `compile_commands.json` is dropped into the trees by the build scripts for
+# clangd; exclude it so it never counts as dirty and `git clean` keeps it.
+exclude_file="$SRC/.git/info/exclude"
+grep -qxF 'compile_commands.json' "$exclude_file" 2>/dev/null ||
+    printf '%s\n' 'compile_commands.json' >> "$exclude_file"
+
+stamp_old="$(cat "$STAMP_FILE" 2>/dev/null || true)"
+old_set=""
+old_head=""
+read -r old_set old_head _ <<<"$stamp_old" || true
+head_now="$(git -C "$SRC" rev-parse HEAD 2>/dev/null || true)"
+dirty="$(git -C "$SRC" status --porcelain)"
+
+if [ "$old_set" = "$stamp_now" ] && [ -n "$old_head" ] \
+    && [ "$head_now" = "$old_head" ] && [ -z "$dirty" ]; then
+    exit 0
+fi
+
+if [ "$old_set" != "$stamp_now" ]; then
+    echo "patch set changed; resetting $SRC to pristine and replaying"
+else
+    echo "$SRC out of sync with the patch set; resetting to pristine and replaying"
+fi
+git -C "$SRC" "${GIT_ID[@]}" am --abort >/dev/null 2>&1 || true
+# A crashed `git am` can leave state `am --abort` refuses to touch.
+rm -rf "$SRC/.git/rebase-apply" "$SRC/.git/rebase-merge"
+git -C "$SRC" reset --hard --quiet pristine
+git -C "$SRC" clean -fdq
+
+while IFS= read -r patch_file; do
+    if ! git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"; then
+        echo "git am failed on $(basename "$patch_file"); the patch is stale against the series" >&2
+        exit 1
+    fi
+    echo "applied $(basename "$patch_file")"
+done < <(compgen -G "$PATCHES_DIR/*.patch" | sort)
+
+printf '%s %s\n' "$stamp_now" "$(git -C "$SRC" rev-parse HEAD)" > "$STAMP_FILE"
