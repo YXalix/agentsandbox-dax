@@ -89,18 +89,17 @@ make fmt-check
 
 ## 快速开始
 
+快速开始以 `pmem` + `--upper-pmem` 方案为例（host 两块 virtio-pmem：共享 erofs-DAX lower 在 pmem0、每沙箱 ext4-DAX upper 在 pmem1，guest 内 overlay 组合，无 virtio-blk）。要对比其他模式，把示例命令里的 `--mode`/`--lower`/`--upper-pmem` 换成工作模式表中的对应组合即可，例如 `--mode ublk` 或 `--mode dax --window 2G`。
+
 ### 1. 构建 BusyBox 测试模板
 
 ```bash
 dev/mk-testroot.sh
 
 target/release/asdax template build \
-  --rootfs build/testroot --name test-ublk \
-  --mode ublk --memory 1G --smp 2 --disk 1G
-
-target/release/asdax template build \
-  --rootfs build/testroot --name test-dax \
-  --mode dax --window 2G --memory 1G --smp 2 --disk 1G
+  --rootfs build/testroot --name test-pmem-up \
+  --mode pmem --lower erofs --upper-pmem \
+  --memory 1G --smp 2 --disk 2G
 
 target/release/asdax template list
 ```
@@ -122,9 +121,9 @@ target/release/asdax serve \
 ### 3. 用命令行管理沙箱
 
 ```bash
-target/release/asdax sandbox create test-dax --timeout 600 --env FOO=bar
+target/release/asdax sandbox create test-pmem-up --timeout 600 --env FOO=bar
 target/release/asdax sandbox list
-target/release/asdax sandbox list --template test-dax
+target/release/asdax sandbox list --template test-pmem-up
 target/release/asdax sandbox get <sandbox-id>
 target/release/asdax sandbox timeout <sandbox-id> 600
 target/release/asdax sandbox delete <sandbox-id>      # kill 是同一个命令
@@ -133,7 +132,7 @@ target/release/asdax sandbox delete <sandbox-id>      # kill 是同一个命令
 `sandbox` 子命令访问 `--api-url` 指向的运行中的服务（默认 `http://127.0.0.1:8000`，也可用 `ASDAX_API_URL`），接口与 E2B SDK 相同。`create` 只在标准输出打印沙箱 ID，便于脚本使用：
 
 ```bash
-id=$(target/release/asdax sandbox create test-dax)
+id=$(target/release/asdax sandbox create test-pmem-up)
 target/release/asdax sandbox delete "$id"
 ```
 
@@ -145,13 +144,46 @@ target/release/asdax sandbox delete "$id"
 
 ```bash
 ASDAX_API_URL=http://127.0.0.1:8000 \
-  uv run --with e2b==2.46.0 python3 dev/sdk-smoke.py test-ublk
-
-ASDAX_API_URL=http://127.0.0.1:8000 \
-  uv run --with e2b==2.46.0 python3 dev/sdk-smoke.py test-dax
+  uv run --with e2b==2.46.0 python3 dev/sdk-smoke.py test-pmem-up
 ```
 
 测试覆盖创建、前后台命令、文件读写、列表分页、TTL、kill 和资源清理。
+
+### 5. 端到端示例：回放一条 swebench 轨迹
+
+`agent-workload-benchmark-suite` 的 swebench 集合（55 条轨迹）可以原样跑在本仓库的服务上：每条轨迹按 `image-map.json` 绑定一个 `swb-*` 模板，rootfs 即镜像本身做成的共享 erofs pmem，写入落在每沙箱的 ext4-DAX upper。以其中最短的 `vaskoz__dailycodingproblem-go-763` 为例。
+
+构建模板（镜像从 registry 直拉，不经 Docker）：
+
+```bash
+target/release/asdax template build \
+  --image 'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-arm64-vaskoz-dailycodingproblem-go:763-75b96f3' \
+  --name swb-vaskoz-dailycodingproblem-go-763 \
+  --mode pmem --lower erofs --upper-pmem \
+  --memory 4G --smp 2 --disk 8G
+```
+
+在套件仓库准备依赖，用 runner 对着本仓库服务回放：
+
+```bash
+cd /path/to/agent-workload-benchmark-suite
+uv venv benchmark/agent_replay/.venv
+uv pip install --python benchmark/agent_replay/.venv/bin/python \
+  -r benchmark/agent_replay/requirements.txt
+
+E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
+  -m benchmark.agent_replay.runner run \
+  --mode continuous \
+  --trajectory artifacts/swe-bench/traces/replays/vaskoz__dailycodingproblem-go-763.replay.json \
+  --template swb-vaskoz-dailycodingproblem-go-763 \
+  --api-url http://127.0.0.1:8000 \
+  --request-timeout-sec 300 --command-timeout-sec 900 \
+  --output-dir benchmark/agent_replay/report/runs/asdax-smoke
+```
+
+期望结果：沙箱亚秒就绪，33 步全部执行，任务目录 `replay-result.json` 里 `succeeded=true`。TCG 实测 213 秒完成（含轨迹原始思考时间，KVM ARM 基准 244 秒）；两条非零退出（探索尚未创建的 `day378`、go 拒绝 `*_test.go` 文件名）与原轨迹逐字一致，属于忠实回放而不是环境错误。
+
+两点前提：恢复后的 virtio-pmem flush 依赖 `patches/qemu/0005`（改 QEMU 后模板必须 `--force` 重建）；以上是 TCG 功能验证，内存与速度对比需在 KVM 机器上按 `--accel kvm` 重建模板复测。
 
 ### 排查创建卡住
 
