@@ -23,7 +23,7 @@
 - 自建 QEMU 的 option ROM 由 build-qemu.sh 装在 `build/share/qemu/`（QEMU 以可执行文件位置推算 datadir），默认设备不再报 `failed to find romfile`；手写命令行仍建议 `-nodefaults`（显式设备）或让 `dev/guest-boot.sh` 代劳。
 - guest 挂 memory device（virtio-pmem 等）需要 `-m 1G,slots=4,maxmem=8G`。
 - BusyBox 的 `mke2fs` 不支持 `-t ext4`，只建 ext2；guest 内核 `EXT4_USE_FOR_EXT2=y`，用 `-t ext2 -o dax` 挂载即可走 FS-DAX。
-- virtio-pmem 在 aarch64 可用靠 `patches/qemu/0003`（上游只给 i386/pc select 了 `VIRTIO_PMEM_SUPPORTED`）；`nvdimm` 设备走 ACPI NFIT，`-kernel` 直启（无 UEFI）用不了。
+- virtio-pmem 在 aarch64 可用靠 `patches/qemu/0003`（上游只给 i386/pc select 了 `VIRTIO_PMEM_SUPPORTED`）；`nvdimm` 设备走 ACPI NFIT，`-kernel` 直启（无 UEFI）用不了。上游 virtio-pmem 没注册 vmstate（`patches/qemu/0005` 补上）：快照恢复后第一次 DAX flush 必然 `virtio pmem device needs a reset` + 写 EIO——只读 erofs 挂载永不 flush 所以旧模板发现不了；诊断时手动复现 restore 要三件事齐备：`migrate-set-capabilities x-ignore-shared` → `migrate-incoming` → RAM backend 文件必须预填模板 `memory.raw` 内容（x-ignore-shared 会跳过迁移流里的共享页，空文件直接 FPAC Oops）。
 - 测内存增量：`MemFree` 净值会被回写/回收噪声抵消；读数前 `sync; echo 3 > /proc/sys/vm/drop_caches`，定量结论用 dmesg 计数（如 vmemmap `materialized` 条数）。块 IO 不走 fault 路径，验证 FS-DAX 物化必须 mmap 触发。
 
 ## 模板约束

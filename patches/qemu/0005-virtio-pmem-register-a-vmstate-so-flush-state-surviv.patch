@@ -1,0 +1,61 @@
+From 7a4eaf627017a247fce326fcee05df15c9eb2ac4 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzzhou@gmail.com>
+Date: Mon, 14 Dec 2026 00:02:17 +0800
+Subject: [PATCH] virtio-pmem: register a vmstate so flush state survives
+ migration
+
+virtio-pmem never registered a VMStateDescription, so nothing saved the
+flush virtqueue's last_avail_idx.  After a snapshot restore the device
+started back at index 0 while the guest driver had already pushed its
+probe-time flush descriptor (the nvdimm region activation flush), and the
+first flush after restore desynced the vring: QEMU flagged the queue
+broken, the kernel logged "virtio pmem device needs a reset", and every
+synchronous DAX write failed with EIO -- enough to break an ext4
+dax=always mount of the device.  A read-only EROFS mount never flushed and
+never saw the corruption.
+
+The device keeps no state beyond the generic virtio one, so a vmsd with
+just VMSTATE_VIRTIO_DEVICE (same shape as virtio-rng) is enough.
+
+Written against QEMU v11.1.4 (with 0003's aarch64 virtio-pmem support).
+---
+ hw/virtio/virtio-pmem.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/hw/virtio/virtio-pmem.c b/hw/virtio/virtio-pmem.c
+index 6f7271c14..9dd887314 100644
+--- a/hw/virtio/virtio-pmem.c
++++ b/hw/virtio/virtio-pmem.c
+@@ -172,6 +172,21 @@ static const Property virtio_pmem_properties[] = {
+                      TYPE_MEMORY_BACKEND, HostMemoryBackend *),
+ };
+ 
++/* Without a vmsd the flush virtqueue state is not migrated: the restored
++ * device starts with last_avail_idx 0 while the guest driver already pushed
++ * the probe-time flush descriptor, and the first flush after the load fails
++ * with "virtio pmem device needs a reset".  The device keeps no state beyond
++ * the generic virtio one. */
++static const VMStateDescription vmstate_virtio_pmem = {
++    .name = "virtio-pmem",
++    .minimum_version_id = 1,
++    .version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_VIRTIO_DEVICE,
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static void virtio_pmem_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -179,6 +194,7 @@ static void virtio_pmem_class_init(ObjectClass *klass, const void *data)
+     VirtIOPMEMClass *vpc = VIRTIO_PMEM_CLASS(klass);
+ 
+     device_class_set_props(dc, virtio_pmem_properties);
++    dc->vmsd = &vmstate_virtio_pmem;
+ 
+     vdc->realize = virtio_pmem_realize;
+     vdc->unrealize = virtio_pmem_unrealize;
+-- 
+2.43.0
+
