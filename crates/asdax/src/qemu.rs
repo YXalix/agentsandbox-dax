@@ -88,6 +88,18 @@ fn file_uri(path: &Path) -> String {
     format!("file:{}", path.display())
 }
 
+/// Size of the writable upper pmem device: the template's disk capacity,
+/// padded to the 2 MiB alignment `ublk::create_pmem_upper` gives the backing
+/// file.  Zero when the upper stays on its virtio-blk disk.
+fn upper_pmem_size(meta: &TemplateMeta) -> u64 {
+    const MIB2: u64 = 2 << 20;
+    if meta.upper_pmem {
+        meta.disk.div_ceil(MIB2) * MIB2
+    } else {
+        0
+    }
+}
+
 /// One QEMU invocation.  The template VM and every sandbox of a template must
 /// be built from the same arguments apart from the paths and the hostfwd port,
 /// otherwise the snapshot does not restore.
@@ -119,12 +131,13 @@ fn base_args(meta: &TemplateMeta, memory: &Path, private_memory: bool) -> Vec<St
     } else {
         ("on", "off")
     };
-    // The virtio-pmem device counts as a memory device: it only attaches with
+    // The virtio-pmem devices count as memory devices: they only attach with
     // pluggable slots declared up front.
     let m = match meta.mode {
         Mode::Pmem => format!(
             "{mib}M,slots=4,maxmem={}M",
             mib + u32::try_from(meta.backing_size >> 20).unwrap_or(0)
+                + u32::try_from(upper_pmem_size(meta) >> 20).unwrap_or(0)
         ),
         _ => format!("{mib}M"),
     };
@@ -223,14 +236,33 @@ fn extend_root_args(
                 ),
                 "-device".into(),
                 "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
-                "-drive".into(),
-                format!(
-                    "file={},if=none,id=upper,format=raw,cache=none",
-                    upper.display()
-                ),
-                "-device".into(),
-                "virtio-blk-pci,drive=upper,addr=0x3".into(),
             ]);
+            if meta.upper_pmem {
+                // The writable upper is the sandbox's own file mapped as a
+                // second pmem device: the guest mounts it `dax=always`, so
+                // overlay writes land directly in the file's host pages.
+                append.push_str(" aenv_upper=pmem");
+                args.extend([
+                    "-object".into(),
+                    format!(
+                        "memory-backend-file,id=upmem,size={},mem-path={},share=on,readonly=off,discard-data=off",
+                        upper_pmem_size(meta),
+                        upper.display()
+                    ),
+                    "-device".into(),
+                    "virtio-pmem-pci,memdev=upmem,addr=0x3".into(),
+                ]);
+            } else {
+                args.extend([
+                    "-drive".into(),
+                    format!(
+                        "file={},if=none,id=upper,format=raw,cache=none",
+                        upper.display()
+                    ),
+                    "-device".into(),
+                    "virtio-blk-pci,drive=upper,addr=0x3".into(),
+                ]);
+            }
         }
     }
 }
@@ -553,6 +585,7 @@ mod tests {
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,
+            upper_pmem: false,
             image: ImageSettings::default(),
         }
     }
@@ -564,6 +597,13 @@ mod tests {
             backing: "/state/templates/base/rootfs.erofs".into(),
             backing_size: 3 << 20,
             ..dax_meta()
+        }
+    }
+
+    fn pmem_upper_meta() -> TemplateMeta {
+        TemplateMeta {
+            upper_pmem: true,
+            ..pmem_meta()
         }
     }
 
@@ -681,6 +721,75 @@ mod tests {
             "/build/initramfs.cpio.gz".into(),
             "-append".into(),
             "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=pmem".into(),
+            "-netdev".into(),
+            "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
+            "-device".into(),
+            "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            "-serial".into(),
+            "file:/state/vm/console.log".into(),
+            "-serial".into(),
+            "unix:/run/vm/gate.sock,server=on,wait=off".into(),
+            "-qmp".into(),
+            "unix:/run/vm/qmp.sock,server=on,wait=off".into(),
+            "-display".into(),
+            "none".into(),
+            "-monitor".into(),
+            "none".into(),
+            "-no-reboot".into(),
+            "-incoming".into(),
+            "defer".into(),
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn builds_expected_pmem_upper_pmem_command_line() {
+        let args = qemu_args(
+            &config(),
+            &pmem_upper_meta(),
+            Path::new("/state/vm"),
+            Path::new("/run/vm"),
+            20_000,
+            &Root::Pmem {
+                lower: "/state/templates/base/rootfs.erofs".into(),
+                upper: "/state/upper-pmem.ext4".into(),
+            },
+            Path::new("/state/memory.raw"),
+            true,
+        );
+
+        // The upper is a second, writable virtio-pmem device: no virtio-blk
+        // drive, and the maxmem reservation grows by the disk size.
+        let expected: Vec<String> = vec![
+            "-M".into(),
+            "virt".into(),
+            "-accel".into(),
+            "tcg".into(),
+            "-cpu".into(),
+            "max".into(),
+            "-smp".into(),
+            "2".into(),
+            "-m".into(),
+            "128M,slots=4,maxmem=20611M".into(),
+            "-object".into(),
+            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=on,readonly=off,rom=off,discard-data=off".into(),
+            "-machine".into(),
+            "memory-backend=mem".into(),
+            "-object".into(),
+            "memory-backend-file,id=pmem,size=3145728,mem-path=/state/templates/base/rootfs.erofs,share=on,readonly=on,discard-data=off".into(),
+            "-device".into(),
+            "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
+            "-object".into(),
+            "memory-backend-file,id=upmem,size=21474836480,mem-path=/state/upper-pmem.ext4,share=on,readonly=off,discard-data=off".into(),
+            "-device".into(),
+            "virtio-pmem-pci,memdev=upmem,addr=0x3".into(),
+            "-kernel".into(),
+            "/build/Image".into(),
+            "-initrd".into(),
+            "/build/initramfs.cpio.gz".into(),
+            "-append".into(),
+            "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=pmem aenv_upper=pmem"
+                .into(),
             "-netdev".into(),
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),

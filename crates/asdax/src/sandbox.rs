@@ -262,8 +262,15 @@ impl App {
                         "pmem template '{}' does not record a backing size; rebuild it",
                         meta.name
                     );
-                    let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
-                    devices.push(device);
+                    let upper = if meta.upper_pmem {
+                        // The upper is the sandbox's own ext4 file, mapped
+                        // writable as its second pmem device.
+                        ublk::create_pmem_upper(dir, meta.disk).await?
+                    } else {
+                        let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
+                        devices.push(device);
+                        upper
+                    };
                     Root::Pmem {
                         lower: meta.backing.clone(),
                         upper,

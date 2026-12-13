@@ -64,6 +64,10 @@ pub struct TemplateMeta {
     /// Capacity of each sandbox's writable upper.
     #[serde(default = "default_disk_size")]
     pub disk: u64,
+    /// The upper lives in a second, writable virtio-pmem device the guest
+    /// mounts with `dax=always`, instead of a virtio-blk disk (pmem only).
+    #[serde(default)]
+    pub upper_pmem: bool,
     /// The image's ENV, WORKDIR and USER, handed to envd when a sandbox starts.
     pub image: ImageSettings,
 }
@@ -188,6 +192,11 @@ pub struct BuildArgs {
     #[arg(long, default_value = "20G", value_parser = parse_size)]
     pub disk: u64,
 
+    /// Put the upper in a second, writable virtio-pmem device (pmem only);
+    /// the guest mounts it with `dax=always` under its overlayfs
+    #[arg(long)]
+    pub upper_pmem: bool,
+
     /// Replace an existing template with the same name
     #[arg(long)]
     pub force: bool,
@@ -213,6 +222,10 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     anyhow::ensure!(
         args.mode != Mode::Pmem || args.lower == LowerFs::Erofs,
         "pmem requires --lower erofs: the image itself becomes the pmem device"
+    );
+    anyhow::ensure!(
+        !args.upper_pmem || args.mode == Mode::Pmem,
+        "--upper-pmem requires --mode pmem"
     );
     if args.accel == Accel::Kvm {
         anyhow::ensure!(Path::new("/dev/kvm").exists(), "--accel kvm needs /dev/kvm");
@@ -253,6 +266,7 @@ fn template_meta(
         rootfs_device,
         memory_device: None,
         disk: args.disk,
+        upper_pmem: args.upper_pmem,
         image,
     })
 }
@@ -359,8 +373,16 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                 }
             }
             Mode::Pmem => {
-                let (upper, device) = ublk::create_upper(cfg, &scratch, meta.disk).await?;
-                devices.push(device);
+                let upper = if meta.upper_pmem {
+                    // The template VM maps the pristine upper as its second
+                    // pmem device; sandboxes get their own freshly formatted
+                    // file with the same size.
+                    ublk::create_pmem_upper(&scratch, meta.disk).await?
+                } else {
+                    let (upper, device) = ublk::create_upper(cfg, &scratch, meta.disk).await?;
+                    devices.push(device);
+                    upper
+                };
                 Root::Pmem {
                     lower: dir.join(args.lower.backing_name()),
                     upper,
@@ -801,6 +823,7 @@ mod tests {
             rootfs_device: None,
             memory_device: None,
             disk: 20 << 30,
+            upper_pmem: false,
             image: ImageSettings::default(),
         }
     }

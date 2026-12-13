@@ -19,6 +19,8 @@
 
 `pmem` 模式必须 `--lower erofs`：模板的 `rootfs.erofs` 在构建时补齐到 2 MiB 边界并记录大小（`backing_size`），每台沙箱的 QEMU 以 `memory-backend-file share=on,readonly=on` 直接映射同一个镜像文件作为 virtio-pmem 设备；guest 把 `/dev/pmem0` 以 `erofs -o ro,dax=always` 挂到 overlayfs 下面。FS-DAX 读取直接落在 QEMU 映射的宿主机 page cache 页上，因此同一模板的 N 台沙箱只付一份文件页，也不需要 virtiofsd。`dev/pmem-shared-smoke.sh [名字]` 用两台沙箱验证这一点：fincore 显示镜像只驻留一份、两台 QEMU 的 pagemap 在 pmem 后端 VMA 上解析出相同 PFN、guest `Cached` 读取前后保持不变。
 
+`pmem` 模式加 `--upper-pmem` 时，每台沙箱的可写 upper 也放进自己的第二块 virtio-pmem（`share=on,readonly=off` 的私有文件，尺寸即 `--disk`）：guest 把 `/dev/pmem1` 以 `ext4 -o rw,dax=always` 挂为 overlay upper，overlay 写入同样直接落在文件页上，全程没有 virtio-blk。恢复后的 virtio-pmem flush 依赖 `patches/qemu/0005`（上游 virtio-pmem 没有注册 vmstate，快照恢复后第一次 flush 会因 vring 序号失配而 EIO）。
+
 纯 `ublk` 已经会共享模板内存设备的宿主机 page cache。`dax` 的主要增量收益是 rootfs 文件页共享，不能把两种模式的全部内存差异都解释为 virtiofsd 的收益。
 
 ### DAXFS 对照组（dev 层面）

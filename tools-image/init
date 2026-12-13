@@ -16,6 +16,8 @@
 #   aenv_root=virtiofs|ublk|pmem  (default virtiofs)
 #   aenv_dax=0              mount virtiofs without DAX (default: dax=always)
 #   aenv_lower=erofs        filesystem type of the ublk lower (default ext4)
+#   aenv_upper=pmem         pmem mode only: the upper is the second virtio-pmem
+#                           device (/dev/pmem1), mounted with `dax=always`
 
 BB=/agentenv/bin/busybox
 die() { echo "INIT FATAL: $*" >&2; exec $BB sh; }
@@ -34,12 +36,14 @@ ROOT=virtiofs
 DAX=1
 GATE=0
 LOWER_FS=ext4
+UPPER=ublk
 for arg in $($BB cat /proc/cmdline); do
     case "$arg" in
         aenv_root=*) ROOT="${arg#aenv_root=}" ;;
         aenv_dax=*) DAX="${arg#aenv_dax=}" ;;
         aenv_gate=*) GATE="${arg#aenv_gate=}" ;;
         aenv_lower=*) LOWER_FS="${arg#aenv_lower=}" ;;
+        aenv_upper=*) UPPER="${arg#aenv_upper=}" ;;
     esac
 done
 
@@ -64,16 +68,25 @@ case "$ROOT" in
         elif [ "$ROOT" = pmem ]; then
             # The lower lives in the virtio-pmem device: reads go through
             # FS-DAX straight onto the host page cache every sandbox maps.
-            UPPER_DEV=/dev/vda
+            if [ "$UPPER" = pmem ]; then
+                # The writable upper is the second virtio-pmem device: overlay
+                # writes go through FS-DAX straight into its backing file.
+                UPPER_DEV=/dev/pmem1
+                UPPER_OPTS="rw,dax=always"
+            else
+                UPPER_DEV=/dev/vda
+                UPPER_OPTS=rw
+            fi
             $BB mount -n -t erofs -o ro,dax=always /dev/pmem0 /mnt/lower \
                 || die "mount pmem erofs lower with dax"
         else
             UPPER_DEV=/dev/vdb
+            UPPER_OPTS=rw
             $BB mount -n -t "$LOWER_FS" -o ro /dev/vda /mnt/lower \
                 || die "mount ublk $LOWER_FS lower"
         fi
-        $BB mount -n -t ext4 -o rw "$UPPER_DEV" /mnt/upper \
-            || die "mount ublk ext4 upper"
+        $BB mount -n -t ext4 -o "$UPPER_OPTS" "$UPPER_DEV" /mnt/upper \
+            || die "mount ext4 upper on $UPPER_DEV"
         $BB mkdir -p /mnt/upper/upper /mnt/upper/work
         $BB mount -n -t overlay overlay \
             -o lowerdir=/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work \
