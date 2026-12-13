@@ -16,6 +16,66 @@
 
 # 第一部分 · 操作步骤
 
+## 一键入口：检查 → mock → 单条回放 → 报告与 summary
+
+只需要提供 **suite 仓库位置**和 **aarch64 OSWorld 镜像名**两个必填参数，在 `dax`
+仓库根目录执行：
+
+```bash
+dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite \
+  'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
+```
+
+脚本自动完成：宿主与 suite 前置检查、`make artifacts release`、pmem 模板构建、独立
+`asdax serve` 启停、runner `check`、mock 冒烟、真实单条回放、宿主内存采样、CSV 与 HTML
+报告，以及成功/失败都落盘的 summary。镜像仍按 runbook 的方式由 `regctl` 直拉，不需要
+Docker；root、aarch64、构建工具和私有 registry 凭据仍是宿主前提，不需要额外命令行参数。
+
+默认行为面向快速功能冒烟：选择 ARM 轨迹池中**步骤最少**的一条，加 `--skip-delays`，按
+`/dev/kvm` 自动选择 `--accel kvm/tcg`，模板名为 `osworld-smoke`（每次 `--force` 重建并保留），
+API 使用随机空闲端口。首次运行可能包含完整编译和镜像拉取。需要保留录制等待时设
+`OSWORLD_KEEP_DELAYS=1`；也可用 `OSWORLD_TEMPLATE`、`OSWORLD_MEMORY`、`OSWORLD_SMP`、
+`OSWORLD_DISK`、`OSWORLD_API_PORT`、`OSWORLD_PORT_RANGE`、
+`OSWORLD_REQUEST_TIMEOUT_SEC`、`OSWORLD_COMMAND_TIMEOUT_SEC` 覆盖对应默认值。
+
+也可分阶段执行。给同一轮实验固定一个 `--output-dir`，脚本用 `run-config.json`
+校验两次调用的 suite、镜像和模板参数一致，并把每次状态追加到 `stages.jsonl`：
+
+```bash
+S=/path/to/agent-workload-benchmark-suite
+I='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
+R=build/osworld-smoke/runs/osworld-demo
+
+dev/osworld-smoke.py --stage check  "$S" "$I" -o "$R"  # 只检查，不编译/拉镜像
+dev/osworld-smoke.py --stage build  "$S" "$I" -o "$R"  # 编译、模板、依赖、选轨迹
+dev/osworld-smoke.py --stage mock   "$S" "$I" -o "$R"  # 服务预检 + mock，结束停服务
+dev/osworld-smoke.py --stage replay "$S" "$I" -o "$R"  # 真实回放，结束停服务
+dev/osworld-smoke.py --stage report "$S" "$I" -o "$R"  # 离线 CSV/HTML/summary
+```
+
+`mock`/`replay` 可单独执行，但依赖 `build` 的模板和 Python 环境；`report` 不需要
+root、模板、服务或网络。各阶段详细约定也写在脚本头部 docstring，可用
+`dev/osworld-smoke.py --help` 查看选项。
+
+结果默认写到 `build/osworld-smoke/runs/<时间戳>-<pid>/`（可用 `--output-dir` 指定目录；
+`all` 要求目录为空，分阶段调用则复用同一目录）：
+
+```text
+run-config.json                 # 跨阶段输入、模板参数与轨迹选择
+stages.jsonl                    # 每次阶段执行的历史
+summary.json / summary.md       # 最近状态、失败阶段、回放计数、耗时与产物路径
+logs/                          # 各阶段日志与 serve.log
+mock/                          # 不起沙箱的解析与产物冒烟
+replay/tasks/<任务>/replay-result.json
+replay/command-timing.csv
+replay/envd-metrics.csv
+replay/index.html              # 自包含指标报告
+host-metrics.csv               # fincore / QEMU RSS 两秒采样
+```
+
+单阶段成功即返回 0；`all` 仅在真实回放成功且 HTML 报告生成后返回 0。TCG 结果仍只作
+功能验证。下面的分步命令用于多轨迹、ublk A/B、双沙箱共享验证或单独排查某一阶段。
+
 **执行目录约定**：两个仓库的 checkout 位置因机器而异，本文不写死任何绝对路径——
 每个步骤标注了执行目录，命令一律用相对该目录的相对路径：
 

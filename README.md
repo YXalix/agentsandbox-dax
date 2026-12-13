@@ -309,6 +309,7 @@ python -m benchmark.agent_replay.runner developer bench \
 
 ## 开发工具
 
+- `dev/osworld-smoke.py <suite目录> <OSWorld镜像>`：OSWorld 单条轨迹一键检查、mock、真实回放、HTML 报告与 summary；`--stage check|build|mock|replay|report|all` 支持分阶段执行，详见脚本头部说明和 `docs/osworld-single-trace.md`。
 - `dev/sdk-smoke.py`：E2B SDK 端到端冒烟。
 - `dev/dax-smoke.sh`：不经过服务的 virtiofs DAX/nodax 启动验证。
 - `dev/overlay-smoke.sh`：overlay 与写隔离验证。
