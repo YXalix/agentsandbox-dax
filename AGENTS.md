@@ -35,4 +35,5 @@
 - pmem FS-DAX 共享 vmemmap A/B：`make pmem-smoke`（= `dev/pmem-smoke.sh [Image]`）跑规范内核；基线用 `dev/kernel-ab.sh 0006` 生成后在 `build/ab/0006-*/Image`。期望：共享内核注册后 `MemFree` 比基线高约 32 MiB（2 GiB pmem），缺页 64 MiB 在带 trace 内核上对应 256 次 materialized。
 - 新增 guest 冒烟时复用 `dev/guest-boot.sh <workdir> <image> <initrd> <append> <timeout> <marker> [extra qemu args...]`（成功标记与显示行由 MARKER/SHOW_RE 分开控制），不要重抄 QEMU 样板。
 - virtiofs DAX 冒烟：`dev/dax-smoke.sh [dax|nodax]`（需要宿主机 ublk 与 ext4 挂载）。
+- DAXFS 对比冒烟：`dev/daxfs-smoke.sh [erofs|daxfs] [Image]`——两台 guest 共享同一 virtio-pmem backing，分别以 `erofs ro,dax=always` 与内置 DAXFS（`patches/kernel/0007`，挂载点用 `/sys/bus/nd/devices/namespace0.0/{resource,size}` 的物理地址，区域在 iomem 里叫 `namespace0.0` 不含 "pmem"）挂载。期望：两台 md5 与 host 一致、host `fincore` 单份驻留、双 QEMU（按 exe 识别，cmdline 匹配会把 timeout 包装进程也算进来）pagemap PFN 交集 > 0——本机内核把 pagemap PFN 清零（跨 user namespace 判定），此时脚本退回 smaps 驻留 + MAP_SHARED 语义作共享证明；daxfs static 模式 read() 零缓存直拷，但 base 页的 mmap fault 走 per-guest page cache（其共享 pcache 需要 split 模式）。
 - 测试 rootfs：`dev/mk-testroot.sh`（busybox 全 applet + PID 1）；initramfs 入口解析 `aenv_root=|aenv_dax=|aenv_gate=`。

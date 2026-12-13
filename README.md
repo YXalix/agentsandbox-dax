@@ -21,6 +21,10 @@
 
 纯 `ublk` 已经会共享模板内存设备的宿主机 page cache。`dax` 的主要增量收益是 rootfs 文件页共享，不能把两种模式的全部内存差异都解释为 virtiofsd 的收益。
 
+### DAXFS 对照组（dev 层面）
+
+`patches/kernel/0007` 把上游 [DAXFS](https://github.com/multikernel/daxfs)（commit 4831cfde，GPL-2.0）vendor 成内置文件系统（`CONFIG_DAXFS_FS`），它不经过 DAX 框架，直接 `memremap` 物理地址、地址写死在 on-media inode。`dev/daxfs-smoke.sh [erofs|daxfs]` 用与 `pmem` 模式相同的共享 virtio-pmem 通道做两 guest A/B：两台 guest 分别以 `erofs ro,dax=always` 和 `mount -t daxfs -o phys=...,size=...`（物理地址取自 `/sys/bus/nd/devices/namespace0.0/{resource,size}`）挂载同一份镜像，验证读正确性、host `fincore` 单份驻留和跨 guest 页共享（pagemap 被内核清零时退回 smaps 驻留 + MAP_SHARED 语义）。结论速览：read() 路径两者都不占 per-guest page cache；DAXFS static 模式的 base 页 mmap fault 走 per-guest page cache（其合作式共享 pcache 需要 split 模式镜像），EROFS FS-DAX 则连 mmap fault 都直接落 pmem 页、guest RAM 只付少量 vmemmap 元数据。
+
 ## 当前能力与限制
 
 - 支持从 Docker 镜像或已有 rootfs 目录构建模板。
