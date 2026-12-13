@@ -6,7 +6,7 @@
 //!   `rootfs/`           unpacked image tree (when built with `--image`)
 //!   `rootfs.ext4`       shared ext4 lower of ublk and virtiofs templates
 //!   `rootfs.erofs`      shared EROFS lower, selected with `--lower erofs`
-//!   `memory.raw`        template RAM, shared through per-sandbox COW devices
+//!   `memory.raw`        template RAM; ublk mode maps it through the server pool
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -55,10 +55,11 @@ pub struct TemplateMeta {
     /// up to 2 MiB) so every sandbox maps the same amount.  Zero elsewhere.
     #[serde(default)]
     pub backing_size: u64,
-    /// Shared direct-I/O ext4 device in ublk mode.
+    /// Legacy template-owned direct-I/O ext4 device; new builds leave this
+    /// empty and the server pool creates devices from `backing` on demand.
     #[serde(default)]
     pub rootfs_device: Option<u32>,
-    /// Shared buffered memory device mapped privately by each ublk sandbox.
+    /// Legacy template-owned buffered memory device; new builds leave this empty.
     #[serde(default)]
     pub memory_device: Option<u32>,
     /// Capacity of each sandbox's writable upper.
@@ -241,7 +242,6 @@ fn template_meta(
     args: &BuildArgs,
     backing: PathBuf,
     backing_size: u64,
-    rootfs_device: Option<u32>,
     image: ImageSettings,
 ) -> Result<TemplateMeta> {
     Ok(TemplateMeta {
@@ -263,7 +263,7 @@ fn template_meta(
         backing,
         lower_fs: args.lower,
         backing_size,
-        rootfs_device,
+        rootfs_device: None,
         memory_device: None,
         disk: args.disk,
         upper_pmem: args.upper_pmem,
@@ -281,9 +281,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
             "template '{}' already exists, pass --force to rebuild",
             args.name
         );
-        release_shared(cfg, &dir, load(cfg, &args.name).ok().as_ref()).await?;
-        std::fs::remove_dir_all(&dir)
-            .with_context(|| format!("remove old template in {}", dir.display()))?;
+        remove(cfg, &args.name).await?;
     }
     // The template VM's sockets and logs live here, separate from the result.
     let scratch = dir.join("build");
@@ -352,12 +350,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         args.lower.name()
     );
 
-    let rootfs_device = if args.mode.uses_ublk() {
-        Some(ublk::add_loop(cfg, &backing).await?.into_id())
-    } else {
-        None
-    };
-    let mut meta = template_meta(args, backing, backing_size, rootfs_device, image)?;
+    let meta = template_meta(args, backing, backing_size, image)?;
     let snapshot = dir.join(SNAPSHOT);
     let memory = dir.join(MEMORY);
     std::fs::File::create(&memory)?.set_len(args.memory)?;
@@ -365,10 +358,13 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         let mut devices = Vec::new();
         let root = match meta.mode {
             Mode::Ublk => {
+                let lower = ublk::add_loop(cfg, &meta.backing).await?;
+                let lower_path = lower.path();
+                devices.push(lower);
                 let (upper, device) = ublk::create_upper(cfg, &scratch, meta.disk).await?;
                 devices.push(device);
                 Root::Ublk {
-                    lower: ublk::device_path(meta.rootfs_device.unwrap()),
+                    lower: lower_path,
                     upper,
                 }
             }
@@ -408,6 +404,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                 root: &root,
                 memory: &memory,
                 devices,
+                shared_devices: Vec::new(),
                 incoming: false,
             },
         )
@@ -429,9 +426,6 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
             .write(true)
             .open(&memory)?
             .sync_all()?;
-        if meta.mode.uses_private_memory() {
-            meta.memory_device = Some(ublk::add_loop_buffered(cfg, &memory).await?.into_id());
-        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -514,8 +508,7 @@ fn pad_for_pmem(backing: &Path) -> Result<u64> {
     Ok(rounded)
 }
 
-/// Delete the ublk devices a template shares with its sandboxes and unmount
-/// its ext4 lower.
+/// Delete legacy template-owned ublk devices and unmount its ext4 lower.
 async fn release_shared(cfg: &Config, dir: &Path, meta: Option<&TemplateMeta>) -> Result<()> {
     for id in meta
         .into_iter()
@@ -621,8 +614,12 @@ async fn remove(cfg: &Config, name: &str) -> Result<()> {
             None
         }
     };
+    let runtime_devices = match meta.as_ref() {
+        Some(meta) if meta.mode == Mode::Ublk => runtime_device_ids(cfg, &dir, meta).await?,
+        _ => Vec::new(),
+    };
     if let Some(meta) = &meta {
-        let users = users(&dir, meta);
+        let users = users_with_devices(&dir, meta, &runtime_devices);
         anyhow::ensure!(
             users.is_empty(),
             "in use by {}; delete its sandboxes first (asdax sandbox list --template {name})",
@@ -636,27 +633,51 @@ async fn remove(cfg: &Config, name: &str) -> Result<()> {
     release_shared(cfg, &dir, meta.as_ref())
         .await
         .with_context(|| format!("release what template '{name}' holds"))?;
+    for id in runtime_devices {
+        ublk::delete(cfg, id).await?;
+    }
     std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
     info!("template '{name}' deleted");
     Ok(())
 }
 
+async fn runtime_device_ids(cfg: &Config, dir: &Path, meta: &TemplateMeta) -> Result<Vec<u32>> {
+    let backing = meta.backing.canonicalize().unwrap_or(meta.backing.clone());
+    let memory = dir.join(MEMORY);
+    let memory = memory.canonicalize().unwrap_or(memory);
+    Ok(ublk::loop_devices(cfg)
+        .await?
+        .into_iter()
+        .filter(|device| device.backing == backing || device.backing == memory)
+        .map(|device| device.id)
+        .collect())
+}
+
 /// The processes that still use the template, as PID and program.  Deleting
 /// it under them takes the root filesystem or the memory of their sandboxes
 /// away.
+#[cfg(test)]
 fn users(dir: &Path, meta: &TemplateMeta) -> Vec<(u32, String)> {
+    users_with_devices(dir, meta, &[])
+}
+
+fn users_with_devices(
+    dir: &Path,
+    meta: &TemplateMeta,
+    runtime_devices: &[u32],
+) -> Vec<(u32, String)> {
     let Ok(dir) = dir.canonicalize() else {
         return Vec::new();
     };
     let mut devices: Vec<PathBuf> = [meta.rootfs_device, meta.memory_device]
         .into_iter()
         .flatten()
+        .chain(runtime_devices.iter().copied())
         .map(ublk::device_path)
         .collect();
     // A pmem sandbox's QEMU names the shared image as the mem-path of its
-    // pmem backend.  Only there: in ublk mode the template's own loop
-    // daemon holds the backing until release_shared tears it down, and in
-    // dax/nodax the sandboxes only see the mounted lower.
+    // pmem backend. Ublk sandboxes are found through the pool's device paths;
+    // dax/nodax sandboxes only see the mounted lower.
     if meta.mode == Mode::Pmem {
         devices.push(meta.backing.clone());
     }
@@ -834,9 +855,8 @@ mod tests {
             .collect()
     }
 
-    /// The backing image only counts as a user hint for pmem templates: in
-    /// ublk mode the template's own loop daemon holds it until
-    /// release_shared tears it down, and it must not block deletion.
+    /// The backing image only counts as a user hint for pmem templates;
+    /// ublk sandboxes are identified by their runtime device paths.
     #[test]
     fn counts_the_backing_image_as_a_user_only_for_pmem() {
         let root = temp_root("pmem-users").canonicalize().unwrap();
@@ -857,9 +877,7 @@ mod tests {
         assert_eq!(users(&dir, &meta).len(), 1);
         drop(sandbox);
 
-        // In ublk mode only the shared devices count: the template's own
-        // loop daemon legitimately holds the backing until release_shared
-        // tears it down, so it must not block deletion.
+        // A loop daemon holding the backing alone is not a sandbox user.
         meta.mode = Mode::Ublk;
         let daemon = Running::spawn("-f", &image);
         assert_eq!(users(&dir, &meta), vec![]);

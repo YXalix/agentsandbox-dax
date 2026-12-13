@@ -75,6 +75,7 @@ pub struct App {
     pub cfg: Config,
     pub http: HttpClient,
     sandboxes: AsyncMutex<HashMap<String, Sandbox>>,
+    device_pool: Arc<ublk::DevicePool>,
     /// Offset of the next port to try, and the ports in use.
     ports: Mutex<(u16, BTreeSet<u16>)>,
 }
@@ -85,6 +86,7 @@ impl App {
             cfg,
             http: proxy::client(),
             sandboxes: AsyncMutex::new(HashMap::new()),
+            device_pool: Arc::new(ublk::DevicePool::default()),
             ports: Mutex::new((0, BTreeSet::new())),
         }
     }
@@ -241,16 +243,20 @@ impl App {
             meta.name
         );
         let mut devices = Vec::new();
+        let mut shared_devices = Vec::new();
         let prepared = async {
             let root = match meta.mode {
                 Mode::Ublk => {
-                    let id = meta
-                        .rootfs_device
-                        .context("ublk template has no shared ext4 device")?;
+                    let lower = self
+                        .device_pool
+                        .acquire_loop(&self.cfg, &meta.backing)
+                        .await?;
+                    let lower_path = lower.path();
+                    shared_devices.push(lower);
                     let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
                     devices.push(device);
                     Root::Ublk {
-                        lower: ublk::device_path(id),
+                        lower: lower_path,
                         upper,
                     }
                 }
@@ -292,10 +298,16 @@ impl App {
                 }
             };
             let memory_path = if meta.mode.uses_private_memory() {
-                let id = meta
-                    .memory_device
-                    .context("ublk template has no shared memory device")?;
-                ublk::device_path(id)
+                let memory = self
+                    .device_pool
+                    .acquire_loop_buffered(
+                        &self.cfg,
+                        &self.cfg.template(&meta.name).join(template::MEMORY),
+                    )
+                    .await?;
+                let path = memory.path();
+                shared_devices.push(memory);
+                path
             } else {
                 let origin = self.cfg.template(&meta.name).join(template::MEMORY);
                 let cow = dir.join("memory-cow.raw");
@@ -314,6 +326,9 @@ impl App {
                 for device in devices {
                     let _ = device.remove(&self.cfg).await;
                 }
+                for device in shared_devices {
+                    let _ = device.remove(&self.cfg).await;
+                }
                 return Err(error);
             }
         };
@@ -327,6 +342,7 @@ impl App {
                 root: &root,
                 memory: &memory,
                 devices,
+                shared_devices,
                 incoming: true,
             },
         )
@@ -439,6 +455,24 @@ async fn delete_stale_devices(cfg: &Config, dir: &Path) {
     }
 }
 
+async fn delete_stale_template_devices(cfg: &Config) -> Result<()> {
+    let Ok(root) = cfg.templates().canonicalize() else {
+        return Ok(());
+    };
+    for device in ublk::loop_devices(cfg).await? {
+        if device.backing.starts_with(&root)
+            && let Err(error) = ublk::delete(cfg, device.id).await
+        {
+            error!(
+                "deleting stale shared ublk device {} for {}: {error:#}",
+                device.id,
+                device.backing.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Kill VMs left behind by a previous asdax and drop their directories.
 pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
     let root = cfg.sandboxes();
@@ -450,10 +484,9 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).with_context(|| format!("read {}", root.display())),
     };
-    if entries.is_empty() {
-        return Ok(());
+    if !entries.is_empty() {
+        info!("cleaning up {} stale sandbox directories", entries.len());
     }
-    info!("cleaning up {} stale sandbox directories", entries.len());
     for dir in &entries {
         for name in ["qemu.pid", "vfsd.pid"] {
             if let Ok(pid) = std::fs::read_to_string(dir.join(name)) {
@@ -468,7 +501,7 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
         let _ = overlay::umount(&dir.join("merged"));
         let _ = std::fs::remove_dir_all(&dir);
     }
-    Ok(())
+    delete_stale_template_devices(cfg).await
 }
 
 /// SIGKILL `pid` only if it is still a helper that was started for `dir`.

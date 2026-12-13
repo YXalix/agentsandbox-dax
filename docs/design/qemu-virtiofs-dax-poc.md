@@ -8,14 +8,14 @@
 模板都由 `memory.raw + snapshot.vmstate + rootfs.ext4` 组成，迁移流不包含整份 RAM。内存恢复根据 rootfs 通道分为两条路径：
 
 ```text
-ublk:       memory.raw → 同模板一个 buffered ublk → 每 VM MAP_PRIVATE
+ublk:       memory.raw → server 共享 buffered ublk 池 → 每 VM MAP_PRIVATE
 dax/nodax:  memory.raw → 每沙箱 direct-I/O COW ublk → QEMU share=on
 ```
 
 rootfs 分为两种：
 
 1. **dax / nodax**：宿主机挂载 lower 后经 virtiofsd 暴露给 guest；dax 使用 `dax=always`。lower 为 ext4 时宿主机以 `rw,noatime` 挂载，DAX `setupmapping` 统一使用 `O_RDWR`，QEMU 建立 `PROT_READ|PROT_WRITE + MAP_SHARED` VMA 和可写 memslot，不需要私有 COW 或跳过缓存维护指令。lower 为 erofs 时宿主机只能 `ro` 挂载：virtiofsd 打开文件失败于 `EROFS` 时回退 `O_RDONLY`，映射随之变为只读——TCG 无影响，KVM 下由 QEMU 补丁 0004（对只读 virtio shmem 映射上的 DC CVAU NISV 退出跳过注入）兜底。每沙箱 upper 是一个 direct-I/O ublk，对应 guest `/dev/vda`。
-2. **ublk**：同一模板的 lower 镜像（ext4 或 erofs，guest 内按 `aenv_lower=` 选择文件系统类型以只读挂载）只创建一个共享 direct-I/O ublk，对应 guest `/dev/vda`；每沙箱 upper 是另一个 direct-I/O ublk，对应 `/dev/vdb`。
+2. **ublk**：server 按同一模板的 lower 镜像（ext4 或 erofs，guest 内按 `aenv_lower=` 选择文件系统类型以只读挂载）按需创建一个共享 direct-I/O ublk，对应 guest `/dev/vda`；每沙箱 upper 是另一个 direct-I/O ublk，对应 `/dev/vdb`。
 
 guest 启动时挂载：
 
@@ -34,7 +34,7 @@ ublk:         /dev/vda ext4 lower + /dev/vdb ext4 upper
 3. `migrate file:snapshot.vmstate`，只写设备状态，RAM 保留在 `memory.raw`；
 4. 关闭模板 VM 并同步 `memory.raw`。
 
-纯 ublk 模板在快照完成后为 `memory.raw` 创建一个共享 buffered loop ublk。每个沙箱 QEMU 使用 `readonly=on,share=off,rom=off` 映射同一个 `/dev/ublkbN`：读取命中块设备 page cache，写入由内核转成该 VM 的匿名私有页，不再创建 `memory-cow.raw` 或沙箱内存设备。
+纯 ublk 模板只保存 `memory.raw`。server 在第一台沙箱启动时为它创建共享 buffered loop ublk，并按 backing 文件与 I/O 模式复用设备。每个沙箱 QEMU 使用 `readonly=on,share=off,rom=off` 映射同一个 `/dev/ublkbN`：读取命中块设备 page cache，写入由内核转成该 VM 的匿名私有页，不再创建 `memory-cow.raw` 或沙箱私有内存设备。最后一台沙箱退出后共享设备由池回收。
 
 virtiofsd 的 vhost-user DMA 要求共享 guest RAM，不能使用 `MAP_PRIVATE`。因此 dax/nodax 每沙箱创建稀疏的 `memory-cow.raw`，通过 `asdax-ublk-cow` 暴露为 ublk。origin 和 cow 都以 `O_DIRECT` 打开，QEMU 使用 `share=on` 映射。写入只进入自己的 cow 文件，销毁后 cow 和设备一起删除。
 
@@ -74,7 +74,7 @@ build/state/sandboxes/<id>/
 
 socket 使用 `/tmp/asdax` 下的短路径，避免长 checkout 触发 `SUN_LEN`；可用 `ASDAX_RUNTIME_DIR` 覆盖。运行目录随 VM 销毁删除，服务重启时按 `runtime` 链接清理遗留目录。
 
-纯 ublk 的共享 ext4/内存设备和 virtiofs 的模板 ext4 挂载在模板重建时释放。沙箱 QEMU、virtiofsd、内存 COW（如有）和 upper 设备按逆序销毁；服务重启会按沙箱目录中的设备 ID 清理遗留对象。
+纯 ublk 的共享 ext4/内存设备由 server 池在最后一个引用退出时释放，virtiofs 的模板 ext4 挂载在模板重建时释放。沙箱 QEMU、virtiofsd、内存 COW（如有）和 upper 设备按逆序销毁；服务重启会按沙箱目录中的设备 ID 清理遗留对象，并按模板 backing 路径清理共享池遗留的 loop 设备。
 
 旧的宿主机 overlayfs 模板与新 guest overlayfs 布局不兼容，需要用 `--force` 重建。
 
@@ -125,7 +125,7 @@ virtiofsd 不使用 `--readonly` 包装层：该层没有实现 DAX `setupmappin
 - 两个纯 ublk 沙箱同时使用同一个 `/dev/ublkb1`，QEMU 均为 `share=off,readonly=on,rom=off`，没有 `memory-cow.raw`；模板 origin 与沙箱写入隔离。
 - 两种模式的 guest 根均为 overlayfs；第二个沙箱看不到第一个沙箱的写入。
 - 多沙箱运行后 `memory.raw` 和 `rootfs.ext4` 哈希不变；dax/nodax 内存 cow 文件保持稀疏。
-- 磁盘 loop target 显示 `direct_io:1`，纯 ublk 内存 loop 显示 `direct_io:0`；沙箱销毁后只保留模板共享设备。
+- 磁盘 loop target 显示 `direct_io:1`，纯 ublk 内存 loop 显示 `direct_io:0`；最后一个沙箱销毁后共享设备由 server 池回收。
 
 以上延迟仅为本机 TCG 功能回归数据，不能作为 KVM 性能结论。
 
@@ -143,7 +143,7 @@ ASDAX_API_URL=http://127.0.0.1:8001 uv run --with e2b==2.46.0 python3 dev/sdk-sm
 ## 8. 限制
 
 - upper 和 dax/nodax 内存 cow 是临时数据，沙箱销毁即删除；ublk 的私有匿名页随 QEMU 退出释放。尚未实现沙箱暂停后持久化或再次发布模板。
-- 模板共享 lower 和宿主机 ext4 挂载是节点本地资源，跨节点发布/引用计数不属于当前实现。
+- 模板 backing、server 本地共享设备池和宿主机 ext4 挂载是节点本地资源，跨节点发布/引用计数不属于当前实现。
 - 镜像自己的 systemd 类 init 仍可能不适用于最小 VM，优先使用 alpine 等小型镜像。
 - envd 仍以 `-isnotfc` 启动，不等同于完整 AgentENV 的内存/CPU 管理能力。
 - 多队列 COW、性能调优、KVM 数字和跨节点部署仍需后续工作。

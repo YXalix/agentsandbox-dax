@@ -314,6 +314,7 @@ pub struct VmOptions<'a> {
     pub root: &'a Root,
     pub memory: &'a Path,
     pub devices: Vec<ublk::Device>,
+    pub shared_devices: Vec<ublk::SharedDevice>,
     pub incoming: bool,
 }
 
@@ -359,6 +360,7 @@ pub struct Vm {
     pub qemu: Child,
     pub virtiofsd: Option<Child>,
     devices: Vec<ublk::Device>,
+    shared_devices: Vec<ublk::SharedDevice>,
     runtime_dir: RuntimeDir,
     qmp: Qmp,
 }
@@ -376,6 +378,7 @@ impl Vm {
             root,
             memory,
             devices,
+            shared_devices,
             incoming,
         } = options;
         std::fs::create_dir_all(dir)?;
@@ -399,7 +402,7 @@ impl Vm {
             let mut child = util::spawn(command, &dir.join("vfsd.log"))?;
             if let Err(error) = util::wait_file(&vfsd_sock, &mut child, "virtiofsd socket").await {
                 let _ = child.kill().await;
-                remove_devices(cfg, devices).await;
+                remove_devices(cfg, devices, shared_devices).await;
                 return Err(error);
             }
             tracing::debug!("virtiofsd socket ready at {}", vfsd_sock.display());
@@ -423,7 +426,7 @@ impl Vm {
                 if let Some(virtiofsd) = virtiofsd.as_mut() {
                     let _ = virtiofsd.kill().await;
                 }
-                remove_devices(cfg, devices).await;
+                remove_devices(cfg, devices, shared_devices).await;
                 return Err(error);
             }
         };
@@ -440,7 +443,7 @@ impl Vm {
                 if let Some(virtiofsd) = virtiofsd.as_mut() {
                     let _ = virtiofsd.kill().await;
                 }
-                remove_devices(cfg, devices).await;
+                remove_devices(cfg, devices, shared_devices).await;
                 return Err(error);
             }
         };
@@ -450,6 +453,7 @@ impl Vm {
             qemu,
             virtiofsd,
             devices,
+            shared_devices,
             runtime_dir,
             qmp,
         })
@@ -522,15 +526,25 @@ impl Vm {
         if let Some(virtiofsd) = self.virtiofsd.as_mut() {
             let _ = virtiofsd.kill().await;
         }
-        remove_devices(cfg, self.devices).await;
+        remove_devices(cfg, self.devices, self.shared_devices).await;
     }
 }
 
-async fn remove_devices(cfg: &Config, devices: Vec<ublk::Device>) {
+async fn remove_devices(
+    cfg: &Config,
+    devices: Vec<ublk::Device>,
+    shared_devices: Vec<ublk::SharedDevice>,
+) {
     for device in devices {
         let id = device.id;
         if let Err(error) = device.remove(cfg).await {
             tracing::warn!("removing ublk device {id}: {error:#}");
+        }
+    }
+    for device in shared_devices {
+        let id = device.id;
+        if let Err(error) = device.remove(cfg).await {
+            tracing::warn!("releasing shared ublk device {id}: {error:#}");
         }
     }
 }

@@ -1,11 +1,14 @@
-//! Host ublk devices used for template memory and sandbox disks.
+//! Host ublk devices and the server's shared loop-device pool.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 use tokio::time::sleep;
 
 use crate::config::Config;
@@ -36,13 +39,6 @@ impl Device {
         device_path(self.id)
     }
 
-    /// Transfer a shared device's lifetime to the template metadata.
-    pub fn into_id(self) -> u32 {
-        let id = self.id;
-        std::mem::forget(self);
-        id
-    }
-
     pub async fn remove(mut self, cfg: &Config) -> Result<()> {
         delete(cfg, self.id).await?;
         if let Some(child) = self.child.as_mut()
@@ -54,16 +50,125 @@ impl Device {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    backing: PathBuf,
+    direct_io: bool,
+}
+
+struct PoolEntry {
+    device: Device,
+    users: usize,
+}
+
+impl PoolEntry {
+    fn new(device: Device) -> Self {
+        Self { device, users: 0 }
+    }
+
+    fn acquire(&mut self) -> u32 {
+        self.users += 1;
+        self.device.id
+    }
+
+    fn release(&mut self) -> bool {
+        assert!(self.users > 0);
+        self.users -= 1;
+        self.users == 0
+    }
+}
+
+#[derive(Default)]
+pub struct DevicePool {
+    entries: Mutex<HashMap<PoolKey, PoolEntry>>,
+}
+
+pub struct SharedDevice {
+    pool: Arc<DevicePool>,
+    key: PoolKey,
+    pub id: u32,
+}
+
+impl SharedDevice {
+    pub fn path(&self) -> PathBuf {
+        device_path(self.id)
+    }
+
+    pub async fn remove(self, cfg: &Config) -> Result<()> {
+        self.pool.release(cfg, &self.key).await
+    }
+}
+
+impl DevicePool {
+    pub async fn acquire_loop(
+        self: &Arc<Self>,
+        cfg: &Config,
+        backing: &Path,
+    ) -> Result<SharedDevice> {
+        self.acquire(cfg, backing, true).await
+    }
+
+    pub async fn acquire_loop_buffered(
+        self: &Arc<Self>,
+        cfg: &Config,
+        backing: &Path,
+    ) -> Result<SharedDevice> {
+        self.acquire(cfg, backing, false).await
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        cfg: &Config,
+        backing: &Path,
+        direct_io: bool,
+    ) -> Result<SharedDevice> {
+        let key = PoolKey {
+            backing: backing.canonicalize()?,
+            direct_io,
+        };
+        let mut entries = self.entries.lock().await;
+        let id = match entries.get_mut(&key) {
+            Some(entry) => entry.acquire(),
+            None => {
+                let device = add_loop_with_io(cfg, &key.backing, direct_io).await?;
+                let mut entry = PoolEntry::new(device);
+                let id = entry.acquire();
+                entries.insert(key.clone(), entry);
+                id
+            }
+        };
+        Ok(SharedDevice {
+            pool: Arc::clone(self),
+            key,
+            id,
+        })
+    }
+
+    async fn release(&self, cfg: &Config, key: &PoolKey) -> Result<()> {
+        let device = {
+            let mut entries = self.entries.lock().await;
+            let entry = entries
+                .get_mut(key)
+                .context("shared ublk device is not in the server pool")?;
+            if entry.release() {
+                entries.remove(key).map(|entry| entry.device)
+            } else {
+                None
+            }
+        };
+        if let Some(device) = device {
+            device.remove(cfg).await?;
+        }
+        Ok(())
+    }
+}
+
 pub fn device_path(id: u32) -> PathBuf {
     PathBuf::from(format!("/dev/ublkb{id}"))
 }
 
 pub async fn add_loop(cfg: &Config, backing: &Path) -> Result<Device> {
     add_loop_with_io(cfg, backing, true).await
-}
-
-pub async fn add_loop_buffered(cfg: &Config, backing: &Path) -> Result<Device> {
-    add_loop_with_io(cfg, backing, false).await
 }
 
 async fn add_loop_with_io(cfg: &Config, backing: &Path, direct_io: bool) -> Result<Device> {
@@ -202,6 +307,51 @@ pub async fn delete(cfg: &Config, id: u32) -> Result<()> {
     .await
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopDeviceInfo {
+    pub id: u32,
+    pub backing: PathBuf,
+    pub direct_io: bool,
+}
+
+pub async fn loop_devices(cfg: &Config) -> Result<Vec<LoopDeviceInfo>> {
+    let output = Command::new(&cfg.ublk)
+        .arg("list")
+        .output()
+        .await
+        .with_context(|| format!("run {} list", cfg.ublk.display()))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "ublk list failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    parse_loop_devices(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_loop_devices(output: &str) -> Result<Vec<LoopDeviceInfo>> {
+    let mut devices = Vec::new();
+    let mut id = None;
+    for line in output.lines() {
+        if line.starts_with("dev id ") {
+            id = Some(parse_device_id(line)?);
+        } else if let Some(target) = line.trim().strip_prefix("target ")
+            && let Some(id) = id.take()
+        {
+            let target: serde_json::Value = serde_json::from_str(target)
+                .with_context(|| format!("parse ublk loop target for device {id}"))?;
+            let Some(backing) = target.get("backing_file").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            devices.push(LoopDeviceInfo {
+                id,
+                backing: PathBuf::from(backing),
+                direct_io: target.get("direct_io").and_then(|value| value.as_u64()) == Some(1),
+            });
+        }
+    }
+    Ok(devices)
+}
+
 async fn wait_device(id: u32) -> Result<()> {
     let path = device_path(id);
     for _ in 0..200 {
@@ -224,11 +374,51 @@ fn parse_device_id(output: &str) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_device_id;
+    use std::path::PathBuf;
+
+    use super::{Device, LoopDeviceInfo, PoolEntry, parse_device_id, parse_loop_devices};
 
     #[test]
     fn parses_loop_add_output() {
         assert_eq!(parse_device_id("dev id 42: nr_hw_queues 1\n").unwrap(), 42);
         assert!(parse_device_id("ublk failed").is_err());
+    }
+
+    #[test]
+    fn shared_entry_deletes_only_after_the_last_release() {
+        let device = Device {
+            id: u32::MAX,
+            child: None,
+            program: PathBuf::from("ublk"),
+        };
+        let mut entry = PoolEntry::new(device);
+        assert_eq!(entry.acquire(), u32::MAX);
+        assert_eq!(entry.acquire(), u32::MAX);
+        assert!(!entry.release());
+        assert!(entry.release());
+    }
+
+    #[test]
+    fn parses_loop_list_targets() {
+        let output = r#"dev id 3: nr_hw_queues 1 queue_depth 128
+	target {"backing_file":"/state/base/rootfs.ext4","dev_size":1024,"direct_io":1,"name":"loop","type":0}
+dev id 7: nr_hw_queues 1 queue_depth 128
+	target {"backing_file":"/state/base/memory.raw","dev_size":4096,"direct_io":0,"name":"loop","type":0}
+"#;
+        assert_eq!(
+            parse_loop_devices(output).unwrap(),
+            vec![
+                LoopDeviceInfo {
+                    id: 3,
+                    backing: PathBuf::from("/state/base/rootfs.ext4"),
+                    direct_io: true,
+                },
+                LoopDeviceInfo {
+                    id: 7,
+                    backing: PathBuf::from("/state/base/memory.raw"),
+                    direct_io: false,
+                },
+            ]
+        );
     }
 }
