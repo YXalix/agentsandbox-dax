@@ -35,7 +35,7 @@ Docker；root、aarch64、构建工具和私有 registry 凭据仍是宿主前�
 默认行为面向快速功能冒烟：选择 ARM 轨迹池中**步骤最少**的一条，加 `--skip-delays`，按
 `/dev/kvm` 自动选择 `--accel kvm/tcg`，模板名为 `osworld-smoke`（每次 `--force` 重建并保留），
 API 使用随机空闲端口。首次运行可能包含完整编译和镜像拉取。需要保留录制等待时设
-`OSWORLD_KEEP_DELAYS=1`；也可用 `OSWORLD_TEMPLATE`、`OSWORLD_MEMORY`、`OSWORLD_SMP`、
+`OSWORLD_KEEP_DELAYS=1`；也可用 `OSWORLD_MODE`、`OSWORLD_TEMPLATE`、`OSWORLD_MEMORY`、`OSWORLD_SMP`、
 `OSWORLD_DISK`、`OSWORLD_API_PORT`、`OSWORLD_PORT_RANGE`、
 `OSWORLD_REQUEST_TIMEOUT_SEC`、`OSWORLD_COMMAND_TIMEOUT_SEC` 覆盖对应默认值；采样间隔
 可用 `OSWORLD_GUEST_SAMPLE_INTERVAL_SEC`（默认 0.5 秒）和
@@ -73,6 +73,31 @@ dev/osworld-smoke.py --stage bench "$S" "$I" -o "$R" \
 dev/osworld-smoke.py --stage report "$S" "$I" -o "$R"
 ```
 
+要直接测量 virtio-pmem 相对普通块设备 rootfs 的多沙箱内存收益，用 `ab` 一键跑两组：
+
+```bash
+R=build/osworld-smoke/runs/osworld-ab
+dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R" \
+  --base-count 2 --ratios 1,2,4 --repeats 1 --total-multiplier 1
+```
+
+`ab` 自动构建并依次运行 `ublk` 基线和 `pmem` 实验组，runner 与并发参数完全一致。
+ublk 将 OCI 各层扁平化为**单个 `rootfs.ext4`**，通过 direct-I/O ublk 读 lower、
+每沙箱 `upper.ext4` 写入；pmem 仍为 `rootfs.erofs + upper-pmem.ext4`。两组完整结果
+分别在 `R/ublk/`、`R/pmem/`，`R/comparison.md` 直接列出同并发批次的 host used 与
+QEMU PSS 差值，`comparison.json` 另含 RSS、每 VM PSS、guest used/cache。节省定义为
+**ublk − pmem**，正数表示 pmem 占用更少。默认模板名为 `osworld-smoke-ublk` 和
+`osworld-smoke`；显式 `OSWORLD_TEMPLATE` 在 ab 中作为前缀并自动追加模式后缀。
+
+也可单独运行基线，在其他阶段后加 `--mode ublk`（或设 `OSWORLD_MODE=ublk`）：
+
+```bash
+dev/osworld-smoke.py --stage build "$S" "$I" -o "$R" --mode ublk
+dev/osworld-smoke.py --stage bench "$S" "$I" -o "$R" --mode ublk \
+  --base-count 2 --ratios 1,2,4 --repeats 1 --total-multiplier 1
+dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode ublk
+```
+
 `base-count=N`、`ratio=k` 表示 k 个执行进程、每进程最多 N 个 worker，RUNNING 上限
 为 k×N；默认任务数也是 k×N，可用 total-multiplier 放大。默认 `N=2、ratios=1,2`，
 TCG 不宜直接提高并发，耗时结论必须到 KVM 复测。脚本自动生成全部指向当前模板的
@@ -80,10 +105,11 @@ TCG 不宜直接提高并发，耗时结论必须到 KVM 复测。脚本自动�
 
 `summary.json` 的 `benchmark.batches[]` 按每批 `started_at/completed_at` 对齐宿主采样，
 给出 concurrency、running_peak、QEMU 总 RSS/PSS、每 VM PSS、host used、pmem
-lower/upper 与 ublk base/COW 峰值；每批和全局均有 guest 汇总。比较重点是并发增加
+lower/upper、ublk rootfs/upper 与 memory base/COW 峰值；每批和全局均有 guest 汇总。比较重点是并发增加
 后 lower fincore 是否趋同、总 PSS 是否近似线性、每 VM PSS 是否下降。RSS 重复计算
-共享页，不能单独判收益；没有 ublk 基线时不输出节省百分比，绝对收益仍用步骤 7 的
-A/B 对齐流程。
+共享页，不能单独判收益。`ab` 按 ratio/repeat 对齐两组批次，输出 ublk − pmem 的
+峰值差与百分比；这些是非固定窗口的峰值对照，正式容量结论应增加 repeats 并交替
+执行顺序。
 
 结果默认写到 `build/osworld-smoke/runs/<时间戳>-<pid>/`（可用 `--output-dir` 指定目录；
 `all` 要求目录为空，分阶段调用则复用同一目录）：
@@ -104,15 +130,19 @@ benchmark/                     # 多轨迹 ratio/repeat、任务、CSV 与 HTML
 benchmark-host-metrics.csv      # 多轨迹 host/QEMU 时序
 benchmark-pagecache-metrics.csv # 多轨迹 backing fincore 明细
 benchmark-image-map.json        # 全部指向当前模板的映射
+ublk/ 与 pmem/                  # ab 两组独立完整结果（仅 ab）
+comparison.json / comparison.md # ab 同并发内存差值与百分比（仅 ab）
 ```
 
 `pagecache-metrics.csv` 的 `kind` 区分 `pmem_lower`（共享 `rootfs.erofs`）、
-`pmem_upper`（每沙箱 `upper-pmem.ext4`）、`ublk_memory_base`（模板 `memory.raw`）和
-`ublk_memory_cow`（每沙箱 `memory-cow.raw`）；以 `sandbox_id/path` 追溯对象。当前
-pmem 模式没有 ublk rootfs，ublk direct-I/O 的 fincore 接近 0 是预期。host used 按
-`MemTotal - MemAvailable` 汇总，QEMU 同时给 RSS/PSS；三类时序可用 `wall_ts` 对齐，
-summary 中直接看样本数、首尾值和峰值。缺少 guest 周期样本、host 样本或上述任一
-pagecache 通道时，replay/bench 阶段都会明确失败，而不是静默产出空数据。
+`pmem_upper`（每沙箱 `upper-pmem.ext4`）、`ublk_rootfs`（单层 `rootfs.ext4`）、
+`ublk_upper`（每沙箱 `upper.ext4`）、`ublk_memory_base`（模板 `memory.raw`）和
+`ublk_memory_cow`（每沙箱 `memory-cow.raw`）；以 `sandbox_id/path` 追溯对象。ublk
+rootfs/upper direct-I/O 的 fincore 接近 0 是预期，ublk 私有 RAM 没有 memory-cow
+通道。host used 按 `MemTotal - MemAvailable` 汇总，QEMU 按本次服务的进程树识别并
+同时给 RSS/PSS；三类时序可用 `wall_ts` 对齐。summary 中直接看样本数、首尾值和峰值。
+缺少 guest 周期样本、host 样本或当前模式必需的 pagecache 通道时，replay/bench
+阶段都会明确失败，而不是静默产出空数据。
 
 单阶段成功即返回 0；`all` 仅在真实回放成功且 HTML 报告生成后返回 0。TCG 结果仍只作
 功能验证。下面的分步命令用于多轨迹、ublk A/B、双沙箱共享验证或单独排查某一阶段。

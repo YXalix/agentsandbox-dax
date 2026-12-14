@@ -7,7 +7,7 @@ build/osworld-smoke/venv。必须在 agentsandbox-dax 仓库中运行本脚本�
 
 环境前提
 ========
-* Linux aarch64；check/build/mock/replay/bench/all 需要 root（ublk、挂载、/proc）。
+* Linux aarch64；check/build/mock/replay/bench/ab/all 需要 root（ublk、挂载、/proc）。
 * 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip、zstd 和
   /usr/local/sbin/ublk；首次全量构建还需要内核/QEMU 的常规编译依赖。
 * 私有 registry 的凭据沿用 Docker 配置。report 只读已有结果，不需要 root、
@@ -42,8 +42,9 @@ stages.jsonl 追加一条记录；run-config.json 用于防止混用不同 suite
 
 各阶段职责：
 * check：检查宿主、suite、命令、架构和磁盘余量；不编译、不拉镜像、不起服务。
-* build：make artifacts release，强制重建并保留 pmem 模板，准备 Python 依赖，
-  选择当前架构轨迹池中步骤最少的一条轨迹。执行前可只跑 check。
+* build：make artifacts release，按 --mode 强制重建并保留 pmem 或单层 ublk
+  rootfs 模板，准备 Python 依赖，选择当前架构轨迹池中步骤最少的一条轨迹。
+  执行前可只跑 check。
 * mock：启动独立 asdax serve，执行 runner check 和不创建沙箱的 mock 回放，
   随后停止服务。需要 build 产生的模板和 Python 环境。
 * replay：启动独立服务，周期采集 guest envd、宿主机 /proc/meminfo、QEMU RSS/PSS
@@ -52,19 +53,32 @@ stages.jsonl 追加一条记录；run-config.json 用于防止混用不同 suite
   样本或任一 pmem/ublk pagecache 通道时，即使轨迹 succeeded 也会判为失败。
 * bench：运行多轨迹 runner bench，按 ratios 逐批改变并发，采集所有 guest、host、
   QEMU 和 pagecache 时序。需要 build 产物，可不经 mock/replay。
+* ab：自动构建单层 ublk rootfs 基线与 pmem 实验组，以相同参数依次执行两组
+  bench，输出逐并发批次的内存差值，再生成两组 HTML 报告。
 * report：离线重建 command-timing.csv、envd-metrics.csv 和 index.html，并汇总
   replay/ 与 benchmark/ 中已有的 replay-result.json。失败回放也可尝试 report；
   不需要重复 bench 的并发参数，自动沿用 run-config.json。
 
-多轨迹并发
-==========
-建议单轨迹确认兼容后，复用另一个输出目录先 build，再执行 bench：
+多轨迹并发与 ublk A/B
+====================
+建议单轨迹确认兼容后，用独立输出目录一键测量多沙箱内存收益：
 
-    R=build/osworld-smoke/runs/osworld-multi
-    dev/osworld-smoke.py --stage build "$S" "$I" -o "$R"
-    dev/osworld-smoke.py --stage bench "$S" "$I" -o "$R" \
+    R=build/osworld-smoke/runs/osworld-ab
+    dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R" \
         --base-count 2 --ratios 1,2,4 --repeats 1 --total-multiplier 1
-    dev/osworld-smoke.py --stage report "$S" "$I" -o "$R"
+
+ab 在 R/ublk 与 R/pmem 下保留两组完整产物，并写 R/comparison.json 与
+R/comparison.md。ublk 模板由 OCI 层扁平化为单个 rootfs.ext4，以 direct-I/O
+ublk 挂载，写入每沙箱 upper.ext4；pmem 模板仍用 rootfs.erofs + upper-pmem。
+默认模板分别为 osworld-smoke-ublk 和 osworld-smoke；显式 OSWORLD_TEMPLATE
+在 ab 中作为前缀，自动追加 -ublk/-pmem。
+
+只跑一种模式时显式传 --mode ublk（默认 pmem），分阶段执行：
+
+    dev/osworld-smoke.py --stage build "$S" "$I" -o "$R" --mode ublk
+    dev/osworld-smoke.py --stage bench "$S" "$I" -o "$R" --mode ublk \
+        --base-count 2 --ratios 1,2,4 --repeats 1 --total-multiplier 1
+    dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode ublk
 
 ratio=k 时启动 k 个执行进程、每进程最多 N=base-count 个 worker，RUNNING 上限和
 每批任务数（total-multiplier=1 时）都是 k*N；重复次数由 repeats 控制。默认
@@ -73,11 +87,12 @@ N=2、ratios=1,2、repeats=1，TCG 上不要盲目提高并发，性能结论必
 脚本将 suite image-map 的值全部改写成当前模板，输出 benchmark/、独立的
 benchmark-host-metrics.csv 和 benchmark-pagecache-metrics.csv。summary.json 的
 benchmark.batches[] 按批次 started_at/completed_at 对齐宿主采样，包含 concurrency、
-running_peak、QEMU 总 RSS/PSS、每 VM PSS、host used、pmem lower/upper 和 ublk
-base/COW 峰值，另有每批及全局 guest 汇总。重点比较并发增加时 lower fincore 是否
+running_peak、QEMU 总 RSS/PSS、每 VM PSS、host used、pmem lower/upper、ublk
+rootfs/upper 和 memory base/COW 峰值，另有每批及全局 guest 汇总。重点比较并发增加时 lower fincore 是否
 趋于共享工作集、QEMU PSS 是否近似线性，以及每 VM PSS 是否下降；RSS 会重复计
-共享页，不能单独用于判断收益。没有 ublk 基线时不计算虚构的“节省百分比”，
-ublk A/B 绝对收益仍按 docs/osworld-single-trace.md 的基线流程对齐采集。
+共享页，不能单独用于判断收益。ab 的 comparison 按 ratio/repeat 对齐两组批次，
+以 ublk − pmem 计算 host used、QEMU RSS/PSS、每 VM PSS 和 guest used/cache
+峰值差及百分比；正数表示 pmem 节省，负数表示开销。峰值不是固定测量窗口均值。
 
 mock/replay/bench 默认随机选择空闲 API 端口，服务仅监听 127.0.0.1，并在阶段结束或
 失败时清理。模板不会在阶段结束时删除，因此后续阶段和复跑无需重复拉镜像；
@@ -102,6 +117,8 @@ benchmark/                     多轨迹 ratio/repeat、任务、CSV 与 HTML
 benchmark-host-metrics.csv      多轨迹 host/QEMU 时序，不覆盖单轨迹文件
 benchmark-pagecache-metrics.csv 多轨迹 backing fincore 明细
 benchmark-image-map.json        全部指向当前模板的 bench 映射
+ublk/ 与 pmem/                  ab 两组独立 run 目录（仅 ab）
+comparison.json / comparison.md ab 同并发批次的内存差值与百分比（仅 ab）
 
 采样口径
 ========
@@ -111,10 +128,11 @@ benchmark-image-map.json        全部指向当前模板的 bench 映射
 * host：每 2 秒读取 /proc/meminfo 和本模板 QEMU 的 smaps_rollup；内存字段单位
   是 KiB。summary 的 host used = MemTotal - MemAvailable。RSS 会重复计算共享页，
   PSS 按比例分摊共享页，两者应结合看。
-* pagecache：fincore 单位是 bytes。pmem_lower 是模板 rootfs.erofs，pmem_upper 是
-  每沙箱 upper-pmem.ext4；ublk_memory_base/cow 分别是模板 memory.raw 和每沙箱
-  memory-cow.raw。当前 pmem 模式没有 ublk rootfs；ublk direct-I/O 的 fincore
-  接近 0 是预期。pagecache-metrics.csv 用 kind/sandbox_id/path 区分来源。
+* pagecache：fincore 单位是 bytes。pmem_lower/upper 是 rootfs.erofs 和每沙箱
+  upper-pmem.ext4；ublk_rootfs/upper 是单层 rootfs.ext4 和每沙箱 upper.ext4；
+  ublk_memory_base/cow 分别是模板 memory.raw 和每沙箱 memory-cow.raw。ublk
+  rootfs/upper direct-I/O 的 fincore 接近 0 是预期；ublk 私有 RAM 没有
+  memory-cow.raw。pagecache-metrics.csv 用 kind/sandbox_id/path 区分来源。
 * guest 和 host 文件都有 wall_ts，host 另有 Unix timestamp；可按时间对齐。
   summary.json/md 汇总三类样本数、首尾值、峰值和 envd 采样错误。
 
@@ -123,7 +141,8 @@ benchmark-image-map.json        全部指向当前模板的 bench 映射
 
 可选覆盖（分阶段复用输出目录时必须保持一致）
 ============================================
-OSWORLD_TEMPLATE               模板名，默认 osworld-smoke
+OSWORLD_MODE / --mode           pmem 或 ublk，默认 pmem；ab 自动跑两种
+OSWORLD_TEMPLATE               模板名，默认按模式为 osworld-smoke[-ublk]
 OSWORLD_MEMORY / OSWORLD_SMP / OSWORLD_DISK
                                guest 资源，默认 4G / 2 / 8G
 OSWORLD_API_PORT               API 端口，默认随机空闲端口
@@ -206,12 +225,16 @@ class HostSampler:
         pagecache_output: Path,
         sandboxes_dir: Path,
         interval_sec: float,
+        mode: str,
+        service_pid: int,
     ):
         self.image = image
         self.output = output
         self.pagecache_output = pagecache_output
         self.sandboxes_dir = sandboxes_dir
         self.interval_sec = interval_sec
+        self.mode = mode
+        self.service_pid = service_pid
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -221,6 +244,7 @@ class HostSampler:
             "host_mem_available_kib,host_cached_kib,host_buffers_kib,"
             "host_sreclaimable_kib,host_shmem_kib,qemu_rss_kib,qemu_pss_kib,"
             "qemu_count,pmem_lower_fincore_bytes,pmem_upper_fincore_bytes,"
+            "ublk_rootfs_fincore_bytes,ublk_upper_fincore_bytes,"
             "ublk_memory_base_fincore_bytes,ublk_memory_cow_fincore_bytes\n",
             encoding="utf-8",
         )
@@ -254,6 +278,8 @@ class HostSampler:
                     for kind in (
                         "pmem_lower",
                         "pmem_upper",
+                        "ublk_rootfs",
+                        "ublk_upper",
                         "ublk_memory_base",
                         "ublk_memory_cow",
                     )
@@ -276,6 +302,8 @@ class HostSampler:
                         len(processes),
                         totals["pmem_lower"],
                         totals["pmem_upper"],
+                        totals["ublk_rootfs"],
+                        totals["ublk_upper"],
                         totals["ublk_memory_base"],
                         totals["ublk_memory_cow"],
                     ]
@@ -311,19 +339,40 @@ class HostSampler:
                 return int(fields[0])
         return 0
 
+    @staticmethod
+    def _parent_pid(pid: int) -> int | None:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            fields = stat[stat.rfind(") ") + 2 :].split()
+            return int(fields[1])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _belongs_to_service(self, pid: int) -> bool:
+        seen = set()
+        while pid > 1 and pid not in seen:
+            if pid == self.service_pid:
+                return True
+            seen.add(pid)
+            parent = self._parent_pid(pid)
+            if parent is None:
+                return False
+            pid = parent
+        return False
+
     def _qemu_processes(self) -> list[tuple[int, bytes]]:
         processes = []
-        needle = str(self.image).encode()
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
+            pid = int(entry.name)
             try:
                 cmdline = (entry / "cmdline").read_bytes()
                 executable = os.path.basename(os.readlink(entry / "exe"))
             except OSError:
                 continue
-            if executable == "qemu-system-aarch64" and needle in cmdline:
-                processes.append((int(entry.name), cmdline))
+            if executable == "qemu-system-aarch64" and self._belongs_to_service(pid):
+                processes.append((pid, cmdline))
         return processes
 
     @staticmethod
@@ -345,7 +394,8 @@ class HostSampler:
     def _pagecache_rows(
         self, processes: list[tuple[int, bytes]]
     ) -> list[tuple[str, str, str, int]]:
-        rows = [("pmem_lower", "", str(self.image), self._fincore_bytes(self.image))]
+        lower_kind = "pmem_lower" if self.mode == "pmem" else "ublk_rootfs"
+        rows = [(lower_kind, "", str(self.image), self._fincore_bytes(self.image))]
         memory_base = self.image.parent / "memory.raw"
         if memory_base.is_file():
             rows.append(
@@ -365,6 +415,7 @@ class HostSampler:
                 continue
             for kind, name in (
                 ("pmem_upper", "upper-pmem.ext4"),
+                ("ublk_upper", "upper.ext4"),
                 ("ublk_memory_cow", "memory-cow.raw"),
             ):
                 path = sandbox / name
@@ -381,7 +432,14 @@ class Smoke:
         self.requested_stage = args.stage
         self.suite = args.suite.expanduser().resolve()
         self.image = args.image
-        self.template = os.environ.get("OSWORLD_TEMPLATE", "osworld-smoke")
+        self.mode = args.mode or os.environ.get("OSWORLD_MODE", "pmem")
+        if self.mode not in {"pmem", "ublk"}:
+            raise ValueError("OSWORLD_MODE must be pmem or ublk")
+        default_template = (
+            "osworld-smoke" if self.mode == "pmem" else "osworld-smoke-ublk"
+        )
+        self.template = os.environ.get("OSWORLD_TEMPLATE", default_template)
+        self.lower_fs = "erofs" if self.mode == "pmem" else "ext4"
         self.accel = "kvm" if Path("/dev/kvm").exists() else "tcg"
         self.memory = os.environ.get("OSWORLD_MEMORY", "4G")
         self.smp = env_int("OSWORLD_SMP", 2)
@@ -417,6 +475,7 @@ class Smoke:
         self.sampler = None
         self.result_path = None
         self.result = None
+        self.comparison = None
         self.summary_enabled = False
 
         if args.output_dir:
@@ -431,6 +490,8 @@ class Smoke:
         self.log_dir = self.run_dir / "logs"
         self.summary_json = self.run_dir / "summary.json"
         self.summary_md = self.run_dir / "summary.md"
+        self.comparison_json = self.run_dir / "comparison.json"
+        self.comparison_md = self.run_dir / "comparison.md"
         self.config_path = self.run_dir / "run-config.json"
         self.stage_history = self.run_dir / "stages.jsonl"
         self.host_metrics = self.run_dir / "host-metrics.csv"
@@ -440,7 +501,7 @@ class Smoke:
             self.run_dir / "benchmark-pagecache-metrics.csv"
         )
         self.template_image = (
-            ROOT / "build/state/templates" / self.template / "rootfs.erofs"
+            ROOT / "build/state/templates" / self.template / f"rootfs.{self.lower_fs}"
         )
         self.venv = ROOT / "build/osworld-smoke/venv"
         self.python = self.venv / "bin/python"
@@ -497,7 +558,10 @@ class Smoke:
         return {
             "suite": str(self.suite),
             "image": self.image,
+            "mode": self.mode,
             "template": self.template,
+            "lower": self.lower_fs,
+            "upper_pmem": self.mode == "pmem",
             "accel": self.accel,
             "memory": self.memory,
             "smp": self.smp,
@@ -614,8 +678,8 @@ class Smoke:
                 )
         usage = shutil.disk_usage(ROOT)
         self.log(
-            f"stage={self.requested_stage} suite={self.suite} accel={self.accel} "
-            f"free_disk={usage.free / 2**30:.1f} GiB"
+            f"stage={self.requested_stage} suite={self.suite} mode={self.mode} "
+            f"accel={self.accel} free_disk={usage.free / 2**30:.1f} GiB"
         )
         self.log(f"results: {self.run_dir}")
 
@@ -662,11 +726,21 @@ class Smoke:
         if not self.python.is_file():
             raise StageError(f"missing {self.python}; run --stage build first")
         template_dir = self.template_image.parent
-        required = ["meta.json", "memory.raw", "snapshot.vmstate", "rootfs.erofs"]
+        required = [
+            "meta.json",
+            "memory.raw",
+            "snapshot.vmstate",
+            self.template_image.name,
+        ]
         missing = [name for name in required if not (template_dir / name).is_file()]
         if missing:
             raise StageError(
                 f"template {self.template} is incomplete ({missing}); run --stage build first"
+            )
+        meta = json.loads((template_dir / "meta.json").read_text(encoding="utf-8"))
+        if meta.get("mode") != self.mode:
+            raise StageError(
+                f"template {self.template} uses mode {meta.get('mode')}, expected {self.mode}"
             )
         if self.trajectory is None:
             self.select_trajectory()
@@ -802,7 +876,12 @@ class Smoke:
         total = series("host_mem_total_kib")
         available = series("host_mem_available_kib")
         used = [max(0, whole - free) for whole, free in zip(total, available)]
-        lower = series("pmem_lower_fincore_bytes")
+        lower_column = (
+            "pmem_lower_fincore_bytes"
+            if self.mode == "pmem"
+            else "ublk_rootfs_fincore_bytes"
+        )
+        lower = series(lower_column)
         return {
             "samples": len(rows),
             "host_mem_used_first_kib": used[0],
@@ -923,6 +1002,11 @@ class Smoke:
             for row in rows
             if int(row["qemu_count"]) > 0
         ]
+        lower_column = (
+            "pmem_lower_fincore_bytes"
+            if self.mode == "pmem"
+            else "ublk_rootfs_fincore_bytes"
+        )
         return {
             "samples": len(rows),
             "host_mem_used_peak_kib": max(
@@ -933,8 +1017,11 @@ class Smoke:
             "qemu_rss_peak_kib": peak("qemu_rss_kib"),
             "qemu_pss_peak_kib": peak("qemu_pss_kib"),
             "qemu_pss_per_vm_peak_kib": max(per_vm_pss) if per_vm_pss else None,
+            "rootfs_lower_fincore_peak_bytes": peak(lower_column),
             "pmem_lower_fincore_peak_bytes": peak("pmem_lower_fincore_bytes"),
             "pmem_upper_fincore_peak_bytes": peak("pmem_upper_fincore_bytes"),
+            "ublk_rootfs_fincore_peak_bytes": peak("ublk_rootfs_fincore_bytes"),
+            "ublk_upper_fincore_peak_bytes": peak("ublk_upper_fincore_bytes"),
             "ublk_memory_base_fincore_peak_bytes": peak(
                 "ublk_memory_base_fincore_bytes"
             ),
@@ -1020,6 +1107,22 @@ class Smoke:
         host_metrics = self.host_summary()
         pagecache_metrics = self.pagecache_summary()
         benchmark = self.benchmark_summary()
+        template_parameters = {
+            "mode": self.mode,
+            "lower": self.lower_fs,
+            "upper_pmem": self.mode == "pmem",
+            "memory": self.memory,
+            "smp": self.smp,
+            "disk": self.disk,
+        }
+        if self.requested_stage == "ab":
+            template_parameters.update(
+                {
+                    "mode": "pmem+ublk",
+                    "lower": "erofs+ext4",
+                    "upper_pmem": "pmem only",
+                }
+            )
         data = {
             "schema_version": "1.0",
             "status": self.status,
@@ -1034,14 +1137,8 @@ class Smoke:
             "suite": str(self.suite),
             "image": self.image,
             "template": self.template,
-            "template_parameters": {
-                "mode": "pmem",
-                "lower": "erofs",
-                "upper_pmem": True,
-                "memory": self.memory,
-                "smp": self.smp,
-                "disk": self.disk,
-            },
+            "mode": self.mode,
+            "template_parameters": template_parameters,
             "api_url": self.api_url,
             "trajectory": str(self.trajectory) if self.trajectory else None,
             "trajectory_steps": self.trajectory_steps,
@@ -1056,6 +1153,7 @@ class Smoke:
             "report_exit_codes": self.report_rcs,
             "replay": replay,
             "benchmark": benchmark,
+            "comparison": self.comparison,
             "guest_metrics": guest_metrics,
             "host_metrics": host_metrics,
             "pagecache_metrics": pagecache_metrics,
@@ -1073,6 +1171,8 @@ class Smoke:
                 "benchmark_host_metrics": str(self.benchmark_host_metrics),
                 "benchmark_pagecache_metrics": str(self.benchmark_pagecache_metrics),
                 "benchmark_image_map": str(self.bench_image_map),
+                "comparison_json": str(self.comparison_json),
+                "comparison_md": str(self.comparison_md),
                 "benchmark_serve_log": str(self.log_dir / "benchmark-serve.log"),
                 "serve_log": str(self.log_dir / "serve.log"),
                 "run_config": str(self.config_path),
@@ -1089,7 +1189,13 @@ class Smoke:
             f"- 请求阶段：`{self.requested_stage}`；结束位置：`{self.stage}`",
             f"- 总耗时：{data['elapsed_sec']:.1f} s",
             f"- 镜像：`{self.image}`",
-            f"- 模板：`{self.template}`（pmem + EROFS + pmem upper，{self.accel}）",
+            (
+                "- 模板：ublk（单层 ext4 rootfs）vs pmem（EROFS + pmem upper），"
+                f"{self.accel}"
+                if self.requested_stage == "ab"
+                else f"- 模板：`{self.template}`（{self.mode} + {self.lower_fs} + "
+                f"{'pmem upper' if self.mode == 'pmem' else 'ublk upper'}，{self.accel}）"
+            ),
             f"- 轨迹：`{self.trajectory}`（{self.trajectory_steps or '?'} 步）",
             f"- 跳过录制等待：{self.skip_delays}",
             "",
@@ -1136,11 +1242,31 @@ class Smoke:
                     f"concurrency={batch['concurrency']} running_peak={batch['running_peak']}："
                     f"QEMU PSS 峰值 {kib_mib(memory.get('qemu_pss_peak_kib'))} MiB，"
                     f"每 VM PSS 峰值 {kib_mib(memory.get('qemu_pss_per_vm_peak_kib'))} MiB，"
-                    f"pmem lower 峰值 {bytes_mib(memory.get('pmem_lower_fincore_peak_bytes'))} MiB"
+                    f"{self.mode} lower 峰值 {bytes_mib(memory.get('rootfs_lower_fincore_peak_bytes'))} MiB"
+                )
+            lines.append("")
+
+        if self.comparison:
+            lines.extend(
+                [
+                    "## virtio-pmem / ublk A/B",
+                    "",
+                    f"- 对比报告：`{self.comparison_md}`",
+                    "- 节省 = ublk − pmem；正数表示 pmem 占用更少。",
+                ]
+            )
+            for batch in self.comparison["batches"]:
+                savings = batch["savings"]
+                lines.append(
+                    f"- 并发 {batch['concurrency']}：host used 节省 "
+                    f"{kib_mib(savings.get('host_mem_used_peak_kib'))} MiB，"
+                    f"QEMU PSS 节省 {kib_mib(savings.get('qemu_pss_peak_kib'))} MiB"
                 )
             lines.append("")
 
         pmem_upper = pagecache_metrics.get("pmem_upper", {})
+        ublk_rootfs = pagecache_metrics.get("ublk_rootfs", {})
+        ublk_upper = pagecache_metrics.get("ublk_upper", {})
         ublk_base = pagecache_metrics.get("ublk_memory_base", {})
         ublk_cow = pagecache_metrics.get("ublk_memory_cow", {})
         lines.extend(
@@ -1165,8 +1291,12 @@ class Smoke:
                     f"PSS 峰值 {kib_mib(host_metrics.get('qemu_pss_peak_kib'))}"
                 ),
                 (
-                    f"- pmem lower fincore 峰值：{bytes_mib(host_metrics.get('fincore_peak_bytes'))}；"
+                    f"- {self.mode} lower fincore 峰值：{bytes_mib(host_metrics.get('fincore_peak_bytes'))}；"
                     f"pmem upper：{bytes_mib(pmem_upper.get('fincore_peak_bytes'))}"
+                ),
+                (
+                    f"- ublk rootfs fincore 峰值：{bytes_mib(ublk_rootfs.get('fincore_peak_bytes'))}；"
+                    f"ublk upper：{bytes_mib(ublk_upper.get('fincore_peak_bytes'))}"
                 ),
                 (
                     f"- ublk memory base fincore 峰值：{bytes_mib(ublk_base.get('fincore_peak_bytes'))}；"
@@ -1192,6 +1322,14 @@ class Smoke:
                 "注意：非零命令退出不必然意味着回放失败，以 replay-result.json 顶层 succeeded 为准。",
             ]
         )
+        if self.comparison:
+            lines.extend(
+                [
+                    "",
+                    f"- A/B 机器可读对比：`{self.comparison_json}`",
+                    f"- A/B Markdown 对比：`{self.comparison_md}`",
+                ]
+            )
         if benchmark:
             lines.extend(
                 [
@@ -1207,32 +1345,31 @@ class Smoke:
 
     def build_stage(self) -> None:
         self.run_command("build", ["make", "-C", str(ROOT), "artifacts", "release"])
-        self.run_command(
+        command = [
+            str(ASDAX),
             "template",
-            [
-                str(ASDAX),
-                "template",
-                "build",
-                "--image",
-                self.image,
-                "--name",
-                self.template,
-                "--mode",
-                "pmem",
-                "--lower",
-                "erofs",
-                "--upper-pmem",
-                "--memory",
-                self.memory,
-                "--smp",
-                str(self.smp),
-                "--disk",
-                self.disk,
-                "--accel",
-                self.accel,
-                "--force",
-            ],
-        )
+            "build",
+            "--image",
+            self.image,
+            "--name",
+            self.template,
+            "--mode",
+            self.mode,
+            "--lower",
+            self.lower_fs,
+            "--memory",
+            self.memory,
+            "--smp",
+            str(self.smp),
+            "--disk",
+            self.disk,
+            "--accel",
+            self.accel,
+            "--force",
+        ]
+        if self.mode == "pmem":
+            command.append("--upper-pmem")
+        self.run_command("template", command)
         self.prepare_python()
         if self.trajectory is None:
             self.select_trajectory()
@@ -1286,7 +1423,10 @@ class Smoke:
                 "execution succeeded but no host memory samples were collected"
             )
         pagecache_metrics = self.pagecache_summary(pagecache_path)
-        required = {"pmem_lower", "pmem_upper", "ublk_memory_base", "ublk_memory_cow"}
+        required = {
+            "pmem": {"pmem_lower", "pmem_upper", "ublk_memory_base", "ublk_memory_cow"},
+            "ublk": {"ublk_rootfs", "ublk_upper", "ublk_memory_base"},
+        }[self.mode]
         missing = sorted(required - pagecache_metrics.keys())
         if missing:
             raise StageError(
@@ -1310,6 +1450,8 @@ class Smoke:
             self.pagecache_metrics,
             ROOT / "build/state/sandboxes",
             self.host_sample_interval,
+            self.mode,
+            self.serve.pid,
         )
         self.sampler.start()
         arguments = [
@@ -1372,6 +1514,8 @@ class Smoke:
             self.benchmark_pagecache_metrics,
             ROOT / "build/state/sandboxes",
             self.host_sample_interval,
+            self.mode,
+            self.serve.pid,
         )
         self.sampler.start()
         arguments = [
@@ -1426,6 +1570,200 @@ class Smoke:
             self.benchmark_host_metrics,
             self.benchmark_pagecache_metrics,
         )
+
+    @staticmethod
+    def compare_benchmarks(ublk: dict, pmem: dict) -> dict:
+        ublk_benchmark = ublk.get("benchmark")
+        pmem_benchmark = pmem.get("benchmark")
+        if not ublk_benchmark or not pmem_benchmark:
+            raise StageError(
+                "A/B comparison needs benchmark results in both run directories"
+            )
+
+        def batches_by_key(document: dict) -> dict[tuple[int, int], dict]:
+            return {
+                (int(batch["ratio"]), int(batch["repeat"])): batch
+                for batch in document["batches"]
+            }
+
+        ublk_batches = batches_by_key(ublk_benchmark)
+        pmem_batches = batches_by_key(pmem_benchmark)
+        if ublk_batches.keys() != pmem_batches.keys():
+            raise StageError("A/B benchmark ratio/repeat batches do not match")
+
+        comparisons = []
+        for key in sorted(ublk_batches):
+            baseline = ublk_batches[key]
+            experiment = pmem_batches[key]
+            for field in ("concurrency", "total"):
+                if baseline.get(field) != experiment.get(field):
+                    raise StageError(
+                        f"A/B batch {key} has different {field}: "
+                        f"{baseline.get(field)} vs {experiment.get(field)}"
+                    )
+            savings = {}
+            metrics = (
+                ("host_mem_used_peak_kib", "memory", "host_mem_used_peak_kib"),
+                ("qemu_rss_peak_kib", "memory", "qemu_rss_peak_kib"),
+                ("qemu_pss_peak_kib", "memory", "qemu_pss_peak_kib"),
+                (
+                    "qemu_pss_per_vm_peak_kib",
+                    "memory",
+                    "qemu_pss_per_vm_peak_kib",
+                ),
+                (
+                    "guest_mem_used_peak_bytes",
+                    "guest_metrics",
+                    "mem_used_peak_bytes",
+                ),
+                (
+                    "guest_mem_cache_peak_bytes",
+                    "guest_metrics",
+                    "mem_cache_peak_bytes",
+                ),
+            )
+            for output_name, section, field in metrics:
+                baseline_value = baseline.get(section, {}).get(field)
+                experiment_value = experiment.get(section, {}).get(field)
+                if not isinstance(baseline_value, (int, float)) or not isinstance(
+                    experiment_value, (int, float)
+                ):
+                    savings[output_name] = None
+                    savings[f"{output_name}_percent"] = None
+                    continue
+                difference = baseline_value - experiment_value
+                savings[output_name] = difference
+                savings[f"{output_name}_percent"] = (
+                    difference / baseline_value * 100 if baseline_value > 0 else None
+                )
+            comparisons.append(
+                {
+                    "ratio": baseline["ratio"],
+                    "repeat": baseline["repeat"],
+                    "concurrency": baseline["concurrency"],
+                    "total": baseline["total"],
+                    "ublk": {
+                        "running_peak": baseline.get("running_peak"),
+                        "succeeded": baseline.get("succeeded"),
+                        "failed": baseline.get("failed"),
+                        "memory": baseline.get("memory"),
+                        "guest_metrics": baseline.get("guest_metrics"),
+                    },
+                    "pmem": {
+                        "running_peak": experiment.get("running_peak"),
+                        "succeeded": experiment.get("succeeded"),
+                        "failed": experiment.get("failed"),
+                        "memory": experiment.get("memory"),
+                        "guest_metrics": experiment.get("guest_metrics"),
+                    },
+                    "savings": savings,
+                }
+            )
+        return {
+            "schema_version": "1.0",
+            "definition": "savings = ublk - pmem; positive values mean pmem uses less",
+            "base_count": ublk_benchmark.get("base_count"),
+            "ratios": ublk_benchmark.get("ratios"),
+            "repeats": ublk_benchmark.get("repeats"),
+            "total_multiplier": ublk_benchmark.get("total_multiplier"),
+            "batches": comparisons,
+        }
+
+    def write_comparison(self, ublk_dir: Path, pmem_dir: Path) -> None:
+        ublk_summary = json.loads(
+            (ublk_dir / "summary.json").read_text(encoding="utf-8")
+        )
+        pmem_summary = json.loads(
+            (pmem_dir / "summary.json").read_text(encoding="utf-8")
+        )
+        self.comparison = self.compare_benchmarks(ublk_summary, pmem_summary)
+        self.comparison.update(
+            {
+                "ublk_run_dir": str(ublk_dir),
+                "pmem_run_dir": str(pmem_dir),
+            }
+        )
+        self.comparison_json.write_text(
+            json.dumps(self.comparison, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        def kib_mib(value: float | None) -> str:
+            return "n/a" if value is None else f"{value / 1024:.1f}"
+
+        def percent(value: float | None) -> str:
+            return "n/a" if value is None else f"{value:.1f}%"
+
+        lines = [
+            "# virtio-pmem 多沙箱内存 A/B",
+            "",
+            f"- ublk 基线：`{ublk_dir}`",
+            f"- pmem 实验组：`{pmem_dir}`",
+            "- 节省 = ublk − pmem；正数表示 pmem 占用更少，负数表示 pmem 占用更多。",
+            "- 以下为各批采样窗口内的峰值差；host used 是整机体积，QEMU PSS 是本次服务下各 VM 的分摊总量。",
+            "",
+            "| ratio/repeat | 并发 | ublk host MiB | pmem host MiB | host 节省 MiB (%) | ublk QEMU PSS MiB | pmem QEMU PSS MiB | PSS 节省 MiB (%) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for batch in self.comparison["batches"]:
+            savings = batch["savings"]
+            lines.append(
+                f"| {batch['ratio']}/{batch['repeat']} | {batch['concurrency']} | "
+                f"{kib_mib(batch['ublk']['memory'].get('host_mem_used_peak_kib'))} | "
+                f"{kib_mib(batch['pmem']['memory'].get('host_mem_used_peak_kib'))} | "
+                f"{kib_mib(savings.get('host_mem_used_peak_kib'))} "
+                f"({percent(savings.get('host_mem_used_peak_kib_percent'))}) | "
+                f"{kib_mib(batch['ublk']['memory'].get('qemu_pss_peak_kib'))} | "
+                f"{kib_mib(batch['pmem']['memory'].get('qemu_pss_peak_kib'))} | "
+                f"{kib_mib(savings.get('qemu_pss_peak_kib'))} "
+                f"({percent(savings.get('qemu_pss_peak_kib_percent'))}) |"
+            )
+        lines.extend(
+            [
+                "",
+                "每 VM PSS、QEMU RSS、guest mem_used/mem_cache 的对应差值见 comparison.json。",
+                "各组完整的 lower/upper、memory.raw/memory-cow.raw fincore 见各自 pagecache CSV。",
+                "TCG 可做内存结构对照；耗时与性能结论必须在 KVM 上复测。",
+            ]
+        )
+        self.comparison_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def ab_child(self, name: str, stage: str, mode: str) -> None:
+        command = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            str(self.suite),
+            self.image,
+            "--stage",
+            stage,
+            "--mode",
+            mode,
+            "--base-count",
+            str(self.base_count),
+            "--ratios",
+            ",".join(str(ratio) for ratio in self.ratios),
+            "--repeats",
+            str(self.repeats),
+            "--total-multiplier",
+            str(self.total_multiplier),
+            "--output-dir",
+            str(self.run_dir / mode),
+        ]
+        env = os.environ.copy()
+        env["OSWORLD_MODE"] = mode
+        if env.get("OSWORLD_TEMPLATE"):
+            env["OSWORLD_TEMPLATE"] = f"{env['OSWORLD_TEMPLATE']}-{mode}"
+        self.run_command(name, command, env=env)
+
+    def ab_stage(self) -> None:
+        modes = ("ublk", "pmem")
+        for mode in modes:
+            self.ab_child(f"ab-{mode}-build", "build", mode)
+        for mode in modes:
+            self.ab_child(f"ab-{mode}-bench", "bench", mode)
+        self.write_comparison(self.run_dir / "ublk", self.run_dir / "pmem")
+        for mode in modes:
+            self.ab_child(f"ab-{mode}-report", "report", mode)
 
     def report_stage(self) -> None:
         found = False
@@ -1500,6 +1838,8 @@ class Smoke:
                 self.replay_stage()
             elif self.requested_stage == "bench":
                 self.bench_stage()
+            elif self.requested_stage == "ab":
+                self.ab_stage()
             elif self.requested_stage == "report":
                 self.report_stage()
             self.status = "passed"
@@ -1532,9 +1872,14 @@ def main() -> int:
     parser.add_argument("image", help="aarch64 OSWorld OCI/Docker image reference")
     parser.add_argument(
         "--stage",
-        choices=("all", "check", "build", "mock", "replay", "bench", "report"),
+        choices=("all", "check", "build", "mock", "replay", "bench", "ab", "report"),
         default="all",
         help="stage to execute (default: all); see the module docstring for staged usage",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("pmem", "ublk"),
+        help="rootfs mode (default: OSWORLD_MODE or pmem); ab runs both",
     )
     parser.add_argument(
         "--base-count",
