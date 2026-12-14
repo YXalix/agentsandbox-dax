@@ -648,7 +648,7 @@ impl Attr {
             mtimensec: st.st_mtime_nsec as u32,
             ctimensec: st.st_ctime_nsec as u32,
             mode: st.st_mode,
-            nlink: st.st_nlink as u32,
+            nlink: st.st_nlink,
             uid,
             gid,
             rdev: st.st_rdev as u32,

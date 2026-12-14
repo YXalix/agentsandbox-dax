@@ -28,10 +28,11 @@ use crate::template;
 
 pub async fn serve(cfg: Config, listen: SocketAddr) -> Result<()> {
     cfg.check()?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    info!("cleaning up stale sandboxes and devices before serving on http://{listen}");
     crate::sandbox::cleanup_stale(&cfg).await?;
     let app = Arc::new(App::new(cfg));
     tokio::spawn(App::reap(app.clone()));
-    let listener = tokio::net::TcpListener::bind(listen).await?;
     info!("asdax listening on http://{listen}");
     axum::serve(listener, router(app)).await?;
     Ok(())

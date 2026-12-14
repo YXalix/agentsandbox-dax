@@ -184,12 +184,10 @@ impl App {
 
     /// Destroy a sandbox.  Its writes go with it.
     pub async fn kill(&self, id: &str) -> Result<()> {
-        let sandbox = self
-            .sandboxes
-            .lock()
-            .await
-            .remove(id)
-            .ok_or_else(|| NotFound(format!("sandbox {id} not found")))?;
+        let Some(sandbox) = self.sandboxes.lock().await.remove(id) else {
+            info!("sandbox {id} is already absent");
+            return Ok(());
+        };
         self.release_port(sandbox.port);
         sandbox.vm.shutdown(&self.cfg).await;
         teardown(&self.cfg, &self.cfg.sandbox(id)).await;
@@ -447,30 +445,13 @@ async fn delete_stale_devices(cfg: &Config, dir: &Path) {
         let Ok(id) = std::fs::read_to_string(dir.join(name)) else {
             continue;
         };
-        if let Ok(id) = id.trim().parse::<u32>()
-            && let Err(error) = ublk::delete(cfg, id).await
-        {
-            error!("deleting stale ublk device {id}: {error:#}");
+        if let Ok(id) = id.trim().parse::<u32>() {
+            info!("deleting stale ublk device {id} for {}", dir.display());
+            if let Err(error) = ublk::delete(cfg, id).await {
+                error!("deleting stale ublk device {id}: {error:#}");
+            }
         }
     }
-}
-
-async fn delete_stale_template_devices(cfg: &Config) -> Result<()> {
-    let Ok(root) = cfg.templates().canonicalize() else {
-        return Ok(());
-    };
-    for device in ublk::loop_devices(cfg).await? {
-        if device.backing.starts_with(&root)
-            && let Err(error) = ublk::delete(cfg, device.id).await
-        {
-            error!(
-                "deleting stale shared ublk device {} for {}: {error:#}",
-                device.id,
-                device.backing.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Kill VMs left behind by a previous asdax and drop their directories.
@@ -501,7 +482,7 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
         let _ = overlay::umount(&dir.join("merged"));
         let _ = std::fs::remove_dir_all(&dir);
     }
-    delete_stale_template_devices(cfg).await
+    Ok(())
 }
 
 /// SIGKILL `pid` only if it is still a helper that was started for `dir`.
@@ -526,4 +507,24 @@ fn bail_unless_success(status: hyper::StatusCode, what: &str) -> Result<()> {
         bail!("{what} answered {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_cleanup_does_not_scan_ublk_devices() {
+        let root = std::env::temp_dir().join(format!("asdax-cleanup-test-{}", Uuid::new_v4()));
+        let stale = root.join("sandboxes/stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir(root.join("templates")).unwrap();
+        let mut cfg = crate::config::test_config(root.to_str().unwrap());
+        cfg.ublk = root.join("ublk-must-not-run");
+
+        cleanup_stale(&cfg).await.unwrap();
+
+        assert!(!stale.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

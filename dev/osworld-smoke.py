@@ -102,9 +102,10 @@ rootfs/upper 和 memory base/COW 峰值，另有每批及全局 guest 汇总。�
 
 mock/replay/bench 默认随机选择空闲 API 端口，服务仅监听 127.0.0.1，并在阶段结束或
 失败时清理。模板不会在阶段结束时删除，因此后续阶段和复跑无需重复拉镜像；
-显式重跑 build 才会 --force 重建模板。默认加 --skip-delays，保留录制等待时设
-OSWORLD_KEEP_DELAYS=1。重复执行 mock/replay/bench 要求对应子目录仍为空；如需重跑，
-请换一个新的 --output-dir 并先执行 build，或手工移走旧子目录。
+显式重跑 build 才会重建模板。默认加 --skip-delays，保留录制等待时设
+OSWORLD_KEEP_DELAYS=1。重复执行 mock/replay/bench 要求对应子目录仍为空；加 --force
+可删除当前阶段的旧子目录及其采样文件后原地重跑，run-config.json 和 stages.jsonl
+会保留。也可换一个新的 --output-dir 并先执行 build，或手工移走旧子目录。
 
 产物
 ====
@@ -839,6 +840,23 @@ class Smoke:
             check=check,
         )
 
+    def observed_runner_arguments(self) -> list[str]:
+        arguments = [
+            "--api-url",
+            self.api_url,
+            "--request-timeout-sec",
+            str(self.request_timeout),
+            "--command-timeout-sec",
+            str(self.command_timeout),
+            "--no-observability",
+            "--sandbox-metrics",
+            "--metrics-interval-sec",
+            str(self.guest_sample_interval),
+        ]
+        if self.skip_delays:
+            arguments.append("--skip-delays")
+        return arguments
+
     @staticmethod
     def load_results(directory: Path) -> list[tuple[Path, dict]]:
         return [
@@ -879,9 +897,27 @@ class Smoke:
         if report_rc or not (directory / "index.html").is_file():
             raise StageError(f"metrics HTML report was not generated for {directory}")
 
-    def cleanup(self) -> None:
+    def start_host_sampler(self, host_output: Path, pagecache_output: Path) -> None:
+        with self.template_image.open("rb") as image:
+            os.posix_fadvise(image.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        self.sampler = HostSampler(
+            self.template_image,
+            host_output,
+            pagecache_output,
+            ROOT / "build/state/sandboxes",
+            self.host_sample_interval,
+            self.mode,
+            self.serve.pid,
+        )
+        self.sampler.start()
+
+    def stop_host_sampler(self) -> None:
         if self.sampler:
             self.sampler.stop()
+            self.sampler = None
+
+    def cleanup(self) -> None:
+        self.stop_host_sampler()
         if self.serve and self.serve.poll() is None:
             self.serve.terminate()
             try:
@@ -1409,10 +1445,23 @@ class Smoke:
             ["check", "--api-url", self.api_url, "--template", self.template],
         )
 
+    def prepare_stage_output(
+        self, directory: Path, label: str, artifacts: tuple[Path, ...] = ()
+    ) -> None:
+        if self.args.force:
+            for path in (directory, *artifacts):
+                if path.is_dir() and not path.is_symlink():
+                    self.log(f"--force: removing {path}")
+                    shutil.rmtree(path)
+                elif path.exists() or path.is_symlink():
+                    self.log(f"--force: removing {path}")
+                    path.unlink()
+        if directory.exists() and any(directory.iterdir()):
+            raise StageError(f"{label} output is not empty: {directory}")
+
     def mock_stage(self) -> None:
         self.prepare_runtime()
-        if self.mock_dir.exists() and any(self.mock_dir.iterdir()):
-            raise StageError(f"mock output is not empty: {self.mock_dir}")
+        self.prepare_stage_output(self.mock_dir, "mock")
         self.start_service()
         self.service_check()
         arguments = [
@@ -1464,25 +1513,14 @@ class Smoke:
 
     def replay_stage(self) -> None:
         self.prepare_runtime()
-        if self.replay_dir.exists() and any(self.replay_dir.iterdir()):
-            raise StageError(f"replay output is not empty: {self.replay_dir}")
+        self.prepare_stage_output(
+            self.replay_dir,
+            "replay",
+            (self.host_metrics, self.pagecache_metrics),
+        )
         self.start_service()
         self.service_check()
-        fd = os.open(self.template_image, os.O_RDONLY)
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        finally:
-            os.close(fd)
-        self.sampler = HostSampler(
-            self.template_image,
-            self.host_metrics,
-            self.pagecache_metrics,
-            ROOT / "build/state/sandboxes",
-            self.host_sample_interval,
-            self.mode,
-            self.serve.pid,
-        )
-        self.sampler.start()
+        self.start_host_sampler(self.host_metrics, self.pagecache_metrics)
         arguments = [
             "run",
             "--mode",
@@ -1491,25 +1529,12 @@ class Smoke:
             str(self.trajectory),
             "--template",
             self.template,
-            "--api-url",
-            self.api_url,
-            "--request-timeout-sec",
-            str(self.request_timeout),
-            "--command-timeout-sec",
-            str(self.command_timeout),
-            "--no-observability",
-            "--sandbox-metrics",
-            "--metrics-interval-sec",
-            str(self.guest_sample_interval),
             "--output-dir",
             str(self.replay_dir),
+            *self.observed_runner_arguments(),
         ]
-        if self.skip_delays:
-            arguments.append("--skip-delays")
         self.replay_rc = self.runner("replay", arguments, check=False)
-        if self.sampler:
-            self.sampler.stop()
-            self.sampler = None
+        self.stop_host_sampler()
         self.read_result(require_success=False)
         if self.replay_rc:
             raise StageError(f"replay exited with status {self.replay_rc}")
@@ -1519,8 +1544,11 @@ class Smoke:
 
     def bench_stage(self) -> None:
         self.prepare_runtime()
-        if self.bench_dir.exists() and any(self.bench_dir.iterdir()):
-            raise StageError(f"benchmark output is not empty: {self.bench_dir}")
+        self.prepare_stage_output(
+            self.bench_dir,
+            "benchmark",
+            (self.benchmark_host_metrics, self.benchmark_pagecache_metrics),
+        )
         self.save_configuration()
         source_map = self.suite / "artifacts/osworld/traces/image-map.json"
         image_map = json.loads(source_map.read_text(encoding="utf-8"))
@@ -1532,21 +1560,9 @@ class Smoke:
         )
         self.start_service("benchmark-serve.log")
         self.service_check("benchmark-check")
-        fd = os.open(self.template_image, os.O_RDONLY)
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        finally:
-            os.close(fd)
-        self.sampler = HostSampler(
-            self.template_image,
-            self.benchmark_host_metrics,
-            self.benchmark_pagecache_metrics,
-            ROOT / "build/state/sandboxes",
-            self.host_sample_interval,
-            self.mode,
-            self.serve.pid,
+        self.start_host_sampler(
+            self.benchmark_host_metrics, self.benchmark_pagecache_metrics
         )
-        self.sampler.start()
         arguments = [
             "bench",
             "--mode",
@@ -1555,16 +1571,6 @@ class Smoke:
             str(self.suite / "artifacts/osworld/traces"),
             "--image-map",
             str(self.bench_image_map),
-            "--api-url",
-            self.api_url,
-            "--request-timeout-sec",
-            str(self.request_timeout),
-            "--command-timeout-sec",
-            str(self.command_timeout),
-            "--no-observability",
-            "--sandbox-metrics",
-            "--metrics-interval-sec",
-            str(self.guest_sample_interval),
             "--base-count",
             str(self.base_count),
             "--ratios",
@@ -1575,13 +1581,10 @@ class Smoke:
             str(self.total_multiplier),
             "--output-dir",
             str(self.bench_dir),
+            *self.observed_runner_arguments(),
         ]
-        if self.skip_delays:
-            arguments.append("--skip-delays")
         self.bench_rc = self.runner("bench", arguments, check=False)
-        if self.sampler:
-            self.sampler.stop()
-            self.sampler = None
+        self.stop_host_sampler()
         result_pairs = self.load_results(self.bench_dir)
         if not result_pairs:
             raise StageError("benchmark produced no replay-result.json")
@@ -1935,7 +1938,14 @@ def main() -> int:
         type=Path,
         help="result directory; reuse one directory across stages (all requires an empty directory)",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="discard existing output and samples before rerunning mock, replay or bench",
+    )
     args = parser.parse_args()
+    if args.force and args.stage not in {"mock", "replay", "bench"}:
+        parser.error("--force is only valid with --stage mock, replay or bench")
     return Smoke(args).run()
 
 

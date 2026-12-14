@@ -55,6 +55,7 @@ dev/osworld-smoke.py --stage check  "$S" "$I" -o "$R" --mode "$MODE"  # 只检�
 dev/osworld-smoke.py --stage build  "$S" "$I" -o "$R" --mode "$MODE"  # 编译、模板、依赖、选轨迹
 dev/osworld-smoke.py --stage mock   "$S" "$I" -o "$R" --mode "$MODE"  # 服务预检 + mock，结束停服务
 dev/osworld-smoke.py --stage replay "$S" "$I" -o "$R" --mode "$MODE"  # 真实回放，结束停服务
+# replay 失败后原地重跑：加 --force，删除旧 replay/ 与本次采样，保留配置和阶段历史
 dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode "$MODE"  # 离线 CSV/HTML/summary
 ```
 

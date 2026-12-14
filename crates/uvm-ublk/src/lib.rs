@@ -63,14 +63,13 @@ pub async fn delete_dev(
 /// mere existence check therefore races non-root consumers such as
 /// Firecracker's snapshot memory backend.
 pub fn wait_for_ublk_dev(dev_id: u32) -> Result<()> {
+    const RETRY_SCHEDULE: &[(u64, usize)] = &[(10, 5), (100, 10), (500, 10), (1000, 24)];
+
     let p = format!("/dev/ublkb{}", dev_id);
     let p = Path::new(&p);
-    // Total around 30 seconds timeout
-    let interval_ms = [10, 100, 500, 1000];
-    let retry_times = [5, 10, 10, 24];
     let mut warned_permission = false;
-    for (interval, retry) in interval_ms.into_iter().zip(retry_times) {
-        for _ in 0..retry {
+    for &(interval_ms, retries) in RETRY_SCHEDULE {
+        for _ in 0..retries {
             match std::fs::File::open(p) {
                 Ok(_) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -85,7 +84,7 @@ pub fn wait_for_ublk_dev(dev_id: u32) -> Result<()> {
                 }
                 Err(error) => return Err(error).with_context(|| format!("open {}", p.display())),
             }
-            std::thread::sleep(Duration::from_millis(interval));
+            std::thread::sleep(Duration::from_millis(interval_ms));
         }
     }
     bail!(
@@ -109,7 +108,6 @@ impl LogFormat {
         match raw.trim().to_ascii_lowercase().as_str() {
             "json" => Self::Json,
             "pretty" => Self::Pretty,
-            "compact" | "" => Self::Compact,
             _ => Self::Compact,
         }
     }

@@ -281,7 +281,8 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
             // SAFETY: the ring is valid within this closure.
             let ring_fd = unsafe { BorrowedFd::borrow_raw(self.ring.borrow().as_raw_fd()) };
             let ring_fd = nix::unistd::dup(ring_fd).context("dup ring fd")?;
-            AsyncFd::new(ring_fd).context("create tokio asyncfd for data ring")?
+            // SAFETY: ownership of the valid duplicated fd moves into AsyncFd.
+            unsafe { AsyncFd::register(ring_fd) }.context("create tokio asyncfd for data ring")?
         };
         // there might be entries in cqe before we are epoll on uring, so try reap first
         self.reap_cqe();

@@ -100,14 +100,18 @@ fn upper_pmem_size(meta: &TemplateMeta) -> u64 {
     }
 }
 
+struct VmPaths<'a> {
+    state_dir: &'a Path,
+    runtime_dir: &'a Path,
+}
+
 /// One QEMU invocation.  The template VM and every sandbox of a template must
 /// be built from the same arguments apart from the paths and the hostfwd port,
 /// otherwise the snapshot does not restore.
 fn qemu_args(
     cfg: &Config,
     meta: &TemplateMeta,
-    dir: &Path,
-    runtime_dir: &Path,
+    paths: &VmPaths<'_>,
     port: u16,
     root: &Root,
     memory: &Path,
@@ -116,8 +120,15 @@ fn qemu_args(
     let private_memory = incoming && meta.mode.uses_private_memory();
     let mut args = base_args(meta, memory, private_memory);
     let mut append = "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp".to_string();
-    extend_root_args(&mut args, &mut append, meta, runtime_dir, root);
-    extend_common_args(&mut args, cfg, dir, runtime_dir, port, append);
+    extend_root_args(&mut args, &mut append, meta, paths.runtime_dir, root);
+    extend_common_args(
+        &mut args,
+        cfg,
+        paths.state_dir,
+        paths.runtime_dir,
+        port,
+        append,
+    );
     if incoming {
         args.extend(["-incoming".into(), "defer".into()]);
     }
@@ -413,8 +424,10 @@ impl Vm {
         command.args(qemu_args(
             cfg,
             meta,
-            dir,
-            &runtime_dir.path,
+            &VmPaths {
+                state_dir: dir,
+                runtime_dir: &runtime_dir.path,
+            },
             port,
             root,
             memory,
@@ -626,8 +639,10 @@ mod tests {
         let args = qemu_args(
             &config(),
             &dax_meta(),
-            Path::new("/state/vm"),
-            Path::new("/run/vm"),
+            &VmPaths {
+                state_dir: Path::new("/state/vm"),
+                runtime_dir: Path::new("/run/vm"),
+            },
             20_000,
             &Root::VirtioFs {
                 shared: "/state/lower".into(),
@@ -692,8 +707,10 @@ mod tests {
         let args = qemu_args(
             &config(),
             &pmem_meta(),
-            Path::new("/state/vm"),
-            Path::new("/run/vm"),
+            &VmPaths {
+                state_dir: Path::new("/state/vm"),
+                runtime_dir: Path::new("/run/vm"),
+            },
             20_000,
             &Root::Pmem {
                 lower: "/state/templates/base/rootfs.erofs".into(),
@@ -761,8 +778,10 @@ mod tests {
         let args = qemu_args(
             &config(),
             &pmem_upper_meta(),
-            Path::new("/state/vm"),
-            Path::new("/run/vm"),
+            &VmPaths {
+                state_dir: Path::new("/state/vm"),
+                runtime_dir: Path::new("/run/vm"),
+            },
             20_000,
             &Root::Pmem {
                 lower: "/state/templates/base/rootfs.erofs".into(),

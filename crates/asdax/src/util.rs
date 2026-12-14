@@ -1,10 +1,10 @@
 //! Small process helpers shared by the template and sandbox code paths.
 
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -110,4 +110,22 @@ pub async fn run(program: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
         String::from_utf8_lossy(&output.stderr).trim(),
     );
     Ok(())
+}
+
+pub async fn run_with_timeout(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    limit: Duration,
+) -> Result<()> {
+    timeout(limit, run(program, args))
+        .await
+        .map_err(|_| anyhow!("{} timed out after {}s", program.display(), limit.as_secs()))?
+}
+
+pub async fn output_with_timeout(command: &mut Command, limit: Duration) -> Result<Output> {
+    let description = format!("{:?}", command.as_std());
+    timeout(limit, command.output())
+        .await
+        .map_err(|_| anyhow!("{description} timed out after {}s", limit.as_secs()))?
+        .with_context(|| format!("run {description}"))
 }

@@ -338,10 +338,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     if !args.mode.uses_ublk() && args.mode != Mode::Pmem {
         let lower = dir.join("lower");
         std::fs::create_dir_all(&lower)?;
-        match args.lower {
-            LowerFs::Ext4 => mount_ext4(&backing, &lower).await?,
-            LowerFs::Erofs => mount_erofs(&backing, &lower).await?,
-        }
+        mount_lower(&backing, &lower, args.lower).await?;
     }
     info!(
         "rootfs ready in {:.1}s ({} mode, {} lower)",
@@ -446,33 +443,22 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     Ok(())
 }
 
-async fn mount_ext4(image: &Path, lower: &Path) -> Result<()> {
+async fn mount_lower(image: &Path, lower: &Path, filesystem: LowerFs) -> Result<()> {
+    let options = match filesystem {
+        // Writable, so DAX `setupmapping` can always open its files O_RDWR and
+        // QEMU keeps a writable shared memslot.
+        LowerFs::Ext4 => "loop,rw,noatime",
+        // EROFS DAX mappings are read-only, which the QEMU dcache-clean patch
+        // covers under KVM.
+        LowerFs::Erofs => "loop,ro",
+    };
     util::run(
         Path::new("mount"),
         &[
             OsStr::new("-t"),
-            OsStr::new("ext4"),
+            OsStr::new(filesystem.name()),
             OsStr::new("-o"),
-            // Writable, so DAX `setupmapping` can always open its files
-            // O_RDWR and QEMU keeps a writable shared memslot.
-            OsStr::new("loop,rw,noatime"),
-            image.as_os_str(),
-            lower.as_os_str(),
-        ],
-    )
-    .await
-}
-
-/// EROFS mounts read-only only; the DAX mappings through it are read-only
-/// too, which the QEMU dcache-clean patch covers under KVM.
-async fn mount_erofs(image: &Path, lower: &Path) -> Result<()> {
-    util::run(
-        Path::new("mount"),
-        &[
-            OsStr::new("-t"),
-            OsStr::new("erofs"),
-            OsStr::new("-o"),
-            OsStr::new("loop,ro"),
+            OsStr::new(options),
             image.as_os_str(),
             lower.as_os_str(),
         ],
@@ -872,7 +858,7 @@ mod tests {
         // template itself holds nothing of the sort.
         let sandbox = Running::spawn(
             "-object",
-            &format!("memory-backend-file,id=pmem,size=8192,mem-path={image},share=on,readonly=on"),
+            format!("memory-backend-file,id=pmem,size=8192,mem-path={image},share=on,readonly=on"),
         );
         assert_eq!(users(&dir, &meta).len(), 1);
         drop(sandbox);
@@ -971,8 +957,8 @@ mod tests {
         std::fs::create_dir_all(root.join("other/lower")).unwrap();
         let dir = root.join("base");
 
-        let user = Running::spawn("--shared-dir", &dir.join("lower"));
-        let _other = Running::spawn("--shared-dir", &root.join("other/lower"));
+        let user = Running::spawn("--shared-dir", dir.join("lower"));
+        let _other = Running::spawn("--shared-dir", root.join("other/lower"));
         assert_eq!(users(&dir, &meta()), vec![(user.0.id(), "sh".into())]);
 
         drop((user, _other));
@@ -987,7 +973,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("lower")).unwrap();
         std::fs::write(dir.join(META), serde_json::to_vec(&meta()).unwrap()).unwrap();
 
-        let user = Running::spawn("--shared-dir", &dir.join("lower"));
+        let user = Running::spawn("--shared-dir", dir.join("lower"));
         let error = remove(&cfg, "base").await.unwrap_err().to_string();
         assert_eq!(
             error,

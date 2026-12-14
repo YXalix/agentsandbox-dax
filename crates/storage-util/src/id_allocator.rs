@@ -1,6 +1,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 
+const MAX_RELOADED_ID: u32 = 100_000;
+
 #[derive(Debug)]
 pub struct ReloadableIDAllocator {
     inner: Mutex<ReloadableIDAllocatorInner>,
@@ -22,34 +24,23 @@ impl ReloadableIDAllocatorInner {
     }
 
     fn insert_known_free_id(&mut self, id: u32) {
-        if self.free_ids_lookup.contains(&id) {
-            return;
+        if self.free_ids_lookup.insert(id) {
+            self.free_ids.push_back(id);
         }
-        self.free_ids_lookup.insert(id);
-        self.free_ids.push_back(id);
     }
 
     fn pop_free_id(&mut self) -> Option<u32> {
-        if let Some(id) = self.free_ids.pop_front() {
-            self.free_ids_lookup.remove(&id);
-            Some(id)
-        } else {
-            None
-        }
+        self.free_ids.pop_front().inspect(|id| {
+            self.free_ids_lookup.remove(id);
+        })
     }
 
-    /// It will move `id` from free_ids if exists
-    ///
-    /// Return whether find `id` in existing free_ids
+    /// Remove `id` from the free set, returning whether it was present.
     fn remove_free_id(&mut self, id: u32) -> bool {
         if !self.free_ids_lookup.remove(&id) {
-            // id is not in `free_ids_lookup`
             return false;
         }
-
-        if let Some(pos) = self.free_ids.iter().position(|val| *val == id) {
-            self.free_ids.remove(pos);
-        }
+        self.free_ids.retain(|candidate| *candidate != id);
         true
     }
 }
@@ -70,7 +61,7 @@ impl ReloadableIDAllocator {
     /// will panic.
     pub fn occupy_idx(&self, id: u32) {
         // id should not be too big
-        assert!(id <= 100_000, "try occupy big id {id}");
+        assert!(id <= MAX_RELOADED_ID, "try occupy big id {id}");
         let mut inner = self.inner.lock().unwrap();
         // remove id from free_ids
         if inner.remove_free_id(id) {

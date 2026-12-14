@@ -263,7 +263,7 @@ async fn fetch_settings(
         .context("manifest has no config digest")?;
     let repo = repository_of(reference)
         .context(format!("derive repository from reference {reference}"))?;
-    let bytes = run_regctl(regctl, &["blob", "get", &repo, digest]).await?;
+    let bytes = run_regctl(regctl, &["blob", "get", repo, digest]).await?;
     verify_digest(digest, &bytes).context("verify image config blob")?;
     let config: ImageConfig = serde_json::from_slice(&bytes).context("parse image config blob")?;
     Ok(config
@@ -396,13 +396,13 @@ async fn decompress(
     Ok(())
 }
 
-/// ---- Applying a layer to the staging tree ----
-///
-/// The final lower is a plain filesystem, so deletions are materialized
-/// instead of left to overlayfs: a whiteout removes its target, an opaque
-/// marker empties the directory before the layer's own content lands. Layers
-/// are extracted aside and merged by rename, which keeps opacity correct and
-/// copies no file data.
+// ---- Applying a layer to the staging tree ----
+//
+// The final lower is a plain filesystem, so deletions are materialized
+// instead of left to overlayfs: a whiteout removes its target, an opaque
+// marker empties the directory before the layer's own content lands. Layers
+// are extracted aside and merged by rename, which keeps opacity correct and
+// copies no file data.
 
 /// One whiteout or opaque marker found in an extracted layer.
 struct Marker {

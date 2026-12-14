@@ -361,23 +361,26 @@ mod tests {
         });
         let api = Api::new(&format!("http://{address}")).unwrap();
 
-        // No sandbox is running: the list is empty and the rest is not found.
+        // No sandbox is running: the list is empty and deletion is idempotent.
         let sandboxes = api
             .send(Method::GET, "/v2/sandboxes", None, "listing sandboxes")
             .await
             .unwrap();
         assert_eq!(sandboxes, json!([]));
+        api.send(
+            Method::DELETE,
+            "/sandboxes/38a7f12b",
+            None,
+            "deleting sandbox 38a7f12b",
+        )
+        .await
+        .unwrap();
 
         for (method, path, what) in [
             (
                 Method::GET,
                 "/sandboxes/38a7f12b",
                 "getting sandbox 38a7f12b",
-            ),
-            (
-                Method::DELETE,
-                "/sandboxes/38a7f12b",
-                "deleting sandbox 38a7f12b",
             ),
             (
                 Method::POST,

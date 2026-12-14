@@ -323,8 +323,8 @@ mod test {
         let (_td, file) = make_test_dir(10);
         let all = collect_entries(&file);
 
-        for i in 0..all.len() - 1 {
-            let cookie = all[i].1;
+        for pair in all.windows(2) {
+            let cookie = pair[0].1;
             let mut rd_seek = ReadDir::new(&file, cookie, vec![0u8; 4096]).unwrap();
             let mut rd_walk = ReadDir::new_walk_to(&file, cookie, vec![0u8; 4096]).unwrap();
 
@@ -343,11 +343,11 @@ mod test {
         let (_td, file) = make_test_dir(20);
         let all = collect_entries(&file);
 
-        for i in 0..all.len() - 1 {
-            let cookie = all[i].1;
+        for pair in all.windows(2) {
+            let cookie = pair[0].1;
             let mut rd = ReadDir::new_walk_to(&file, cookie, vec![0u8; 128]).unwrap();
             let e = next_entry(&mut rd).expect("expected entry after cookie");
-            assert_eq!(e.0, all[i + 1].0, "ino mismatch at cookie {}", cookie);
+            assert_eq!(e.0, pair[1].0, "ino mismatch at cookie {}", cookie);
         }
     }
 

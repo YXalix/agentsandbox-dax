@@ -14,6 +14,8 @@ use tokio::time::sleep;
 use crate::config::Config;
 use crate::util;
 
+const UBLK_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct Device {
     pub id: u32,
     child: Option<Child>,
@@ -296,13 +298,14 @@ pub async fn delete(cfg: &Config, id: u32) -> Result<()> {
     if !Path::new(&format!("/sys/block/ublkb{id}")).exists() {
         return Ok(());
     }
-    util::run(
+    util::run_with_timeout(
         &cfg.ublk,
         &[
             std::ffi::OsStr::new("del"),
             std::ffi::OsStr::new("-n"),
             std::ffi::OsStr::new(&id.to_string()),
         ],
+        UBLK_COMMAND_TIMEOUT,
     )
     .await
 }
@@ -315,11 +318,9 @@ pub struct LoopDeviceInfo {
 }
 
 pub async fn loop_devices(cfg: &Config) -> Result<Vec<LoopDeviceInfo>> {
-    let output = Command::new(&cfg.ublk)
-        .arg("list")
-        .output()
-        .await
-        .with_context(|| format!("run {} list", cfg.ublk.display()))?;
+    let output =
+        util::output_with_timeout(Command::new(&cfg.ublk).arg("list"), UBLK_COMMAND_TIMEOUT)
+            .await?;
     anyhow::ensure!(
         output.status.success(),
         "ublk list failed: {}",
