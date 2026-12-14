@@ -22,23 +22,29 @@ build/osworld-smoke/venv。必须在 agentsandbox-dax 仓库中运行本脚本�
         'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
 
 等价于 --stage all，依次执行 check -> build -> mock -> replay -> report；all 固定为
-单轨迹，不会自动启动多轨迹并发。默认写入 build/osworld-smoke/runs/<时间戳>-<pid>/；
-完整执行要求输出目录为空。
+单轨迹，不会自动启动多轨迹并发。默认写入
+build/osworld-smoke/runs/<时间戳>-<pid>/<mode>/；完整执行要求模式子目录为空。
 
 分阶段执行
 ==========
-建议显式指定同一个输出目录。每次执行都会更新 summary.json/summary.md，并向
-stages.jsonl 追加一条记录；run-config.json 用于防止混用不同 suite、镜像或参数。
+建议显式指定同一个实验根目录。单模式自动写入其 pmem/ 或 ublk/ 子目录，
+每次执行都会更新该目录的 summary.json/summary.md，并向 stages.jsonl 追加一条记录；
+各模式的 run-config.json 独立防止混用不同 suite、镜像或参数。
 
     S=/path/to/agent-workload-benchmark-suite
     I='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
     R=build/osworld-smoke/runs/osworld-demo
+    MODE=pmem  # 改成 ublk 即走单层 ublk rootfs，五阶段复用同一个 R
 
-    dev/osworld-smoke.py --stage check  "$S" "$I" --output-dir "$R"
-    dev/osworld-smoke.py --stage build  "$S" "$I" --output-dir "$R"
-    dev/osworld-smoke.py --stage mock   "$S" "$I" --output-dir "$R"
-    dev/osworld-smoke.py --stage replay "$S" "$I" --output-dir "$R"
-    dev/osworld-smoke.py --stage report "$S" "$I" --output-dir "$R"
+    dev/osworld-smoke.py --stage check  "$S" "$I" --output-dir "$R" --mode "$MODE"
+    dev/osworld-smoke.py --stage build  "$S" "$I" --output-dir "$R" --mode "$MODE"
+    dev/osworld-smoke.py --stage mock   "$S" "$I" --output-dir "$R" --mode "$MODE"
+    dev/osworld-smoke.py --stage replay "$S" "$I" --output-dir "$R" --mode "$MODE"
+    dev/osworld-smoke.py --stage report "$S" "$I" --output-dir "$R" --mode "$MODE"
+
+一键单轨迹同样支持 dev/osworld-smoke.py --stage all "$S" "$I" --mode ublk。
+上述命令实际读写 R/$MODE/，因此同一个 R 可分别保留两组完整实验。传入已含
+run-config.json 的旧单模式目录时继续原地读写；直接传 R/ublk 或 R/pmem 也可以。
 
 各阶段职责：
 * check：检查宿主、suite、命令、架构和磁盘余量；不编译、不拉镜像、不起服务。
@@ -102,6 +108,7 @@ OSWORLD_KEEP_DELAYS=1。重复执行 mock/replay/bench 要求对应子目录仍�
 
 产物
 ====
+单模式的以下产物位于 R/<mode>/；ab 的两组产物同样分别位于 R/ublk 与 R/pmem。
 run-config.json                  跨阶段一致的输入、模板参数与轨迹选择
 stages.jsonl                    每次阶段执行的状态、耗时和错误
 summary.json / summary.md       最近一次执行及已有回放结果的汇总
@@ -479,10 +486,11 @@ class Smoke:
         self.summary_enabled = False
 
         if args.output_dir:
-            self.run_dir = args.output_dir.expanduser().resolve()
+            output_root = args.output_dir.expanduser().resolve()
         else:
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            self.run_dir = DEFAULT_OUTPUT_ROOT / f"{stamp}-{os.getpid()}"
+            output_root = DEFAULT_OUTPUT_ROOT / f"{stamp}-{os.getpid()}"
+        self.run_dir = self._resolve_run_dir(output_root)
         self.mock_dir = self.run_dir / "mock"
         self.replay_dir = self.run_dir / "replay"
         self.bench_dir = self.run_dir / "benchmark"
@@ -505,6 +513,27 @@ class Smoke:
         )
         self.venv = ROOT / "build/osworld-smoke/venv"
         self.python = self.venv / "bin/python"
+
+    def _resolve_run_dir(self, output_root: Path) -> Path:
+        if self.requested_stage == "ab" or output_root.name == self.mode:
+            return output_root
+        mode_dir = output_root / self.mode
+        if (mode_dir / "run-config.json").is_file():
+            return mode_dir
+        config_path = output_root / "run-config.json"
+        if config_path.is_file():
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            saved_mode = saved.get("mode")
+            if saved_mode is None:
+                saved_mode = (
+                    "ublk"
+                    if saved.get("lower") == "ext4"
+                    or str(saved.get("template", "")).endswith("-ublk")
+                    else "pmem"
+                )
+            if saved_mode == self.mode:
+                return output_root
+        return mode_dir
 
     def log(self, message: str) -> None:
         print(f"[osworld-smoke] {message}", flush=True)
@@ -619,11 +648,11 @@ class Smoke:
                 for key in keys
                 if key in saved and saved[key] != current[key]
             }
-            if mismatches:
-                raise StageError(f"staged run configuration mismatch: {mismatches}")
             if saved.get("trajectory"):
                 self.trajectory = Path(saved["trajectory"])
                 self.trajectory_steps = saved.get("trajectory_steps")
+            if mismatches:
+                raise StageError(f"staged run configuration mismatch: {mismatches}")
             if self.requested_stage == "report":
                 self.base_count = saved.get("base_count", self.base_count)
                 self.ratios = saved.get("ratios", self.ratios)

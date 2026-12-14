@@ -41,20 +41,26 @@ API 使用随机空闲端口。首次运行可能包含完整编译和镜像拉�
 可用 `OSWORLD_GUEST_SAMPLE_INTERVAL_SEC`（默认 0.5 秒）和
 `OSWORLD_HOST_SAMPLE_INTERVAL_SEC`（默认 2 秒）调整。
 
-也可分阶段执行。给同一轮实验固定一个 `--output-dir`，脚本用 `run-config.json`
-校验两次调用的 suite、镜像和模板参数一致，并把每次状态追加到 `stages.jsonl`：
+也可分阶段执行。给同一轮实验固定一个 `--output-dir` 作为实验根目录，单模式自动
+写入其 `pmem/` 或 `ublk/` 子目录。各模式独立用 `run-config.json` 校验 suite、镜像
+和模板参数，并把每次状态追加到对应子目录的 `stages.jsonl`：
 
 ```bash
 S=/path/to/agent-workload-benchmark-suite
 I='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
 R=build/osworld-smoke/runs/osworld-demo
+MODE=pmem  # 改成 ublk 即走单层 ublk rootfs，五阶段复用同一个 R
 
-dev/osworld-smoke.py --stage check  "$S" "$I" -o "$R"  # 只检查，不编译/拉镜像
-dev/osworld-smoke.py --stage build  "$S" "$I" -o "$R"  # 编译、模板、依赖、选轨迹
-dev/osworld-smoke.py --stage mock   "$S" "$I" -o "$R"  # 服务预检 + mock，结束停服务
-dev/osworld-smoke.py --stage replay "$S" "$I" -o "$R"  # 真实回放，结束停服务
-dev/osworld-smoke.py --stage report "$S" "$I" -o "$R"  # 离线 CSV/HTML/summary
+dev/osworld-smoke.py --stage check  "$S" "$I" -o "$R" --mode "$MODE"  # 只检查，不编译/拉镜像
+dev/osworld-smoke.py --stage build  "$S" "$I" -o "$R" --mode "$MODE"  # 编译、模板、依赖、选轨迹
+dev/osworld-smoke.py --stage mock   "$S" "$I" -o "$R" --mode "$MODE"  # 服务预检 + mock，结束停服务
+dev/osworld-smoke.py --stage replay "$S" "$I" -o "$R" --mode "$MODE"  # 真实回放，结束停服务
+dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode "$MODE"  # 离线 CSV/HTML/summary
 ```
+
+一键单轨迹也支持 `dev/osworld-smoke.py --stage all "$S" "$I" --mode ublk`。
+上述命令实际读写 `R/$MODE/`，同一个 `R` 可分别保留两组完整实验。传入已含
+`run-config.json` 的旧单模式目录时继续原地读写；直接传 `R/ublk` 或 `R/pmem` 也可以。
 
 `mock`/`replay` 可单独执行，但依赖 `build` 的模板和 Python 环境；`report` 不需要
 root、模板、服务或网络。各阶段详细约定也写在脚本头部 docstring，可用
@@ -111,8 +117,9 @@ lower/upper、ublk rootfs/upper 与 memory base/COW 峰值；每批和全局均�
 峰值差与百分比；这些是非固定窗口的峰值对照，正式容量结论应增加 repeats 并交替
 执行顺序。
 
-结果默认写到 `build/osworld-smoke/runs/<时间戳>-<pid>/`（可用 `--output-dir` 指定目录；
-`all` 要求目录为空，分阶段调用则复用同一目录）：
+单模式结果默认写到 `build/osworld-smoke/runs/<时间戳>-<pid>/<mode>/`（可用
+`--output-dir` 指定实验根目录；`all` 要求模式子目录为空，分阶段调用复用同一模式
+子目录）。以下产物均相对于该模式目录：
 
 ```text
 run-config.json                 # 跨阶段输入、模板参数与轨迹选择

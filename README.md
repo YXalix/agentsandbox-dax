@@ -309,7 +309,7 @@ python -m benchmark.agent_replay.runner developer bench \
 
 ## 开发工具
 
-- `dev/osworld-smoke.py <suite目录> <OSWorld镜像>`：OSWorld 单/多轨迹回放、guest/host/pagecache 采样、HTML 报告与 summary；`--stage check|build|mock|replay|bench|ab|report|all` 支持分阶段执行，`--mode ublk` 使用单层 ext4 ublk rootfs，`ab` 自动跑 ublk/pmem 同参数多沙箱 A/B 并输出内存节省对比，详见脚本头部说明和 `docs/osworld-single-trace.md`。
+- `dev/osworld-smoke.py <suite目录> <OSWorld镜像>`：OSWorld 单/多轨迹回放、guest/host/pagecache 采样、HTML 报告与 summary；`--stage check|build|mock|replay|bench|ab|report|all` 支持分阶段执行，`--mode ublk` 使用单层 ext4 ublk rootfs，结果按 `<输出根目录>/<mode>/` 隔离；`ab` 自动跑 ublk/pmem 同参数多沙箱 A/B 并输出内存节省对比，详见脚本头部说明和 `docs/osworld-single-trace.md`。
 - `dev/sdk-smoke.py`：E2B SDK 端到端冒烟。
 - `dev/dax-smoke.sh`：不经过服务的 virtiofs DAX/nodax 启动验证。
 - `dev/overlay-smoke.sh`：overlay 与写隔离验证。
