@@ -27,8 +27,9 @@ dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite \
 ```
 
 脚本自动完成：宿主与 suite 前置检查、`make artifacts release`、pmem 模板构建、独立
-`asdax serve` 启停、runner `check`、mock 冒烟、真实单条回放、宿主内存采样、CSV 与 HTML
-报告，以及成功/失败都落盘的 summary。镜像仍按 runbook 的方式由 `regctl` 直拉，不需要
+`asdax serve` 启停、runner `check`、mock 冒烟、真实单条回放、guest/宿主机/QEMU
+内存采样、pmem/ublk pagecache 采样、CSV 与 HTML 报告，以及成功/失败都落盘的
+summary。镜像仍按 runbook 的方式由 `regctl` 直拉，不需要
 Docker；root、aarch64、构建工具和私有 registry 凭据仍是宿主前提，不需要额外命令行参数。
 
 默认行为面向快速功能冒烟：选择 ARM 轨迹池中**步骤最少**的一条，加 `--skip-delays`，按
@@ -36,7 +37,9 @@ Docker；root、aarch64、构建工具和私有 registry 凭据仍是宿主前�
 API 使用随机空闲端口。首次运行可能包含完整编译和镜像拉取。需要保留录制等待时设
 `OSWORLD_KEEP_DELAYS=1`；也可用 `OSWORLD_TEMPLATE`、`OSWORLD_MEMORY`、`OSWORLD_SMP`、
 `OSWORLD_DISK`、`OSWORLD_API_PORT`、`OSWORLD_PORT_RANGE`、
-`OSWORLD_REQUEST_TIMEOUT_SEC`、`OSWORLD_COMMAND_TIMEOUT_SEC` 覆盖对应默认值。
+`OSWORLD_REQUEST_TIMEOUT_SEC`、`OSWORLD_COMMAND_TIMEOUT_SEC` 覆盖对应默认值；采样间隔
+可用 `OSWORLD_GUEST_SAMPLE_INTERVAL_SEC`（默认 0.5 秒）和
+`OSWORLD_HOST_SAMPLE_INTERVAL_SEC`（默认 2 秒）调整。
 
 也可分阶段执行。给同一轮实验固定一个 `--output-dir`，脚本用 `run-config.json`
 校验两次调用的 suite、镜像和模板参数一致，并把每次状态追加到 `stages.jsonl`：
@@ -57,6 +60,31 @@ dev/osworld-smoke.py --stage report "$S" "$I" -o "$R"  # 离线 CSV/HTML/summary
 root、模板、服务或网络。各阶段详细约定也写在脚本头部 docstring，可用
 `dev/osworld-smoke.py --help` 查看选项。
 
+### 多轨迹与不同并发
+
+`all` 固定保持单轨迹流程；多轨迹用独立 `bench` 阶段。建议单轨迹确认镜像兼容后，
+换一个输出目录构建，再一轮跑多个并发比：
+
+```bash
+R=build/osworld-smoke/runs/osworld-multi
+dev/osworld-smoke.py --stage build "$S" "$I" -o "$R"
+dev/osworld-smoke.py --stage bench "$S" "$I" -o "$R" \
+  --base-count 2 --ratios 1,2,4 --repeats 1 --total-multiplier 1
+dev/osworld-smoke.py --stage report "$S" "$I" -o "$R"
+```
+
+`base-count=N`、`ratio=k` 表示 k 个执行进程、每进程最多 N 个 worker，RUNNING 上限
+为 k×N；默认任务数也是 k×N，可用 total-multiplier 放大。默认 `N=2、ratios=1,2`，
+TCG 不宜直接提高并发，耗时结论必须到 KVM 复测。脚本自动生成全部指向当前模板的
+`benchmark-image-map.json`，不依赖 suite 原图里的 `osworld` 模板名。
+
+`summary.json` 的 `benchmark.batches[]` 按每批 `started_at/completed_at` 对齐宿主采样，
+给出 concurrency、running_peak、QEMU 总 RSS/PSS、每 VM PSS、host used、pmem
+lower/upper 与 ublk base/COW 峰值；每批和全局均有 guest 汇总。比较重点是并发增加
+后 lower fincore 是否趋同、总 PSS 是否近似线性、每 VM PSS 是否下降。RSS 重复计算
+共享页，不能单独判收益；没有 ublk 基线时不输出节省百分比，绝对收益仍用步骤 7 的
+A/B 对齐流程。
+
 结果默认写到 `build/osworld-smoke/runs/<时间戳>-<pid>/`（可用 `--output-dir` 指定目录；
 `all` 要求目录为空，分阶段调用则复用同一目录）：
 
@@ -67,11 +95,24 @@ summary.json / summary.md       # 最近状态、失败阶段、回放计数、�
 logs/                          # 各阶段日志与 serve.log
 mock/                          # 不起沙箱的解析与产物冒烟
 replay/tasks/<任务>/replay-result.json
-replay/command-timing.csv
-replay/envd-metrics.csv
-replay/index.html              # 自包含指标报告
-host-metrics.csv               # fincore / QEMU RSS 两秒采样
+replay/command-timing.csv       # 每步耗时与 guest 内存变化
+replay/envd-metrics.csv         # guest 周期 + 每步边界 mem_used/mem_cache
+replay/index.html               # 自包含指标报告
+host-metrics.csv                # 单轨迹 host/QEMU/fincore 总量
+pagecache-metrics.csv           # 单轨迹 backing fincore 明细
+benchmark/                     # 多轨迹 ratio/repeat、任务、CSV 与 HTML
+benchmark-host-metrics.csv      # 多轨迹 host/QEMU 时序
+benchmark-pagecache-metrics.csv # 多轨迹 backing fincore 明细
+benchmark-image-map.json        # 全部指向当前模板的映射
 ```
+
+`pagecache-metrics.csv` 的 `kind` 区分 `pmem_lower`（共享 `rootfs.erofs`）、
+`pmem_upper`（每沙箱 `upper-pmem.ext4`）、`ublk_memory_base`（模板 `memory.raw`）和
+`ublk_memory_cow`（每沙箱 `memory-cow.raw`）；以 `sandbox_id/path` 追溯对象。当前
+pmem 模式没有 ublk rootfs，ublk direct-I/O 的 fincore 接近 0 是预期。host used 按
+`MemTotal - MemAvailable` 汇总，QEMU 同时给 RSS/PSS；三类时序可用 `wall_ts` 对齐，
+summary 中直接看样本数、首尾值和峰值。缺少 guest 周期样本、host 样本或上述任一
+pagecache 通道时，replay/bench 阶段都会明确失败，而不是静默产出空数据。
 
 单阶段成功即返回 0；`all` 仅在真实回放成功且 HTML 报告生成后返回 0。TCG 结果仍只作
 功能验证。下面的分步命令用于多轨迹、ublk A/B、双沙箱共享验证或单独排查某一阶段。
