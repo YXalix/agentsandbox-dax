@@ -6,7 +6,7 @@
 //!   `rootfs/`           unpacked image tree (when built with `--image`)
 //!   `rootfs.ext4`       shared ext4 lower of ublk and virtiofs templates
 //!   `rootfs.erofs`      shared EROFS lower, selected with `--lower erofs`
-//!   `memory.raw`        template RAM; ublk mode maps it through the server pool
+//!   `memory.raw`        template RAM; ublk/pmem map it through the server pool
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

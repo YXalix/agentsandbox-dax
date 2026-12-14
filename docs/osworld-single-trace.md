@@ -91,8 +91,10 @@ dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R" \
 `ab` 自动构建并依次运行 `ublk` 基线和 `pmem` 实验组，runner 与并发参数完全一致。
 ublk 将 OCI 各层扁平化为**单个 `rootfs.ext4`**，通过 direct-I/O ublk 读 lower、
 每沙箱 `upper.ext4` 写入；pmem 仍为 `rootfs.erofs + upper-pmem.ext4`。两组完整结果
-分别在 `R/ublk/`、`R/pmem/`，`R/comparison.md` 直接列出同并发批次的 host used 与
-QEMU PSS 差值，`comparison.json` 另含 RSS、每 VM PSS、guest used/cache。节省定义为
+分别在 `R/ublk/`、`R/pmem/`。两组 RAM 都使用同一个共享 buffered loop 块设备上的
+`MAP_PRIVATE` 映射，避免把 RAM 后端差异混入 rootfs 收益。`R/comparison.md` 分列
+guest RAM PSS、pmem lower/upper/host PSS、QEMU other/总 PSS 与 host used 差值，
+`comparison.json` 另含各项绝对值、RSS、每 VM PSS、guest used/cache。节省定义为
 **ublk − pmem**，正数表示 pmem 占用更少。默认模板名为 `osworld-smoke-ublk` 和
 `osworld-smoke`；显式 `OSWORLD_TEMPLATE` 在 ab 中作为前缀并自动追加模式后缀。
 
@@ -111,12 +113,13 @@ TCG 不宜直接提高并发，耗时结论必须到 KVM 复测。脚本自动�
 `benchmark-image-map.json`，不依赖 suite 原图里的 `osworld` 模板名。
 
 `summary.json` 的 `benchmark.batches[]` 按每批 `started_at/completed_at` 对齐宿主采样，
-给出 concurrency、running_peak、QEMU 总 RSS/PSS、每 VM PSS、host used、pmem
-lower/upper、ublk rootfs/upper 与 memory base/COW 峰值；每批和全局均有 guest 汇总。比较重点是并发增加
-后 lower fincore 是否趋同、总 PSS 是否近似线性、每 VM PSS 是否下降。RSS 重复计算
-共享页，不能单独判收益。`ab` 按 ratio/repeat 对齐两组批次，输出 ublk − pmem 的
-峰值差与百分比；这些是非固定窗口的峰值对照，正式容量结论应增加 repeats 并交替
-执行顺序。
+给出 concurrency、running_peak、QEMU 总 RSS/PSS、guest RAM PSS/private/shared、
+pmem lower/upper RSS/PSS、QEMU other PSS、每 VM RAM/总 PSS、host used 与各 backing
+fincore 峰值；每批和全局均有 guest 汇总。跨 QEMU 合计 RAM PSS 表示 guest RAM 在
+host 上的实际物理页分摊，pmem host PSS 表示 lower+upper 的 host 侧分摊；guest
+envd used 则是 guest 内部逻辑用量。RSS 重复计算共享页，不能单独判收益。`ab` 按
+ratio/repeat 对齐两组批次，输出 ublk − pmem 的峰值差与百分比；各项是独立峰值，
+可能来自不同采样时刻，不能直接相加。正式容量结论应增加 repeats 并交替执行顺序。
 
 单模式结果默认写到 `build/osworld-smoke/runs/<时间戳>-<pid>/<mode>/`（可用
 `--output-dir` 指定实验根目录；`all` 要求模式子目录为空，分阶段调用复用同一模式
@@ -144,11 +147,12 @@ comparison.json / comparison.md # ab 同并发内存差值与百分比（仅 ab�
 
 `pagecache-metrics.csv` 的 `kind` 区分 `pmem_lower`（共享 `rootfs.erofs`）、
 `pmem_upper`（每沙箱 `upper-pmem.ext4`）、`ublk_rootfs`（单层 `rootfs.ext4`）、
-`ublk_upper`（每沙箱 `upper.ext4`）、`ublk_memory_base`（模板 `memory.raw`）和
-`ublk_memory_cow`（每沙箱 `memory-cow.raw`）；以 `sandbox_id/path` 追溯对象。ublk
-rootfs/upper direct-I/O 的 fincore 接近 0 是预期，ublk 私有 RAM 没有 memory-cow
-通道。host used 按 `MemTotal - MemAvailable` 汇总，QEMU 按本次服务的进程树识别并
-同时给 RSS/PSS；三类时序可用 `wall_ts` 对齐。summary 中直接看样本数、首尾值和峰值。
+`ublk_upper`（每沙箱 `upper.ext4`）和 `ublk_memory_base`（模板 `memory.raw`）；
+以 `sandbox_id/path` 追溯对象。ublk rootfs/upper direct-I/O 的 fincore 接近 0
+是预期；ublk/pmem RAM 都没有 memory-cow 通道。host used 按
+`MemTotal - MemAvailable` 汇总，另有 `MemTotal - MemFree`。QEMU 按本次服务的
+进程树识别，并按 mem/pmem/upmem backend 拆出 RAM、pmem lower/upper 和 other 的
+RSS/PSS；三类时序可用 `wall_ts` 对齐。summary 中直接看样本数、首尾值和峰值。
 缺少 guest 周期样本、host 样本或当前模式必需的 pagecache 通道时，replay/bench
 阶段都会明确失败，而不是静默产出空数据。
 
@@ -562,8 +566,9 @@ asdax 侧的并发约束：
 
 - **端口段**：每台沙箱占一个 envd 转发端口，`serve --port-range` 要 ≥ 峰值并发
   （RUNNING 上限 k×N）。步骤 3 的 `22000-24000` 够约 2000 台，超分前按需再放大。
-- **宿主资源**：每台沙箱是一台 QEMU（guest RAM 4G 以 COW 映射，只有脏页落私有
-  文件；upper-pmem 8G 稀疏）。本机 TCG 每台 2 个 vCPU 全靠宿主核模拟，实际并发
+- **宿主资源**：每台沙箱是一台 QEMU（guest RAM 4G 以共享块设备的私有映射实现
+  COW，干净 base 页共享、写入页为各 VM 私有匿名页；upper-pmem 8G 稀疏）。本机
+  TCG 每台 2 个 vCPU 全靠宿主核模拟，实际并发
   2–4 台为宜；384 槽这类规模必须到 KVM 机器跑。
 - 模板可被任意多台沙箱同时使用；`template delete` 在还有沙箱占用时会被拒绝
   （`bench` 收尾会清理自己创建的沙箱）。
@@ -581,8 +586,9 @@ asdax 侧的并发约束：
 - **实验组 `--mode pmem`**：文件页留在宿主机 page cache（QEMU 共享映射 `rootfs.erofs`），
   全组只付一份，guest 只付 vmemmap 物化。
 
-两组共享同一内核/QEMU 构建与镜像；模板 RAM 的 COW 共享、只读 lower 在两组里都存在，
-唯一变量是 rootfs 通道——不要把两组总内存差记到别的因素头上。
+两组共享同一内核/QEMU 构建与镜像；模板 RAM 都复用同一个 buffered loop 块设备，
+各 QEMU 以 `MAP_PRIVATE` 映射，干净 base 页共享、写入后产生私有匿名页。RAM 后端
+不再是 A/B 变量，内存差按 RAM、pmem lower/upper 和 QEMU other 分项解释。
 
 步骤 7 的对齐清单依据：
 
@@ -601,8 +607,8 @@ asdax 侧的并发约束：
 | --- | --- | --- | --- |
 | host `fincore`（lower 文件） | ≈0 且不随读取增长（O_DIRECT 绕过宿主 page cache） | ≈ 工作集 W 单份驻留；第二台读后不再增长 | 步骤 8.2 / 8.3 |
 | guest `Cached` 增量 | ≈ 读取量，每台各自涨 | ≈0（平坦） | 步骤 8.4 / B7.1 的 `mem_cache_*` 列 |
-| Σ 每沙箱 `memory-cow.raw` 增量 | ≈ N×W（page cache 填进各自 guest RAM） | ≈ N×(触达 pmem × 16 KiB/MiB) + 噪声 | B7.2 私有账本 |
-| Σ QEMU RSS 增量 | ≈ N×W，随 N 线性 | 基本不随 N 增长 | 步骤 8.1 |
+| Σ QEMU RAM private RSS 增量 | ≈ N×W（page cache 填进各自 guest RAM） | ≈ N×(触达 pmem × 16 KiB/MiB) + 噪声 | host CSV 的 RAM VMA 分项 |
+| Σ QEMU pmem host PSS | 0 | 共享 lower 约 W，私有 upper 按实际写入增长 | host CSV 的 pmem VMA 分项 |
 | 跨 QEMU pagemap PFN 交集 | 无 rootfs 文件 VMA，交集 0 | >0 | 步骤 8.3 |
 | guest dmesg `materialized` | 0 | = 触达字节 ÷ 256 KiB | 步骤 8.4 |
 
@@ -652,11 +658,11 @@ asdax 侧的并发约束：
 - **采样循环期望形态**（步骤 8.1）：`fincore_bytes` 随 guest 读取爬升后**不随第二台
   沙箱启动再翻倍**；`qemu_rss_total_kib` 的增量主要是模板 RAM 与每沙箱脏页，而不是
   重复的文件页。
-- **每沙箱私有账本**：`build/state/sandboxes/<id>/` 下：
-  - `memory-cow.raw`：模板 RAM 的私有 COW upper，稀疏文件；`du --apparent-size` 与
-    `du` 之差即写时复制实际落盘量（guest RAM 脏页）。
-  - `upper-pmem.ext4`（`--upper-pmem` 时）：该沙箱私有 pmem1 的 backing，overlay
-    写入直接落在这份文件的页上，天然按沙箱隔离。
+- **每沙箱私有账本**：
+  - guest RAM：ublk/pmem 不创建 `memory-cow.raw`；host CSV 的 RAM VMA PSS 看实际
+    物理页分摊，private/shared RSS 分别看私有写页与共享 base 页。
+  - `build/state/sandboxes/<id>/upper-pmem.ext4`（`--upper-pmem` 时）：该沙箱私有
+    pmem1 的 backing，overlay 写入直接落在这份文件的页上，天然按沙箱隔离。
 
 ### B7.3 guest 内存与 vmemmap 细账
 

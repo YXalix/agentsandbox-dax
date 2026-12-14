@@ -53,8 +53,8 @@ run-config.json 的旧单模式目录时继续原地读写；直接传 R/ublk �
   执行前可只跑 check。
 * mock：启动独立 asdax serve，执行 runner check 和不创建沙箱的 mock 回放，
   随后停止服务。需要 build 产生的模板和 Python 环境。
-* replay：启动独立服务，周期采集 guest envd、宿主机 /proc/meminfo、QEMU RSS/PSS
-  和 pmem/ublk backing 的 fincore，执行真实单条回放并读取 replay-result.json，
+* replay：启动独立服务，周期采集 guest envd、宿主机 /proc/meminfo、QEMU 分 VMA
+  RSS/PSS 和 pmem/ublk backing 的 fincore，执行真实单条回放并读取 replay-result.json，
   随后停止服务。可不经 mock，但必须有 build 产物。缺少 guest 周期样本、host
   样本或任一 pmem/ublk pagecache 通道时，即使轨迹 succeeded 也会判为失败。
 * bench：运行多轨迹 runner bench，按 ratios 逐批改变并发，采集所有 guest、host、
@@ -93,12 +93,14 @@ N=2、ratios=1,2、repeats=1，TCG 上不要盲目提高并发，性能结论必
 脚本将 suite image-map 的值全部改写成当前模板，输出 benchmark/、独立的
 benchmark-host-metrics.csv 和 benchmark-pagecache-metrics.csv。summary.json 的
 benchmark.batches[] 按批次 started_at/completed_at 对齐宿主采样，包含 concurrency、
-running_peak、QEMU 总 RSS/PSS、每 VM PSS、host used、pmem lower/upper、ublk
-rootfs/upper 和 memory base/COW 峰值，另有每批及全局 guest 汇总。重点比较并发增加时 lower fincore 是否
-趋于共享工作集、QEMU PSS 是否近似线性，以及每 VM PSS 是否下降；RSS 会重复计
-共享页，不能单独用于判断收益。ab 的 comparison 按 ratio/repeat 对齐两组批次，
-以 ublk − pmem 计算 host used、QEMU RSS/PSS、每 VM PSS 和 guest used/cache
-峰值差及百分比；正数表示 pmem 节省，负数表示开销。峰值不是固定测量窗口均值。
+running_peak、QEMU 总 RSS/PSS、guest RAM PSS/private/shared、pmem lower/upper
+RSS/PSS、QEMU other PSS、每 VM RAM/总 PSS、host used、lower/upper 和 memory base
+fincore 峰值，另有每批及全局 guest 汇总。RAM PSS 是 guest RAM VMA 的实际物理页
+分摊；pmem host PSS 是 lower+upper VMA 的分摊；guest envd used 是 guest 内部逻辑
+用量，三者不能混用。RSS 会重复计共享页，不能单独用于判断收益。ab 的 comparison
+按 ratio/repeat 对齐两组批次，以 ublk − pmem 计算上述分项、host used 和 guest
+used/cache 的峰值差及百分比；正数表示 pmem 节省，负数表示开销。各项是采样窗口内
+的独立峰值，可能来自不同采样时刻，不能把不同分项的峰值直接相加。
 
 mock/replay/bench 默认随机选择空闲 API 端口，服务仅监听 127.0.0.1，并在阶段结束或
 失败时清理。模板不会在阶段结束时删除，因此后续阶段和复跑无需重复拉镜像；
@@ -133,14 +135,17 @@ comparison.json / comparison.md ab 同并发批次的内存差值与百分比（
 * guest：runner 通过 envd GET /metrics 每 0.5 秒采样一次，并在每步前后采样；
   envd-metrics.csv 的 mem_used_gib/mem_cache_gib 来自 guest /proc。原始数据也嵌在
   replay-result.json 的 envd_metrics 中，单位是 bytes。
-* host：每 2 秒读取 /proc/meminfo 和本模板 QEMU 的 smaps_rollup；内存字段单位
-  是 KiB。summary 的 host used = MemTotal - MemAvailable。RSS 会重复计算共享页，
-  PSS 按比例分摊共享页，两者应结合看。
+* host：每 2 秒读取 /proc/meminfo 和本模板 QEMU 的完整 smaps，按命令行中的
+  mem/pmem/upmem backend 路径分类 VMA；内存字段单位是 KiB。summary 的 host used =
+  MemTotal - MemAvailable，另保留 MemTotal - MemFree。RSS 会重复计算共享页，PSS
+  按比例分摊共享页；跨 QEMU 合计 RAM PSS 才是这些 VM 的 RAM 物理页分摊总量。
 * pagecache：fincore 单位是 bytes。pmem_lower/upper 是 rootfs.erofs 和每沙箱
   upper-pmem.ext4；ublk_rootfs/upper 是单层 rootfs.ext4 和每沙箱 upper.ext4；
-  ublk_memory_base/cow 分别是模板 memory.raw 和每沙箱 memory-cow.raw。ublk
-  rootfs/upper direct-I/O 的 fincore 接近 0 是预期；ublk 私有 RAM 没有
-  memory-cow.raw。pagecache-metrics.csv 用 kind/sandbox_id/path 区分来源。
+  ublk_memory_base 是模板 memory.raw。ublk rootfs/upper direct-I/O 的 fincore
+  接近 0 是预期；ublk/pmem 都使用共享 buffered loop + MAP_PRIVATE RAM，没有
+  memory-cow.raw。块设备 page cache 不通过 backing
+  文件 fincore 推断，而以 RAM VMA smaps 为准。pagecache-metrics.csv 用
+  kind/sandbox_id/path 区分来源。
 * guest 和 host 文件都有 wall_ts，host 另有 Unix timestamp；可按时间对齐。
   summary.json/md 汇总三类样本数、首尾值、峰值和 envd 采样错误。
 
@@ -225,6 +230,22 @@ class StageError(RuntimeError):
     pass
 
 
+QEMU_MEMORY_FIELDS = (
+    "qemu_rss_kib",
+    "qemu_pss_kib",
+    "qemu_ram_rss_kib",
+    "qemu_ram_pss_kib",
+    "qemu_ram_private_kib",
+    "qemu_ram_shared_kib",
+    "qemu_pmem_lower_rss_kib",
+    "qemu_pmem_lower_pss_kib",
+    "qemu_pmem_upper_rss_kib",
+    "qemu_pmem_upper_pss_kib",
+    "qemu_pmem_pss_kib",
+    "qemu_other_pss_kib",
+)
+
+
 class HostSampler:
     def __init__(
         self,
@@ -251,7 +272,10 @@ class HostSampler:
             "timestamp,wall_ts,host_mem_total_kib,host_mem_free_kib,"
             "host_mem_available_kib,host_cached_kib,host_buffers_kib,"
             "host_sreclaimable_kib,host_shmem_kib,qemu_rss_kib,qemu_pss_kib,"
-            "qemu_count,pmem_lower_fincore_bytes,pmem_upper_fincore_bytes,"
+            "qemu_ram_rss_kib,qemu_ram_pss_kib,qemu_ram_private_kib,"
+            "qemu_ram_shared_kib,qemu_pmem_lower_rss_kib,qemu_pmem_lower_pss_kib,"
+            "qemu_pmem_upper_rss_kib,qemu_pmem_upper_pss_kib,qemu_pmem_pss_kib,"
+            "qemu_other_pss_kib,qemu_count,pmem_lower_fincore_bytes,pmem_upper_fincore_bytes,"
             "ublk_rootfs_fincore_bytes,ublk_upper_fincore_bytes,"
             "ublk_memory_base_fincore_bytes,ublk_memory_cow_fincore_bytes\n",
             encoding="utf-8",
@@ -293,7 +317,7 @@ class HostSampler:
                     )
                 }
                 meminfo = self._meminfo()
-                rss_kib, pss_kib = self._qemu_memory(processes)
+                qemu_memory = self._qemu_memory(processes)
                 host_writer.writerow(
                     [
                         timestamp,
@@ -305,8 +329,7 @@ class HostSampler:
                         meminfo.get("Buffers", 0),
                         meminfo.get("SReclaimable", 0),
                         meminfo.get("Shmem", 0),
-                        rss_kib,
-                        pss_kib,
+                        *(qemu_memory[name] for name in QEMU_MEMORY_FIELDS),
                         len(processes),
                         totals["pmem_lower"],
                         totals["pmem_upper"],
@@ -384,20 +407,67 @@ class HostSampler:
         return processes
 
     @staticmethod
-    def _qemu_memory(processes: list[tuple[int, bytes]]) -> tuple[int, int]:
-        rss = 0
-        pss = 0
-        for pid, _ in processes:
+    def _backend_paths(cmdline: bytes) -> dict[str, str]:
+        backends = {}
+        names = {"mem": "ram", "pmem": "pmem_lower", "upmem": "pmem_upper"}
+        for argument in cmdline.split(b"\0"):
+            if not argument.startswith(b"memory-backend-file,"):
+                continue
+            options = {}
+            for item in os.fsdecode(argument).split(",")[1:]:
+                if "=" in item:
+                    key, value = item.split("=", 1)
+                    options[key] = value
+            kind = names.get(options.get("id", ""))
+            if kind and options.get("mem-path"):
+                backends[options["mem-path"]] = kind
+        return backends
+
+    @staticmethod
+    def _parse_smaps(lines: list[str], backends: dict[str, str]) -> dict[str, int]:
+        memory = dict.fromkeys(QEMU_MEMORY_FIELDS, 0)
+        kind = "other"
+        for line in lines:
+            fields = line.split(maxsplit=5)
+            if len(fields) >= 5 and fields[4].isdigit() and "-" in fields[0]:
+                path = fields[5] if len(fields) == 6 else ""
+                path = path.removesuffix(" (deleted)")
+                kind = backends.get(path, "other")
+                continue
+            if len(fields) < 2 or not fields[1].isdigit():
+                continue
+            value = int(fields[1])
+            if fields[0] == "Rss:":
+                memory["qemu_rss_kib"] += value
+                if kind != "other":
+                    memory[f"qemu_{kind}_rss_kib"] += value
+            elif fields[0] == "Pss:":
+                memory["qemu_pss_kib"] += value
+                memory[f"qemu_{kind}_pss_kib"] += value
+            elif kind == "ram" and fields[0] in ("Private_Clean:", "Private_Dirty:"):
+                memory["qemu_ram_private_kib"] += value
+            elif kind == "ram" and fields[0] in ("Shared_Clean:", "Shared_Dirty:"):
+                memory["qemu_ram_shared_kib"] += value
+        memory["qemu_pmem_pss_kib"] = (
+            memory["qemu_pmem_lower_pss_kib"]
+            + memory["qemu_pmem_upper_pss_kib"]
+        )
+        return memory
+
+    @staticmethod
+    def _qemu_memory(processes: list[tuple[int, bytes]]) -> dict[str, int]:
+        totals = dict.fromkeys(QEMU_MEMORY_FIELDS, 0)
+        for pid, cmdline in processes:
             try:
-                for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
-                    fields = line.split()
-                    if len(fields) >= 2 and fields[0] == "Rss:":
-                        rss += int(fields[1])
-                    elif len(fields) >= 2 and fields[0] == "Pss:":
-                        pss += int(fields[1])
+                lines = Path(f"/proc/{pid}/smaps").read_text().splitlines()
             except OSError:
-                pass
-        return rss, pss
+                continue
+            memory = HostSampler._parse_smaps(
+                lines, HostSampler._backend_paths(cmdline)
+            )
+            for name in QEMU_MEMORY_FIELDS:
+                totals[name] += memory[name]
+        return totals
 
     def _pagecache_rows(
         self, processes: list[tuple[int, bytes]]
@@ -953,9 +1023,24 @@ class Smoke:
             "host_mem_available_first_kib": available[0],
             "host_mem_available_last_kib": available[-1],
             "host_mem_available_min_kib": min(available),
+            "host_mem_total_minus_free_peak_kib": max(
+                whole - free
+                for whole, free in zip(total, series("host_mem_free_kib"))
+            ),
             "host_cached_peak_kib": max(series("host_cached_kib")),
+            "qemu_count_peak": max(series("qemu_count")),
             "qemu_rss_peak_kib": max(series("qemu_rss_kib")),
             "qemu_pss_peak_kib": max(series("qemu_pss_kib")),
+            "qemu_ram_rss_peak_kib": max(series("qemu_ram_rss_kib")),
+            "qemu_ram_pss_peak_kib": max(series("qemu_ram_pss_kib")),
+            "qemu_ram_private_peak_kib": max(series("qemu_ram_private_kib")),
+            "qemu_ram_shared_peak_kib": max(series("qemu_ram_shared_kib")),
+            "qemu_pmem_lower_rss_peak_kib": max(series("qemu_pmem_lower_rss_kib")),
+            "qemu_pmem_lower_pss_peak_kib": max(series("qemu_pmem_lower_pss_kib")),
+            "qemu_pmem_upper_rss_peak_kib": max(series("qemu_pmem_upper_rss_kib")),
+            "qemu_pmem_upper_pss_peak_kib": max(series("qemu_pmem_upper_pss_kib")),
+            "qemu_pmem_pss_peak_kib": max(series("qemu_pmem_pss_kib")),
+            "qemu_other_pss_peak_kib": max(series("qemu_other_pss_kib")),
             "fincore_first_bytes": lower[0],
             "fincore_last_bytes": lower[-1],
             "fincore_peak_bytes": max(lower),
@@ -1065,6 +1150,11 @@ class Smoke:
             for row in rows
             if int(row["qemu_count"]) > 0
         ]
+        per_vm_ram_pss = [
+            int(row["qemu_ram_pss_kib"]) / int(row["qemu_count"])
+            for row in rows
+            if int(row["qemu_count"]) > 0
+        ]
         lower_column = (
             "pmem_lower_fincore_bytes"
             if self.mode == "pmem"
@@ -1076,10 +1166,27 @@ class Smoke:
                 int(row["host_mem_total_kib"]) - int(row["host_mem_available_kib"])
                 for row in rows
             ),
+            "host_mem_total_minus_free_peak_kib": max(
+                int(row["host_mem_total_kib"]) - int(row["host_mem_free_kib"])
+                for row in rows
+            ),
             "qemu_count_peak": peak("qemu_count"),
             "qemu_rss_peak_kib": peak("qemu_rss_kib"),
             "qemu_pss_peak_kib": peak("qemu_pss_kib"),
             "qemu_pss_per_vm_peak_kib": max(per_vm_pss) if per_vm_pss else None,
+            "qemu_ram_rss_peak_kib": peak("qemu_ram_rss_kib"),
+            "qemu_ram_pss_peak_kib": peak("qemu_ram_pss_kib"),
+            "qemu_ram_pss_per_vm_peak_kib": (
+                max(per_vm_ram_pss) if per_vm_ram_pss else None
+            ),
+            "qemu_ram_private_peak_kib": peak("qemu_ram_private_kib"),
+            "qemu_ram_shared_peak_kib": peak("qemu_ram_shared_kib"),
+            "qemu_pmem_lower_rss_peak_kib": peak("qemu_pmem_lower_rss_kib"),
+            "qemu_pmem_lower_pss_peak_kib": peak("qemu_pmem_lower_pss_kib"),
+            "qemu_pmem_upper_rss_peak_kib": peak("qemu_pmem_upper_rss_kib"),
+            "qemu_pmem_upper_pss_peak_kib": peak("qemu_pmem_upper_pss_kib"),
+            "qemu_pmem_pss_peak_kib": peak("qemu_pmem_pss_kib"),
+            "qemu_other_pss_peak_kib": peak("qemu_other_pss_kib"),
             "rootfs_lower_fincore_peak_bytes": peak(lower_column),
             "pmem_lower_fincore_peak_bytes": peak("pmem_lower_fincore_bytes"),
             "pmem_upper_fincore_peak_bytes": peak("pmem_upper_fincore_bytes"),
@@ -1303,9 +1410,14 @@ class Smoke:
                 lines.append(
                     f"- ratio={batch['ratio']} repeat={batch['repeat']} "
                     f"concurrency={batch['concurrency']} running_peak={batch['running_peak']}："
-                    f"QEMU PSS 峰值 {kib_mib(memory.get('qemu_pss_peak_kib'))} MiB，"
-                    f"每 VM PSS 峰值 {kib_mib(memory.get('qemu_pss_per_vm_peak_kib'))} MiB，"
-                    f"{self.mode} lower 峰值 {bytes_mib(memory.get('rootfs_lower_fincore_peak_bytes'))} MiB"
+                    f"QEMU 总 PSS 峰值 {kib_mib(memory.get('qemu_pss_peak_kib'))} MiB；"
+                    f"RAM PSS {kib_mib(memory.get('qemu_ram_pss_peak_kib'))} MiB"
+                    f"（private {kib_mib(memory.get('qemu_ram_private_peak_kib'))} / "
+                    f"shared RSS {kib_mib(memory.get('qemu_ram_shared_peak_kib'))}）；"
+                    f"pmem host PSS {kib_mib(memory.get('qemu_pmem_pss_peak_kib'))} MiB；"
+                    f"其他 PSS {kib_mib(memory.get('qemu_other_pss_peak_kib'))} MiB；"
+                    f"每 VM RAM PSS 峰值 {kib_mib(memory.get('qemu_ram_pss_per_vm_peak_kib'))} MiB；"
+                    f"{self.mode} lower fincore 峰值 {bytes_mib(memory.get('rootfs_lower_fincore_peak_bytes'))} MiB"
                 )
             lines.append("")
 
@@ -1322,8 +1434,11 @@ class Smoke:
                 savings = batch["savings"]
                 lines.append(
                     f"- 并发 {batch['concurrency']}：host used 节省 "
-                    f"{kib_mib(savings.get('host_mem_used_peak_kib'))} MiB，"
-                    f"QEMU PSS 节省 {kib_mib(savings.get('qemu_pss_peak_kib'))} MiB"
+                    f"{kib_mib(savings.get('host_mem_used_peak_kib'))} MiB；"
+                    f"RAM PSS 节省 {kib_mib(savings.get('qemu_ram_pss_peak_kib'))} MiB；"
+                    f"pmem host PSS 节省 {kib_mib(savings.get('qemu_pmem_pss_peak_kib'))} MiB；"
+                    f"其他 QEMU PSS 节省 {kib_mib(savings.get('qemu_other_pss_peak_kib'))} MiB；"
+                    f"QEMU 总 PSS 节省 {kib_mib(savings.get('qemu_pss_peak_kib'))} MiB"
                 )
             lines.append("")
 
@@ -1351,7 +1466,16 @@ class Smoke:
                 ),
                 (
                     f"- QEMU：RSS 峰值 {kib_mib(host_metrics.get('qemu_rss_peak_kib'))}；"
-                    f"PSS 峰值 {kib_mib(host_metrics.get('qemu_pss_peak_kib'))}"
+                    f"总 PSS 峰值 {kib_mib(host_metrics.get('qemu_pss_peak_kib'))}；"
+                    f"RAM PSS {kib_mib(host_metrics.get('qemu_ram_pss_peak_kib'))}；"
+                    f"pmem host PSS {kib_mib(host_metrics.get('qemu_pmem_pss_peak_kib'))}；"
+                    f"其他 PSS {kib_mib(host_metrics.get('qemu_other_pss_peak_kib'))}"
+                ),
+                (
+                    f"- Guest RAM host 映射：private RSS 峰值 "
+                    f"{kib_mib(host_metrics.get('qemu_ram_private_peak_kib'))}；shared RSS 峰值 "
+                    f"{kib_mib(host_metrics.get('qemu_ram_shared_peak_kib'))}；"
+                    "共享页的实际物理内存分摊以 RAM PSS 为准"
                 ),
                 (
                     f"- {self.mode} lower fincore 峰值：{bytes_mib(host_metrics.get('fincore_peak_bytes'))}；"
@@ -1494,13 +1618,28 @@ class Smoke:
                 f"{len(documents) - guest_metrics['tasks_with_periodic_samples']} task(s); "
                 f"error={guest_metrics.get('periodic_error')}"
             )
-        if not self.host_summary(host_path)["samples"]:
+        host_metrics = self.host_summary(host_path)
+        if not host_metrics["samples"]:
             raise StageError(
                 "execution succeeded but no host memory samples were collected"
             )
+        required_peaks = {
+            "pmem": (
+                "qemu_ram_pss_peak_kib",
+                "qemu_pmem_lower_rss_peak_kib",
+                "qemu_pmem_upper_rss_peak_kib",
+            ),
+            "ublk": ("qemu_ram_pss_peak_kib",),
+        }[self.mode]
+        missing_peaks = [name for name in required_peaks if not host_metrics.get(name)]
+        if missing_peaks:
+            raise StageError(
+                "execution succeeded but QEMU VMA memory samples are missing: "
+                + ", ".join(missing_peaks)
+            )
         pagecache_metrics = self.pagecache_summary(pagecache_path)
         required = {
-            "pmem": {"pmem_lower", "pmem_upper", "ublk_memory_base", "ublk_memory_cow"},
+            "pmem": {"pmem_lower", "pmem_upper", "ublk_memory_base"},
             "ublk": {"ublk_rootfs", "ublk_upper", "ublk_memory_base"},
         }[self.mode]
         missing = sorted(required - pagecache_metrics.keys())
@@ -1634,6 +1773,11 @@ class Smoke:
             savings = {}
             metrics = (
                 ("host_mem_used_peak_kib", "memory", "host_mem_used_peak_kib"),
+                (
+                    "host_mem_total_minus_free_peak_kib",
+                    "memory",
+                    "host_mem_total_minus_free_peak_kib",
+                ),
                 ("qemu_rss_peak_kib", "memory", "qemu_rss_peak_kib"),
                 ("qemu_pss_peak_kib", "memory", "qemu_pss_peak_kib"),
                 (
@@ -1641,6 +1785,45 @@ class Smoke:
                     "memory",
                     "qemu_pss_per_vm_peak_kib",
                 ),
+                ("qemu_ram_rss_peak_kib", "memory", "qemu_ram_rss_peak_kib"),
+                ("qemu_ram_pss_peak_kib", "memory", "qemu_ram_pss_peak_kib"),
+                (
+                    "qemu_ram_pss_per_vm_peak_kib",
+                    "memory",
+                    "qemu_ram_pss_per_vm_peak_kib",
+                ),
+                (
+                    "qemu_ram_private_peak_kib",
+                    "memory",
+                    "qemu_ram_private_peak_kib",
+                ),
+                (
+                    "qemu_ram_shared_peak_kib",
+                    "memory",
+                    "qemu_ram_shared_peak_kib",
+                ),
+                (
+                    "qemu_pmem_lower_rss_peak_kib",
+                    "memory",
+                    "qemu_pmem_lower_rss_peak_kib",
+                ),
+                (
+                    "qemu_pmem_lower_pss_peak_kib",
+                    "memory",
+                    "qemu_pmem_lower_pss_peak_kib",
+                ),
+                (
+                    "qemu_pmem_upper_rss_peak_kib",
+                    "memory",
+                    "qemu_pmem_upper_rss_peak_kib",
+                ),
+                (
+                    "qemu_pmem_upper_pss_peak_kib",
+                    "memory",
+                    "qemu_pmem_upper_pss_peak_kib",
+                ),
+                ("qemu_pmem_pss_peak_kib", "memory", "qemu_pmem_pss_peak_kib"),
+                ("qemu_other_pss_peak_kib", "memory", "qemu_other_pss_peak_kib"),
                 (
                     "guest_mem_used_peak_bytes",
                     "guest_metrics",
@@ -1724,35 +1907,49 @@ class Smoke:
         def percent(value: float | None) -> str:
             return "n/a" if value is None else f"{value:.1f}%"
 
+        def saving_cell(savings: dict, name: str) -> str:
+            return (
+                f"{kib_mib(savings.get(name))} "
+                f"({percent(savings.get(f'{name}_percent'))})"
+            )
+
         lines = [
             "# virtio-pmem 多沙箱内存 A/B",
             "",
             f"- ublk 基线：`{ublk_dir}`",
             f"- pmem 实验组：`{pmem_dir}`",
             "- 节省 = ublk − pmem；正数表示 pmem 占用更少，负数表示 pmem 占用更多。",
-            "- 以下为各批采样窗口内的峰值差；host used 是整机体积，QEMU PSS 是本次服务下各 VM 的分摊总量。",
+            "- 以下为各批采样窗口内的独立峰值差；各列可能来自不同采样时刻，不能把不同列直接相加。",
+            "- RAM PSS 是 guest RAM VMA 在 host 上的实际物理页分摊；pmem host PSS 是 lower+upper VMA 的分摊。",
+            "- host used = MemTotal - MemAvailable；它把大部分可回收 page cache 视为可用，不等于全部驻留物理页。",
             "",
-            "| ratio/repeat | 并发 | ublk host MiB | pmem host MiB | host 节省 MiB (%) | ublk QEMU PSS MiB | pmem QEMU PSS MiB | PSS 节省 MiB (%) |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| ratio/repeat | 并发 | RAM PSS 节省 MiB (%) | pmem lower PSS 节省 MiB (%) | pmem upper PSS 节省 MiB (%) | pmem host PSS 节省 MiB (%) | 其他 PSS 节省 MiB (%) | QEMU 总 PSS 节省 MiB (%) | host used 节省 MiB (%) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for batch in self.comparison["batches"]:
             savings = batch["savings"]
+            cells = [
+                saving_cell(savings, name)
+                for name in (
+                    "qemu_ram_pss_peak_kib",
+                    "qemu_pmem_lower_pss_peak_kib",
+                    "qemu_pmem_upper_pss_peak_kib",
+                    "qemu_pmem_pss_peak_kib",
+                    "qemu_other_pss_peak_kib",
+                    "qemu_pss_peak_kib",
+                    "host_mem_used_peak_kib",
+                )
+            ]
             lines.append(
                 f"| {batch['ratio']}/{batch['repeat']} | {batch['concurrency']} | "
-                f"{kib_mib(batch['ublk']['memory'].get('host_mem_used_peak_kib'))} | "
-                f"{kib_mib(batch['pmem']['memory'].get('host_mem_used_peak_kib'))} | "
-                f"{kib_mib(savings.get('host_mem_used_peak_kib'))} "
-                f"({percent(savings.get('host_mem_used_peak_kib_percent'))}) | "
-                f"{kib_mib(batch['ublk']['memory'].get('qemu_pss_peak_kib'))} | "
-                f"{kib_mib(batch['pmem']['memory'].get('qemu_pss_peak_kib'))} | "
-                f"{kib_mib(savings.get('qemu_pss_peak_kib'))} "
-                f"({percent(savings.get('qemu_pss_peak_kib_percent'))}) |"
+                + " | ".join(cells)
+                + " |"
             )
         lines.extend(
             [
                 "",
-                "每 VM PSS、QEMU RSS、guest mem_used/mem_cache 的对应差值见 comparison.json。",
-                "各组完整的 lower/upper、memory.raw/memory-cow.raw fincore 见各自 pagecache CSV。",
+                "各组绝对值、每 VM RAM/总 PSS、RAM private/shared、QEMU RSS、guest mem_used/mem_cache 及 MemTotal-MemFree 差值见 comparison.json。",
+                "各组完整的 lower/upper、memory.raw fincore 见各自 pagecache CSV；块设备 page cache 以 QEMU RAM VMA 的 smaps 为准。",
                 "TCG 可做内存结构对照；耗时与性能结论必须在 KVM 上复测。",
             ]
         )

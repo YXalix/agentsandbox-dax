@@ -51,7 +51,7 @@ impl Mode {
     }
 
     pub fn uses_private_memory(self) -> bool {
-        matches!(self, Self::Ublk)
+        matches!(self, Self::Ublk | Self::Pmem)
     }
 
     pub fn name(self) -> &'static str {
@@ -635,6 +635,14 @@ mod tests {
     }
 
     #[test]
+    fn uses_private_memory_without_vhost_user() {
+        assert!(Mode::Ublk.uses_private_memory());
+        assert!(Mode::Pmem.uses_private_memory());
+        assert!(!Mode::Dax.uses_private_memory());
+        assert!(!Mode::Nodax.uses_private_memory());
+    }
+
+    #[test]
     fn builds_expected_dax_command_line() {
         let args = qemu_args(
             &config(),
@@ -733,7 +741,7 @@ mod tests {
             // The virtio-pmem device needs slots to attach.
             "128M,slots=4,maxmem=131M".into(),
             "-object".into(),
-            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=on,readonly=off,rom=off,discard-data=off".into(),
+            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=off,readonly=on,rom=off,discard-data=off".into(),
             "-machine".into(),
             "memory-backend=mem".into(),
             // The shared lower: every sandbox of the template maps the same
@@ -805,7 +813,7 @@ mod tests {
             "-m".into(),
             "128M,slots=4,maxmem=20611M".into(),
             "-object".into(),
-            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=on,readonly=off,rom=off,discard-data=off".into(),
+            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=off,readonly=on,rom=off,discard-data=off".into(),
             "-machine".into(),
             "memory-backend=mem".into(),
             "-object".into(),

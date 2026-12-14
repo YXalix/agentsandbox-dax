@@ -10,7 +10,8 @@ pages behind those reads are one physical copy shared by both QEMUs:
   - ``/proc/<pid>/pagemap`` of both QEMU processes over the pmem backend
     VMA: the pages the guests read resolve to the same PFNs;
   - guest ``Cached`` before/after the reads: FS-DAX does not fill a guest
-    page cache of its own.
+    page cache of its own;
+  - both QEMUs use ``MAP_PRIVATE`` on the same buffered-loop RAM device.
 
 Usage:
   ASDAX_API_URL=http://127.0.0.1:8931 \\
@@ -79,6 +80,22 @@ def qemu_pids(image: Path) -> list[int]:
         if b"qemu-system-aarch64" in cmdline and needle in cmdline:
             pids.append(int(entry.name))
     return sorted(pids)
+
+
+def ram_backend(pid: int) -> tuple[str, dict[str, str]]:
+    """Return QEMU's guest-RAM backend path and memory-backend options."""
+    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    for argument in cmdline.split(b"\0"):
+        if not argument.startswith(b"memory-backend-file,"):
+            continue
+        options = {}
+        for item in os.fsdecode(argument).split(",")[1:]:
+            if "=" in item:
+                key, value = item.split("=", 1)
+                options[key] = value
+        if options.get("id") == "mem":
+            return options["mem-path"], options
+    raise AssertionError(f"QEMU {pid} has no guest-RAM backend")
 
 
 def pmem_pfns(pid: int, image: Path) -> Counter:
@@ -168,6 +185,13 @@ def main() -> None:
         pids = qemu_pids(image)
         print(f"qemu pids mapping the image: {pids}")
         assert len(pids) >= 2, f"expected two sandbox QEMUs, found {pids}"
+        ram_backends = [ram_backend(pid) for pid in pids[:2]]
+        ram_paths = {path for path, _ in ram_backends}
+        private_ram = all(
+            options.get("share") == "off" and options.get("readonly") == "on"
+            for _, options in ram_backends
+        )
+        print(f"guest RAM backends: {ram_backends}")
         pfns_a = pmem_pfns(pids[0], image)
         pfns_b = pmem_pfns(pids[1], image)
         shared = sum((pfns_a & pfns_b).values())
@@ -188,6 +212,9 @@ def main() -> None:
 
         mib = 2**20
         checks = {
+            "guest RAM maps one shared loop privately": len(ram_paths) == 1
+            and next(iter(ram_paths)).startswith("/dev/ublkb")
+            and private_ram,
             "guests read the same bytes": bytes_a == bytes_b and bytes_a > 16 * mib,
             "identical md5 across guests": hashes_a == hashes_b and len(hashes_a) >= 4,
             # A per-guest page-cache copy would move Cached by ~the read size;

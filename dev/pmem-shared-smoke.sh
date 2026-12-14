@@ -3,7 +3,7 @@
 # read-only lower pages: build an EROFS template with seeded data files,
 # run a serve on a dedicated port, boot two sandboxes from it, and let
 # dev/pmem-shared-smoke.py prove the host-side sharing (fincore, pagemap,
-# flat guest page cache).
+# flat guest page cache) and the shared-loop MAP_PRIVATE guest RAM backend.
 #
 #   dev/pmem-shared-smoke.sh [template name, default pmem-shared]
 #
