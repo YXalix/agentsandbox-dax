@@ -45,7 +45,7 @@
 
 - Linux aarch64，root 权限。
 - 支持 edition 2024 的 Rust 工具链和 Cargo。
-- 宿主机加载 `ublk_drv`，支持 ext4 挂载，并安装系统 `ublk` 工具，默认路径为 `/usr/local/sbin/ublk`。
+- 宿主机加载 `ublk_drv` 并支持 ext4 挂载。asdax 使用仓库内置的集中式 `asdax-ublk-daemon` 管理 loop/COW 设备，不再依赖每设备一个外部 ublksrv daemon。
 - 模板构建需要系统 `mke2fs`、`du`、`tar`、`gzip` 与 `zstd`，以及仓库内的 `build/bin/mkfs.erofs`（`make erofs`）和 `build/bin/regctl`（`make regctl`）；构建 QEMU、内核和 initramfs 需要相应的基础编译工具。
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
 - 使用 `--image` 构建模板不需要 Docker：`regctl` 直接从 registry 拉取 OCI blob（认证沿用 docker 的凭据配置）；使用 `--rootfs` 时不需要网络。
@@ -62,7 +62,7 @@ make release
 
 ```text
 target/release/asdax
-build/bin/asdax-ublk-cow
+build/bin/asdax-ublk-daemon
 build/bin/qemu-system-aarch64
 build/bin/virtiofsd
 build/bin/envd

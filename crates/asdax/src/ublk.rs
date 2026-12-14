@@ -7,33 +7,79 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use asdax_ublk::UblkDaemonClient;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::config::Config;
 use crate::util;
 
 const UBLK_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+pub use asdax_ublk::LoopDeviceInfo;
+
+pub struct Daemon {
+    child: Option<Child>,
+    client: UblkDaemonClient,
+}
+
+impl Daemon {
+    pub async fn start(cfg: &Config) -> Result<Self> {
+        std::fs::create_dir_all(&cfg.state_dir)?;
+        let client = client(cfg);
+        if client.ping().await.is_ok() {
+            return Ok(Self {
+                child: None,
+                client,
+            });
+        }
+
+        let socket = cfg.ublk_daemon_socket();
+        let _ = std::fs::remove_file(&socket);
+        let log = cfg.state_dir.join("ublk-daemon.log");
+        let mut command = Command::new(&cfg.ublk_daemon);
+        command.arg("--socket-path").arg(&socket);
+        let mut child = util::spawn_without_pdeathsig(command, &log)?;
+        let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+        loop {
+            if client.ping().await.is_ok() {
+                return Ok(Self {
+                    child: Some(child),
+                    client,
+                });
+            }
+            if let Some(status) = child.try_wait()? {
+                bail!("ublk daemon exited with {status}; see {}", log.display());
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill().await;
+                bail!("ublk daemon did not become ready; see {}", log.display());
+            }
+            sleep(DAEMON_RETRY_INTERVAL).await;
+        }
+    }
+
+    pub async fn shutdown(mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        let _ = self.client.shutdown().await;
+        if !util::wait_exit(child, DAEMON_STOP_TIMEOUT).await {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+fn client(cfg: &Config) -> UblkDaemonClient {
+    UblkDaemonClient::new(cfg.ublk_daemon_socket())
+}
 
 pub struct Device {
     pub id: u32,
-    child: Option<Child>,
-    program: PathBuf,
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        if Path::new(&format!("/sys/block/ublkb{}", self.id)).exists() {
-            let _ = std::process::Command::new(&self.program)
-                .args(["del", "-n"])
-                .arg(self.id.to_string())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        }
-    }
 }
 
 impl Device {
@@ -41,14 +87,8 @@ impl Device {
         device_path(self.id)
     }
 
-    pub async fn remove(mut self, cfg: &Config) -> Result<()> {
-        delete(cfg, self.id).await?;
-        if let Some(child) = self.child.as_mut()
-            && !util::wait_exit(child, Duration::from_secs(10)).await
-        {
-            let _ = child.kill().await;
-        }
-        Ok(())
+    pub async fn remove(self, cfg: &Config) -> Result<()> {
+        delete(cfg, self.id).await
     }
 }
 
@@ -132,7 +172,7 @@ impl DevicePool {
         let id = match entries.get_mut(&key) {
             Some(entry) => entry.acquire(),
             None => {
-                let device = add_loop_with_io(cfg, &key.backing, direct_io).await?;
+                let device = add_loop_with_io(cfg, &key.backing, direct_io, true).await?;
                 let mut entry = PoolEntry::new(device);
                 let id = entry.acquire();
                 entries.insert(key.clone(), entry);
@@ -170,45 +210,27 @@ pub fn device_path(id: u32) -> PathBuf {
 }
 
 pub async fn add_loop(cfg: &Config, backing: &Path) -> Result<Device> {
-    add_loop_with_io(cfg, backing, true).await
+    add_loop_with_io(cfg, backing, true, true).await
 }
 
-async fn add_loop_with_io(cfg: &Config, backing: &Path, direct_io: bool) -> Result<Device> {
-    let mut command = Command::new(&cfg.ublk);
-    command
-        .arg("add")
-        .arg("-t")
-        .arg("loop")
-        .arg("-f")
-        .arg(backing);
-    if !direct_io {
-        command.arg("--buffered_io");
-    }
-    let output = command
-        .output()
-        .await
-        .with_context(|| format!("run {} add -t loop", cfg.ublk.display()))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "ublk add -t loop {} failed: {}",
-        backing.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    let text = String::from_utf8_lossy(&output.stdout);
-    let id = parse_device_id(&text)?;
+async fn add_loop_with_io(
+    cfg: &Config,
+    backing: &Path,
+    direct_io: bool,
+    read_only: bool,
+) -> Result<Device> {
+    let (id, _) = client(cfg)
+        .create_loop(backing, direct_io, read_only)
+        .await?;
     wait_device(id).await?;
-    Ok(Device {
-        id,
-        child: None,
-        program: cfg.ublk.clone(),
-    })
+    Ok(Device { id })
 }
 
 pub async fn create_upper(cfg: &Config, dir: &Path, size: u64) -> Result<(PathBuf, Device)> {
     let backing = dir.join("upper.ext4");
     std::fs::File::create(&backing)?.set_len(size)?;
     make_ext4(&backing, None).await?;
-    let device = add_loop(cfg, &backing).await?;
+    let device = add_loop_with_io(cfg, &backing, true, false).await?;
     std::fs::write(dir.join("upper-ublk.id"), format!("{}\n", device.id))?;
     Ok((device.path(), device))
 }
@@ -267,90 +289,25 @@ pub async fn make_ext4(backing: &Path, rootfs: Option<&Path>) -> Result<()> {
 }
 
 pub async fn add_cow(cfg: &Config, dir: &Path, origin: &Path, cow: &Path) -> Result<Device> {
-    let id_file = dir.join("memory-ublk.id");
-    let _ = std::fs::remove_file(&id_file);
-    let mut command = Command::new(&cfg.ublk_cow);
-    command
-        .arg("--origin")
-        .arg(origin)
-        .arg("--cow")
-        .arg(cow)
-        .arg("--id-file")
-        .arg(&id_file);
-    let mut child = util::spawn(command, &dir.join("memory-ublk.log"))?;
-    if let Err(error) = util::wait_file(&id_file, &mut child, "ublk COW device").await {
-        let _ = child.kill().await;
-        return Err(error);
-    }
-    let id = std::fs::read_to_string(&id_file)?
-        .trim()
-        .parse::<u32>()
-        .context("parse ublk COW device id")?;
+    let (id, _) = client(cfg).create_cow(origin, cow).await?;
     wait_device(id).await?;
-    Ok(Device {
-        id,
-        child: Some(child),
-        program: cfg.ublk.clone(),
-    })
+    std::fs::write(dir.join("memory-ublk.id"), format!("{id}\n"))?;
+    Ok(Device { id })
 }
 
 pub async fn delete(cfg: &Config, id: u32) -> Result<()> {
     if !Path::new(&format!("/sys/block/ublkb{id}")).exists() {
         return Ok(());
     }
-    util::run_with_timeout(
-        &cfg.ublk,
-        &[
-            std::ffi::OsStr::new("del"),
-            std::ffi::OsStr::new("-n"),
-            std::ffi::OsStr::new(&id.to_string()),
-        ],
-        UBLK_COMMAND_TIMEOUT,
-    )
-    .await
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoopDeviceInfo {
-    pub id: u32,
-    pub backing: PathBuf,
-    pub direct_io: bool,
+    timeout(UBLK_COMMAND_TIMEOUT, client(cfg).delete(id))
+        .await
+        .map_err(|_| anyhow::anyhow!("deleting ublk device {id} timed out"))?
 }
 
 pub async fn loop_devices(cfg: &Config) -> Result<Vec<LoopDeviceInfo>> {
-    let output =
-        util::output_with_timeout(Command::new(&cfg.ublk).arg("list"), UBLK_COMMAND_TIMEOUT)
-            .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "ublk list failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    parse_loop_devices(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn parse_loop_devices(output: &str) -> Result<Vec<LoopDeviceInfo>> {
-    let mut devices = Vec::new();
-    let mut id = None;
-    for line in output.lines() {
-        if line.starts_with("dev id ") {
-            id = Some(parse_device_id(line)?);
-        } else if let Some(target) = line.trim().strip_prefix("target ")
-            && let Some(id) = id.take()
-        {
-            let target: serde_json::Value = serde_json::from_str(target)
-                .with_context(|| format!("parse ublk loop target for device {id}"))?;
-            let Some(backing) = target.get("backing_file").and_then(|value| value.as_str()) else {
-                continue;
-            };
-            devices.push(LoopDeviceInfo {
-                id,
-                backing: PathBuf::from(backing),
-                direct_io: target.get("direct_io").and_then(|value| value.as_u64()) == Some(1),
-            });
-        }
-    }
-    Ok(devices)
+    timeout(UBLK_COMMAND_TIMEOUT, client(cfg).list())
+        .await
+        .map_err(|_| anyhow::anyhow!("listing ublk devices timed out"))?
 }
 
 async fn wait_device(id: u32) -> Result<()> {
@@ -364,62 +321,17 @@ async fn wait_device(id: u32) -> Result<()> {
     bail!("timed out waiting for {}", path.display())
 }
 
-fn parse_device_id(output: &str) -> Result<u32> {
-    let first = output.lines().next().context("empty ublk add output")?;
-    let id = first
-        .strip_prefix("dev id ")
-        .and_then(|rest| rest.split(':').next())
-        .context("unrecognized ublk add output")?;
-    Ok(id.parse()?)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use super::{Device, LoopDeviceInfo, PoolEntry, parse_device_id, parse_loop_devices};
-
-    #[test]
-    fn parses_loop_add_output() {
-        assert_eq!(parse_device_id("dev id 42: nr_hw_queues 1\n").unwrap(), 42);
-        assert!(parse_device_id("ublk failed").is_err());
-    }
+    use super::{Device, PoolEntry};
 
     #[test]
     fn shared_entry_deletes_only_after_the_last_release() {
-        let device = Device {
-            id: u32::MAX,
-            child: None,
-            program: PathBuf::from("ublk"),
-        };
+        let device = Device { id: u32::MAX };
         let mut entry = PoolEntry::new(device);
         assert_eq!(entry.acquire(), u32::MAX);
         assert_eq!(entry.acquire(), u32::MAX);
         assert!(!entry.release());
         assert!(entry.release());
-    }
-
-    #[test]
-    fn parses_loop_list_targets() {
-        let output = r#"dev id 3: nr_hw_queues 1 queue_depth 128
-	target {"backing_file":"/state/base/rootfs.ext4","dev_size":1024,"direct_io":1,"name":"loop","type":0}
-dev id 7: nr_hw_queues 1 queue_depth 128
-	target {"backing_file":"/state/base/memory.raw","dev_size":4096,"direct_io":0,"name":"loop","type":0}
-"#;
-        assert_eq!(
-            parse_loop_devices(output).unwrap(),
-            vec![
-                LoopDeviceInfo {
-                    id: 3,
-                    backing: PathBuf::from("/state/base/rootfs.ext4"),
-                    direct_io: true,
-                },
-                LoopDeviceInfo {
-                    id: 7,
-                    backing: PathBuf::from("/state/base/memory.raw"),
-                    direct_io: false,
-                },
-            ]
-        );
     }
 }

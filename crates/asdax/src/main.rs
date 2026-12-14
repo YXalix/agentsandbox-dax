@@ -1,5 +1,5 @@
-//! asdax: QEMU microVM sandboxes with ublk COW memory and ext4/overlayfs
-//! root filesystems served by either virtiofs DAX or direct-I/O ublk.
+//! asdax: QEMU microVM sandboxes with centrally managed ublk memory and
+//! ext4/overlayfs root filesystems served by virtiofs DAX, ublk or virtio-pmem.
 
 mod api;
 mod client;
@@ -94,15 +94,28 @@ async fn run() -> anyhow::Result<()> {
     match cli.command {
         Command::Serve { listen, port_range } => {
             cfg.ports = config::parse_port_range(&port_range)?;
-            api::serve(cfg, listen).await
+            cfg.check()?;
+            let daemon = ublk::Daemon::start(&cfg).await?;
+            let result = api::serve(cfg, listen).await;
+            daemon.shutdown().await;
+            result
         }
         Command::Template { command } => match command {
             TemplateCommand::Build(args) => {
                 cfg.check()?;
-                template::build(&cfg, &args).await
+                let daemon = ublk::Daemon::start(&cfg).await?;
+                let result = template::build(&cfg, &args).await;
+                daemon.shutdown().await;
+                result
             }
             TemplateCommand::List => template::list(&cfg),
-            TemplateCommand::Delete(args) => template::delete(&cfg, &args.names).await,
+            TemplateCommand::Delete(args) => {
+                cfg.check()?;
+                let daemon = ublk::Daemon::start(&cfg).await?;
+                let result = template::delete(&cfg, &args.names).await;
+                daemon.shutdown().await;
+                result
+            }
         },
         Command::Sandbox { command } => client::run(&cli.api_url, command).await,
     }

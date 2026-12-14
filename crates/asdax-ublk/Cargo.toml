@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [[bin]]
-name = "asdax-ublk-cow"
+name = "asdax-ublk-daemon"
 path = "src/main.rs"
 
 [dependencies]
@@ -16,6 +16,9 @@ dashmap = "6"
 futures-util = "0.3"
 io-uring = "0.7.9"
 libc = "0.2"
+nix = { version = "0.30.1", features = ["process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 storage-util = { path = "../storage-util", features = ["io-uring"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

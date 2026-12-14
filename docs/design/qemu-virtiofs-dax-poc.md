@@ -36,15 +36,15 @@ ublk:         /dev/vda ext4 lower + /dev/vdb ext4 upper
 
 纯 ublk 模板只保存 `memory.raw`。server 在第一台沙箱启动时为它创建共享 buffered loop ublk，并按 backing 文件与 I/O 模式复用设备。每个沙箱 QEMU 使用 `readonly=on,share=off,rom=off` 映射同一个 `/dev/ublkbN`：读取命中块设备 page cache，写入由内核转成该 VM 的匿名私有页，不再创建 `memory-cow.raw` 或沙箱私有内存设备。最后一台沙箱退出后共享设备由池回收。
 
-virtiofsd 的 vhost-user DMA 要求共享 guest RAM，不能使用 `MAP_PRIVATE`。因此 dax/nodax 每沙箱创建稀疏的 `memory-cow.raw`，通过 `asdax-ublk-cow` 暴露为 ublk。origin 和 cow 都以 `O_DIRECT` 打开，QEMU 使用 `share=on` 映射。写入只进入自己的 cow 文件，销毁后 cow 和设备一起删除。
+virtiofsd 的 vhost-user DMA 要求共享 guest RAM，不能使用 `MAP_PRIVATE`。因此 dax/nodax 每沙箱创建稀疏的 `memory-cow.raw`，由集中式 `asdax-ublk-daemon` 暴露为 ublk。origin 和 cow 都以 `O_DIRECT` 打开，QEMU 使用 `share=on` 映射。写入只进入自己的 cow 文件，销毁后 cow 和设备一起删除。
 
 两种沙箱恢复都设置 `x-ignore-shared`，因此不重复接收整份 RAM。
 
-COW target 复用 AgentENV 的 ublk 控制、队列、io_uring 和 buffer 实现，raw COW 算法来自同项目历史 `BasicCowTarget`，位于 `crates/asdax-ublk`。所需实现已内置于 `crates/storage-util` 和 `crates/uvm-ublk`，来源为 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`；ublk crate 只保留 COW 所需核心模块，不引入 OverlayBD，构建不依赖其他 checkout。
+COW target 复用 AgentENV 的 ublk 控制、队列、io_uring 和 buffer 实现，raw COW 算法来自同项目历史 `BasicCowTarget`，位于 `crates/asdax-ublk`。所需实现已内置于 `crates/storage-util` 和 `crates/uvm-ublk`，来源为 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`；ublk crate 保留 COW、LoopTarget 和集中 daemon 所需核心模块，不引入 OverlayBD，构建不依赖其他 checkout。
 
 ## 3. direct-I/O 边界
 
-- ext4 的纯 ublk lower、每沙箱 ext4 upper：系统 `ublk loop`，target 默认 direct-I/O。
+- ext4 的纯 ublk lower、每沙箱 ext4 upper：集中 daemon 的 LoopTarget，默认 direct-I/O。
 - 纯 ublk 的共享内存设备使用 buffered I/O，以块设备 page cache 服务所有私有映射。
 - dax/nodax 的内存 origin 和 cow：`BasicCowTarget` 强制 `O_DIRECT`。
 - QEMU virtio-blk：`cache=none`。
@@ -65,7 +65,7 @@ build/state/templates/<name>/
 
 build/state/sandboxes/<id>/
   memory-cow.raw        dax/nodax 稀疏的私有内存 upper；ublk 不创建
-  memory-ublk.id/.log/.pid
+  memory-ublk.id
   upper.ext4            私有可写文件系统
   upper-ublk.id
   console.log qemu.log vfsd.log
@@ -74,7 +74,7 @@ build/state/sandboxes/<id>/
 
 socket 使用 `/tmp/asdax` 下的短路径，避免长 checkout 触发 `SUN_LEN`；可用 `ASDAX_RUNTIME_DIR` 覆盖。运行目录随 VM 销毁删除，服务重启时按 `runtime` 链接清理遗留目录。
 
-纯 ublk 的共享 ext4/内存设备由 server 池在最后一个引用退出时释放，virtiofs 的模板 ext4 挂载在模板重建时释放。沙箱 QEMU、virtiofsd、内存 COW（如有）和 upper 设备按逆序销毁；服务重启会按沙箱目录中的设备 ID 清理遗留对象，并按模板 backing 路径清理共享池遗留的 loop 设备。
+纯 ublk 的共享 ext4/内存设备由 server 池在最后一个引用退出时释放，virtiofs 的模板 ext4 挂载在模板重建时释放。所有 loop/COW 设备由单个 `asdax-ublk-daemon` 按 STOP_DEV、等待 queue worker、关闭 ublkc/ring、DEL_DEV 的顺序销毁；服务重启会按沙箱目录中的设备 ID 清理遗留对象，并按模板 backing 路径清理共享池遗留的 loop 设备。
 
 旧的宿主机 overlayfs 模板与新 guest overlayfs 布局不兼容，需要用 `--force` 重建。
 
@@ -86,12 +86,12 @@ make artifacts
 
 相关目标：
 
-- `make ublk-cow`：构建 `build/bin/asdax-ublk-cow`。
+- `make ublk-daemon`：构建 `build/bin/asdax-ublk-daemon`。
 - `make erofs`：构建 `build/bin/mkfs.erofs`；`make regctl`：下载 pinned 的 `build/bin/regctl`（OCI registry 客户端，版本同 AgentENV setup 依赖清单）。
 - 模板 lower 有两种格式：`--lower ext4`（默认）用系统 `mke2fs -d` 生成稀疏镜像；`--lower erofs` 用 `mkfs.erofs` 生成只读镜像。guest 内核两者都支持（`CONFIG_EXT4_FS=y`、`CONFIG_EROFS_FS=y`，均含 xattr/ACL）。
 - guest 内核启用 `CONFIG_EXT4_FS=y` 和 xattr/ACL；guest 看到的是 virtio-blk，不需要在 guest 内启用 ublk。
 
-宿主机需要 `ublk_drv`、ext4 挂载能力、root 权限以及系统 `ublk` 工具（默认 `/usr/local/sbin/ublk`）。
+宿主机需要 `ublk_drv`、ext4 挂载能力和 root 权限。
 
 创建模板：
 

@@ -697,7 +697,7 @@ fn program(cmdline: &[u8]) -> String {
 
 /// Whether the process in `/proc/<pid>` names the template on its command
 /// line: a sandbox's QEMU opens the devices a ublk template shares, while its
-/// virtiofsd serves the ext4 lower and its memory COW helper reads
+/// virtiofsd serves the ext4 lower and the central ublk daemon reads
 /// `memory.raw`, both from the template directory.
 fn uses(cmdline: &[u8], proc: &Path, dir: &Path, devices: &[PathBuf]) -> bool {
     let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
@@ -884,7 +884,7 @@ mod tests {
         let here = Path::new("/proc/self");
         let no_devices = [];
 
-        // The virtiofsd serving the lower and the COW helper reading the memory.
+        // The virtiofsd serving the lower and the ublk daemon reading the memory.
         assert!(uses(
             &cmdline(&["virtiofsd", "--shared-dir", &path(&dir.join("lower"))]),
             here,
@@ -892,7 +892,7 @@ mod tests {
             &no_devices
         ));
         assert!(uses(
-            &cmdline(&["asdax-ublk-cow", "--origin", &path(&dir.join(MEMORY))]),
+            &cmdline(&["asdax-ublk-daemon", "--origin", &path(&dir.join(MEMORY))]),
             here,
             &dir,
             &no_devices
@@ -909,7 +909,7 @@ mod tests {
             &no_devices
         ));
         assert!(!uses(
-            &cmdline(&["asdax-ublk-cow", "--cow", &path(&dir.join(MEMORY))]),
+            &cmdline(&["asdax-ublk-daemon", "--cow", &path(&dir.join(MEMORY))]),
             here,
             &dir,
             &no_devices

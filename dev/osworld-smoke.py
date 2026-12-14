@@ -8,8 +8,8 @@ build/osworld-smoke/venv。必须在 agentsandbox-dax 仓库中运行本脚本�
 环境前提
 ========
 * Linux aarch64；check/build/mock/replay/bench/ab/all 需要 root（ublk、挂载、/proc）。
-* 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip、zstd 和
-  /usr/local/sbin/ublk；首次全量构建还需要内核/QEMU 的常规编译依赖。
+* 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip 和 zstd；
+  首次全量构建还需要内核/QEMU 的常规编译依赖。
 * 私有 registry 的凭据沿用 Docker 配置。report 只读已有结果，不需要 root、
   模板、服务或网络。
 * 有 /dev/kvm 时自动使用 KVM，否则使用 TCG；TCG 结果只用于功能验证。
@@ -700,8 +700,6 @@ class Smoke:
             missing_commands = [
                 command for command in commands if not shutil.which(command)
             ]
-            if not Path("/usr/local/sbin/ublk").is_file():
-                missing_commands.append("/usr/local/sbin/ublk")
             if missing_commands:
                 raise StageError(
                     f"missing host commands: {', '.join(missing_commands)}"

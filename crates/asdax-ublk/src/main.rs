@@ -1,69 +1,63 @@
-use std::io::Write;
-use std::path::PathBuf;
-
-use anyhow::{Context, Result, bail};
-use asdax_ublk::{BasicCowConfig, BasicCowTarget};
+use anyhow::{Context, Result};
 use clap::Parser;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::sync::Arc;
 use storage_util::io_ring::spawn_io_ring_worker;
-use uvm_ublk::{UVMUblkCtrlBuilder, UVMUblkDevBuilder, wait_for_ublk_dev};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tracing_log::log::LevelFilter;
 
 #[derive(Debug, Parser)]
-#[command(about = "Serve a raw direct-I/O COW image as a ublk device")]
+#[command(about = "Manage asdax loop and COW ublk devices")]
 struct Args {
     #[arg(long)]
-    origin: PathBuf,
-    #[arg(long)]
-    cow: PathBuf,
-    #[arg(long, default_value_t = 64)]
-    chunksize_kb: u32,
-    #[arg(long, default_value_t = u32::MAX)]
-    dev_id: u32,
-    #[arg(long, default_value_t = 16)]
-    depth: u16,
-    #[arg(long, default_value_t = 256)]
-    io_buf_size_kb: u32,
-    #[arg(long)]
-    id_file: PathBuf,
+    socket_path: PathBuf,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    uvm_ublk::setup_tracing(None, LevelFilter::Info)?;
+    let parent_pid = nix::unistd::getppid();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
-        .build()
-        .context("build tokio runtime")?;
-    runtime.block_on(serve(args))
+        .build()?;
+    runtime.block_on(async move {
+        let (ctrl_ring, _worker) = spawn_io_ring_worker::<io_uring::squeue::Entry128>(0);
+        let server = Arc::new(asdax_ublk::daemon::UblkDaemonServer::new(
+            args.socket_path,
+            ctrl_ring,
+        ));
+        let parent_pidfd = pidfd_open(parent_pid)?;
+        let parent_pidfd =
+            unsafe { AsyncFd::register_with_interest(parent_pidfd, Interest::READABLE)? };
+        let shutdown_server = Arc::clone(&server);
+        tokio::spawn(async move {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let mut sigint =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = sigint.recv() => {}
+                result = parent_pidfd.readable() => {
+                    if let Err(error) = result {
+                        tracing::warn!(?error, "parent pidfd error");
+                    }
+                }
+            }
+            shutdown_server.request_shutdown();
+            Ok::<_, std::io::Error>(())
+        });
+        server.run().await
+    })
 }
 
-async fn serve(args: Args) -> Result<()> {
-    let (ctrl_ring, _worker) = spawn_io_ring_worker::<io_uring::squeue::Entry128>(0);
-    let ctrl = UVMUblkCtrlBuilder::new()
-        .nr_queues(1)
-        .depth(args.depth)
-        .max_io_buf_bytes(args.io_buf_size_kb * 1024)
-        .dev_id(args.dev_id)
-        .name("asdax-cow")
-        .build(ctrl_ring)
-        .context("build ublk controller")?;
-    if !args.origin.is_file() || !args.cow.is_file() {
-        bail!("origin and cow must be regular files");
+fn pidfd_open(pid: nix::unistd::Pid) -> Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw() as libc::c_int, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("pidfd_open parent");
     }
-    let target = BasicCowTarget::new(&BasicCowConfig {
-        origin: args.origin,
-        origin_dio: true,
-        cow: args.cow,
-        cow_dio: true,
-        chunksize_kb: args.chunksize_kb,
-    })?;
-    let mut device = UVMUblkDevBuilder::new(ctrl)
-        .set_target(target)
-        .build()
-        .await?;
-    device.start().await?;
-    wait_for_ublk_dev(device.dev_id())?;
-    std::fs::write(&args.id_file, format!("{}\n", device.dev_id()))?;
-    println!("dev id {} ready", device.dev_id());
-    std::io::stdout().flush()?;
-    device.wait_for_bg_tasks().await;
-    Ok(())
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }

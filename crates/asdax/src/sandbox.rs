@@ -189,8 +189,14 @@ impl App {
             return Ok(());
         };
         self.release_port(sandbox.port);
-        sandbox.vm.shutdown(&self.cfg).await;
-        teardown(&self.cfg, &self.cfg.sandbox(id)).await;
+        let cfg = self.cfg.clone();
+        let dir = self.cfg.sandbox(id);
+        tokio::spawn(async move {
+            sandbox.vm.shutdown(&cfg).await;
+            teardown(&cfg, &dir).await;
+        })
+        .await
+        .context("sandbox cleanup task failed")?;
         Ok(())
     }
 
@@ -520,7 +526,7 @@ mod tests {
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::create_dir(root.join("templates")).unwrap();
         let mut cfg = crate::config::test_config(root.to_str().unwrap());
-        cfg.ublk = root.join("ublk-must-not-run");
+        cfg.ublk_daemon = root.join("ublk-daemon-must-not-run");
 
         cleanup_stale(&cfg).await.unwrap();
 

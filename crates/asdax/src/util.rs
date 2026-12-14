@@ -1,10 +1,10 @@
 //! Small process helpers shared by the template and sandbox code paths.
 
 use std::path::Path;
-use std::process::{Output, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -12,18 +12,29 @@ use tokio::time::{Instant, sleep, timeout};
 ///
 /// The child asks the kernel for SIGKILL when asdax dies, so a crashed service
 /// or an aborted `template build` does not leave VMs behind.
-pub fn spawn(mut cmd: Command, log: &Path) -> Result<Child> {
+pub fn spawn(cmd: Command, log: &Path) -> Result<Child> {
+    spawn_with_pdeathsig(cmd, log, true)
+}
+
+/// Spawn a daemon that performs its own cleanup when its parent exits.
+pub fn spawn_without_pdeathsig(cmd: Command, log: &Path) -> Result<Child> {
+    spawn_with_pdeathsig(cmd, log, false)
+}
+
+fn spawn_with_pdeathsig(mut cmd: Command, log: &Path, pdeathsig: bool) -> Result<Child> {
     let output = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log)?;
     // SAFETY: pre_exec runs between fork and exec, where only
     // async-signal-safe calls are allowed; prctl is one.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
+    if pdeathsig {
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
     }
     cmd.kill_on_drop(true);
     cmd.stdin(Stdio::null())
@@ -110,22 +121,4 @@ pub async fn run(program: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
         String::from_utf8_lossy(&output.stderr).trim(),
     );
     Ok(())
-}
-
-pub async fn run_with_timeout(
-    program: &Path,
-    args: &[&std::ffi::OsStr],
-    limit: Duration,
-) -> Result<()> {
-    timeout(limit, run(program, args))
-        .await
-        .map_err(|_| anyhow!("{} timed out after {}s", program.display(), limit.as_secs()))?
-}
-
-pub async fn output_with_timeout(command: &mut Command, limit: Duration) -> Result<Output> {
-    let description = format!("{:?}", command.as_std());
-    timeout(limit, command.output())
-        .await
-        .map_err(|_| anyhow!("{description} timed out after {}s", limit.as_secs()))?
-        .with_context(|| format!("run {description}"))
 }

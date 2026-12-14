@@ -11,7 +11,7 @@ export CARGO_BUILD_JOBS = $(JOBS)
 export JOBS
 
 .PHONY: check check-workspace test test-workspace fmt fmt-check build release
-.PHONY: virtiofsd qemu kernel busybox initramfs ublk-cow regctl erofs artifacts pmem-smoke
+.PHONY: virtiofsd qemu kernel busybox initramfs ublk-daemon regctl erofs artifacts pmem-smoke
 
 check:
 	cd "$(ROOT)" && $(CARGO) check --locked
@@ -36,7 +36,7 @@ build:
 
 release:
 	cd "$(ROOT)" && $(CARGO) build --release --locked -p agentsandbox-dax -p asdax-ublk
-	cd "$(ROOT)" && mkdir -p build/bin && cp target/release/asdax-ublk-cow build/bin/asdax-ublk-cow
+	cd "$(ROOT)" && mkdir -p build/bin && cp target/release/asdax-ublk-daemon build/bin/asdax-ublk-daemon
 
 virtiofsd:
 	cd "$(ROOT)" && scripts/build-virtiofsd.sh
@@ -57,15 +57,15 @@ erofs:
 initramfs:
 	cd "$(ROOT)" && $(MAKE) -C tools-image
 
-ublk-cow:
+ublk-daemon:
 	cd "$(ROOT)" && $(CARGO) build -p asdax-ublk --locked
-	cd "$(ROOT)" && mkdir -p build/bin && cp target/debug/asdax-ublk-cow build/bin/asdax-ublk-cow
+	cd "$(ROOT)" && mkdir -p build/bin && cp target/debug/asdax-ublk-daemon build/bin/asdax-ublk-daemon
 
 # regctl, the registry client template builds pull docker images with.
 regctl:
 	cd "$(ROOT)" && scripts/fetch-regctl.sh
 
-artifacts: qemu virtiofsd kernel initramfs ublk-cow regctl erofs
+artifacts: qemu virtiofsd kernel initramfs ublk-daemon regctl erofs
 
 # A/B-verify the FS-DAX shared vmemmap patches: run against the canonical
 # Image here, and against the baseline from `dev/kernel-ab.sh 0006` to

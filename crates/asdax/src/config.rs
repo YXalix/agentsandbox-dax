@@ -34,16 +34,9 @@ pub struct Artefacts {
     #[arg(long, global = true, env = "ASDAX_INITRD",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/initramfs.cpio.gz"))]
     pub initrd: PathBuf,
-    #[arg(
-        long,
-        global = true,
-        env = "ASDAX_UBLK",
-        default_value = "/usr/local/sbin/ublk"
-    )]
-    pub ublk: PathBuf,
-    #[arg(long, global = true, env = "ASDAX_UBLK_COW",
-          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/asdax-ublk-cow"))]
-    pub ublk_cow: PathBuf,
+    #[arg(long, global = true, env = "ASDAX_UBLK_DAEMON",
+          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/asdax-ublk-daemon"))]
+    pub ublk_daemon: PathBuf,
     #[arg(long, global = true, env = "ASDAX_REGCTL",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/regctl"))]
     pub regctl: PathBuf,
@@ -68,8 +61,7 @@ pub struct Config {
     pub virtiofsd: PathBuf,
     pub kernel: PathBuf,
     pub initrd: PathBuf,
-    pub ublk: PathBuf,
-    pub ublk_cow: PathBuf,
+    pub ublk_daemon: PathBuf,
     pub regctl: PathBuf,
     pub mkfs_erofs: PathBuf,
     pub state_dir: PathBuf,
@@ -85,8 +77,7 @@ impl Config {
             virtiofsd: normalize(artefacts.virtiofsd.clone()),
             kernel: normalize(artefacts.kernel.clone()),
             initrd: normalize(artefacts.initrd.clone()),
-            ublk: normalize(artefacts.ublk.clone()),
-            ublk_cow: normalize(artefacts.ublk_cow.clone()),
+            ublk_daemon: normalize(artefacts.ublk_daemon.clone()),
             regctl: normalize(artefacts.regctl.clone()),
             mkfs_erofs: normalize(artefacts.mkfs_erofs.clone()),
             state_dir: normalize(artefacts.state_dir.clone()),
@@ -102,8 +93,7 @@ impl Config {
             ("virtiofsd", &self.virtiofsd),
             ("guest kernel", &self.kernel),
             ("guest initramfs", &self.initrd),
-            ("ublk", &self.ublk),
-            ("asdax-ublk-cow", &self.ublk_cow),
+            ("asdax-ublk-daemon", &self.ublk_daemon),
             ("regctl", &self.regctl),
             ("mkfs.erofs", &self.mkfs_erofs),
         ] {
@@ -115,6 +105,10 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    pub fn ublk_daemon_socket(&self) -> PathBuf {
+        self.state_dir.join("ublk-daemon.sock")
     }
 
     /// Content-addressed OCI layouts and lower images used by template
@@ -190,8 +184,7 @@ pub(crate) fn test_config(state_dir: &str) -> Config {
         virtiofsd: "/build/virtiofsd".into(),
         kernel: "/build/Image".into(),
         initrd: "/build/initramfs.cpio.gz".into(),
-        ublk: "/build/ublk".into(),
-        ublk_cow: "/build/asdax-ublk-cow".into(),
+        ublk_daemon: "/build/asdax-ublk-daemon".into(),
         regctl: "/build/regctl".into(),
         mkfs_erofs: "/build/mkfs.erofs".into(),
         state_dir: state_dir.into(),
