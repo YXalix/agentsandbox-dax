@@ -163,6 +163,11 @@ pub struct BuildArgs {
     #[arg(long, conflicts_with = "image")]
     pub rootfs: Option<PathBuf>,
 
+    /// Script run on the extracted image rootfs (passed as $1) before
+    /// formatting the lower; its path and content key the lower cache
+    #[arg(long, conflicts_with = "rootfs")]
+    pub customize: Option<PathBuf>,
+
     /// Format of the read-only lower built from the rootfs
     #[arg(long, value_enum, default_value_t = LowerFs::Ext4)]
     pub lower: LowerFs,
@@ -300,10 +305,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     // cache by mode (and, for ublk, by disk size) so a lower built for one
     // mode is never reused where its size would be wrong.
     let (lower_extra, cache_scope) = if args.mode == Mode::Ublk {
-        (
-            args.disk,
-            format!("{}-{}", args.mode.name(), args.disk),
-        )
+        (args.disk, format!("{}-{}", args.mode.name(), args.disk))
     } else {
         (0, args.mode.name().to_string())
     };
@@ -316,11 +318,14 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
             let source = oci::convert_image_to_lower(
                 cfg,
                 image,
-                args.lower,
                 &scratch,
                 &backing,
-                lower_extra,
-                &cache_scope,
+                oci::LowerOptions {
+                    format: args.lower,
+                    extra: lower_extra,
+                    cache_scope: &cache_scope,
+                    customize: args.customize.as_deref(),
+                },
             )
             .await?;
             (source.tree, source.settings)

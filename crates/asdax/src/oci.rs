@@ -52,28 +52,43 @@ pub(crate) struct ImageSource {
     pub(crate) tree: Option<PathBuf>,
 }
 
+pub(crate) struct LowerOptions<'a> {
+    pub(crate) format: LowerFs,
+    /// Writable space baked into the filesystem (the single-layer ublk
+    /// rootfs reserves its `--disk` capacity inside the ext4 image).
+    pub(crate) extra: u64,
+    /// Keeps mode-specific lowers apart in the OCI lower cache.
+    pub(crate) cache_scope: &'a str,
+    /// Host script run on the extracted tree before formatting; its
+    /// fingerprint is added to the cache scope.
+    pub(crate) customize: Option<&'a Path>,
+}
+
 /// Fill `backing` with the read-only lower for `image`, extracting layer
 /// blobs through `scratch` when the cache does not already hold it.
-///
-/// `extra` is writable space baked into the filesystem (the single-layer
-/// ublk rootfs reserves its `--disk` capacity inside the ext4 image);
-/// `cache_scope` keeps such mode-specific lowers apart in the OCI lower
-/// cache.
 pub(crate) async fn convert_image_to_lower(
     cfg: &Config,
     image: &str,
-    format: LowerFs,
     scratch: &Path,
     backing: &Path,
-    extra: u64,
-    cache_scope: &str,
+    options: LowerOptions<'_>,
 ) -> Result<ImageSource> {
     let started = std::time::Instant::now();
+    let format = options.format;
+    let customize = options.customize.map(Customize::load).transpose()?;
+    let scope = match &customize {
+        Some(custom) => format!(
+            "{}-custom-{}",
+            options.cache_scope,
+            &custom.fingerprint[..12]
+        ),
+        None => options.cache_scope.to_string(),
+    };
     let manifest = fetch_manifest(&cfg.regctl, image).await?;
     let settings = fetch_settings(&cfg.regctl, &manifest.reference, &manifest.value).await?;
     let digest_hex = manifest.digest_hex();
 
-    let cache_dir = cfg.cache().join("lower").join(&digest_hex).join(cache_scope);
+    let cache_dir = cfg.cache().join("lower").join(&digest_hex).join(&scope);
     let cached = cache_dir.join(format.backing_name());
     if cached.is_file() {
         link_or_copy(&cached, backing)?;
@@ -108,12 +123,15 @@ pub(crate) async fn convert_image_to_lower(
     }
     let layers = manifest.layers()?;
     let staging = extract_layers(&layout, &layers, scratch).await?;
+    if let Some(custom) = &customize {
+        custom.apply(&staging).await?;
+    }
     let fetched = started.elapsed();
     // Write under a temporary name and rename, so an interrupted build
     // cannot leave a half-formatted image at the cached path.
     let writing = cache_dir.join(format!("{}.tmp", format.backing_name()));
     std::fs::create_dir_all(&cache_dir)?;
-    format_lower(cfg, format, &staging, &writing, extra).await?;
+    format_lower(cfg, format, &staging, &writing, options.extra).await?;
     std::fs::rename(&writing, &cached)?;
     link_or_copy(&cached, backing)?;
     info!(
@@ -322,6 +340,43 @@ fn layout_complete(layout: &Path, manifest: &serde_json::Value) -> bool {
         let hex = digest.trim_start_matches("sha256:");
         std::fs::metadata(blobs.join(hex)).is_ok_and(|meta| meta.len() == *size)
     })
+}
+
+/// Host script run on the extracted rootfs before formatting the lower.
+/// Both its canonical path (a script may call helpers next to itself) and
+/// its contents feed the fingerprint, so editing either rebuilds the lower
+/// instead of reusing a stale cache entry.
+struct Customize {
+    script: PathBuf,
+    fingerprint: String,
+}
+
+impl Customize {
+    fn load(path: &Path) -> Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let script = path
+            .canonicalize()
+            .with_context(|| format!("resolve customize script {}", path.display()))?;
+        let body = std::fs::read(&script)
+            .with_context(|| format!("read customize script {}", script.display()))?;
+        let mut keyed = script.as_os_str().as_bytes().to_vec();
+        keyed.push(0);
+        keyed.extend_from_slice(&body);
+        Ok(Self {
+            script,
+            fingerprint: sha256_hex(&keyed),
+        })
+    }
+
+    async fn apply(&self, rootfs: &Path) -> Result<()> {
+        info!(
+            script = %self.script.display(),
+            rootfs = %rootfs.display(),
+            "customizing rootfs"
+        );
+        util::run(&self.script, &[rootfs.as_os_str()]).await
+    }
 }
 
 /// `regctl image copy` writes the layer blobs; the layers are applied in
@@ -819,6 +874,32 @@ mod tests {
             std::fs::read_to_string(staging.join("present")).unwrap(),
             "yes"
         );
+        drop(root);
+    }
+
+    #[tokio::test]
+    async fn customize_runs_on_staging_and_keys_its_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("customize");
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let script = root.join("edit.sh");
+        write(&script, "#!/bin/sh\nset -eu\necho done > \"$1/edited\"\n");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let custom = Customize::load(&script).unwrap();
+        assert_eq!(custom.fingerprint.len(), 64);
+        custom.apply(&staging).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(staging.join("edited")).unwrap(),
+            "done\n"
+        );
+
+        write(&script, "#!/bin/sh\nexit 3\n");
+        let failing = Customize::load(&script).unwrap();
+        assert_ne!(custom.fingerprint, failing.fingerprint);
+        assert!(failing.apply(&staging).await.is_err());
         drop(root);
     }
 }

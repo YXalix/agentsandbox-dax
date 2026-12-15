@@ -50,13 +50,16 @@ run-config.json 的旧单模式目录时继续原地读写；直接传 R/ublk �
 * check：检查宿主、suite、命令、架构和磁盘余量；不编译、不拉镜像、不起服务。
 * build：make artifacts release，按 --mode 强制重建并保留 pmem 或单层 ublk
   rootfs 模板，准备 Python 依赖，选择当前架构轨迹池中步骤最少的一条轨迹。
-  执行前可只跑 check。
+  默认通过 --customize 执行 dev/osworld-customize-rootfs.sh（去掉镜像自带
+  /swapfile 避免 overlayfs copy-up，并放宽桌面 unit / prepare.sh 的 TCG
+  冷启动等待上限；设 OSWORLD_CUSTOMIZE='' 可关闭）。执行前可只跑 check。
 * mock：启动独立 asdax serve，执行 runner check 和不创建沙箱的 mock 回放，
   随后停止服务。需要 build 产生的模板和 Python 环境。
 * replay：启动独立服务，周期采集 guest envd、宿主机 /proc/meminfo、QEMU 分 VMA
   RSS/PSS 和 pmem/ublk backing 的 fincore，执行真实单条回放并读取 replay-result.json，
-  随后停止服务。可不经 mock，但必须有 build 产物。缺少 guest 周期样本、host
-  样本或任一 pmem/ublk pagecache 通道时，即使轨迹 succeeded 也会判为失败。
+  随后停止服务。可不经 mock，但必须有 build 产物。prepare 步返回码非 0 或缺少
+  OSWORLD_TASK_PREPARED，或缺少 guest 周期样本、host 样本、任一 pmem/ublk
+  pagecache 通道时，即使轨迹 succeeded 也会判为失败（bench 同样检查 prepare）。
 * bench：运行多轨迹 runner bench，按 ratios 逐批改变并发，采集所有 guest、host、
   QEMU 和 pagecache 时序。需要 build 产物，可不经 mock/replay。
 * ab：自动构建单层 ublk rootfs 基线与 pmem 实验组，以相同参数依次执行两组
@@ -226,6 +229,27 @@ def positive_int(value: str) -> int:
     if parsed <= 0:
         raise argparse.ArgumentTypeError("must be positive")
     return parsed
+
+
+def prepare_failure(document: dict) -> str | None:
+    """Return why the OSWorld prepare step failed, or None when it succeeded.
+
+    The suite marks a trajectory succeeded once every step ran, even when
+    prepare.sh timed out waiting for osworld-desktop.service and every GUI
+    step then failed on a missing X display.
+    """
+    steps = document.get("steps") or []
+    prepare = next(
+        (step for step in steps if "prepare.sh" in str(step.get("action", ""))),
+        steps[0] if steps else None,
+    )
+    if prepare is None:
+        return "no prepare step recorded"
+    if prepare.get("return_code") != 0:
+        return f"prepare exited with {prepare.get('return_code')}"
+    if "OSWORLD_TASK_PREPARED" not in str(prepare.get("stdout", "")):
+        return "prepare did not print OSWORLD_TASK_PREPARED"
+    return None
 
 
 class StageError(RuntimeError):
@@ -524,6 +548,14 @@ class Smoke:
         self.memory = os.environ.get("OSWORLD_MEMORY", "4G")
         self.smp = env_int("OSWORLD_SMP", 2)
         self.disk = os.environ.get("OSWORLD_DISK", "8G")
+        customize = (
+            args.customize
+            if args.customize is not None
+            else os.environ.get("OSWORLD_CUSTOMIZE")
+        )
+        if customize is None:
+            customize = str(ROOT / "dev/osworld-customize-rootfs.sh")
+        self.customize = Path(customize).expanduser().resolve() if customize else None
         self.port_range = os.environ.get("OSWORLD_PORT_RANGE", "22000-24000")
         self.request_timeout = env_int("OSWORLD_REQUEST_TIMEOUT_SEC", 300)
         self.command_timeout = env_int("OSWORLD_COMMAND_TIMEOUT_SEC", 600)
@@ -668,6 +700,7 @@ class Smoke:
             "memory": self.memory,
             "smp": self.smp,
             "disk": self.disk,
+            "customize": str(self.customize) if self.customize else None,
             "port_range": self.port_range,
             "request_timeout_sec": self.request_timeout,
             "command_timeout_sec": self.command_timeout,
@@ -749,6 +782,8 @@ class Smoke:
         missing = [str(path) for path in required_files if not path.is_file()]
         if missing:
             raise StageError(f"not a compatible benchmark suite; missing: {missing}")
+        if self.customize and not self.customize.is_file():
+            raise StageError(f"customize script not found: {self.customize}")
         if self.requested_stage != "report":
             if os.geteuid() != 0:
                 raise StageError(
@@ -1224,6 +1259,10 @@ class Smoke:
                     "total": batch.get("total"),
                     "succeeded": batch.get("succeeded"),
                     "failed": batch.get("failed"),
+                    "prepare_failed": sum(
+                        prepare_failure(document) is not None
+                        for document in batch_documents
+                    ),
                     "interrupted": batch.get("interrupted"),
                     "error": batch.get("error"),
                     "elapsed_sec": batch.get("elapsed_sec"),
@@ -1241,6 +1280,9 @@ class Smoke:
             "tasks": len(documents),
             "succeeded": sum(bool(document.get("succeeded")) for document in documents),
             "failed": sum(not document.get("succeeded") for document in documents),
+            "prepare_failed": sum(
+                prepare_failure(document) is not None for document in documents
+            ),
             "commands": sum(document.get("commands") or 0 for document in documents),
             "guest_metrics": self.guest_summary(documents),
             "host_metrics": self.host_summary(self.benchmark_host_metrics),
@@ -1277,6 +1319,7 @@ class Smoke:
             replay["timed_out_commands"] = sum(
                 bool(step.get("timed_out")) for step in steps
             )
+            replay["prepare_error"] = prepare_failure(self.result)
         guest_metrics = self.guest_summary()
         host_metrics = self.host_summary()
         pagecache_metrics = self.pagecache_summary()
@@ -1288,6 +1331,7 @@ class Smoke:
             "memory": self.memory,
             "smp": self.smp,
             "disk": self.disk,
+            "customize": str(self.customize) if self.customize else None,
         }
         if self.requested_stage == "ab":
             template_parameters.update(
@@ -1558,6 +1602,8 @@ class Smoke:
             self.accel,
             "--force",
         ]
+        if self.customize:
+            command.extend(["--customize", str(self.customize)])
         if self.mode == "pmem":
             command.append("--upper-pmem")
         self.run_command("template", command)
@@ -1681,6 +1727,8 @@ class Smoke:
             raise StageError(f"replay exited with status {self.replay_rc}")
         if not self.result.get("succeeded"):
             raise StageError(f"replay did not succeed; see {self.result_path}")
+        if reason := prepare_failure(self.result):
+            raise StageError(f"replay prepare failed ({reason}); see {self.result_path}")
         self.validate_sampling([self.result], self.host_metrics, self.pagecache_metrics)
 
     def bench_stage(self) -> None:
@@ -1731,11 +1779,12 @@ class Smoke:
             raise StageError("benchmark produced no replay-result.json")
         if self.bench_rc:
             raise StageError(f"benchmark exited with status {self.bench_rc}")
-        failed = [
-            str(path)
-            for path, document in result_pairs
-            if not document.get("succeeded")
-        ]
+        failed = []
+        for path, document in result_pairs:
+            if not document.get("succeeded"):
+                failed.append(str(path))
+            elif reason := prepare_failure(document):
+                failed.append(f"{path} ({reason})")
         if failed:
             raise StageError(f"benchmark has failed tasks: {failed}")
         self.validate_sampling(
@@ -1982,6 +2031,7 @@ class Smoke:
         ]
         env = os.environ.copy()
         env["OSWORLD_MODE"] = mode
+        env["OSWORLD_CUSTOMIZE"] = str(self.customize) if self.customize else ""
         if env.get("OSWORLD_TEMPLATE"):
             env["OSWORLD_TEMPLATE"] = f"{env['OSWORLD_TEMPLATE']}-{mode}"
         self.run_command(name, command, env=env)
@@ -2005,15 +2055,19 @@ class Smoke:
             self.generate_report(self.replay_dir, "replay")
             if not self.result.get("succeeded"):
                 failed.append(f"single replay failed: {self.result_path}")
+            elif reason := prepare_failure(self.result):
+                failed.append(
+                    f"single replay prepare failed ({reason}): {self.result_path}"
+                )
         bench_results = self.load_results(self.bench_dir)
         if bench_results:
             found = True
             self.generate_report(self.bench_dir, "benchmark")
-            failed.extend(
-                f"benchmark task failed: {path}"
-                for path, document in bench_results
-                if not document.get("succeeded")
-            )
+            for path, document in bench_results:
+                if not document.get("succeeded"):
+                    failed.append(f"benchmark task failed: {path}")
+                elif reason := prepare_failure(document):
+                    failed.append(f"benchmark prepare failed ({reason}): {path}")
         if not found:
             raise StageError("no replay-result.json found under replay/ or benchmark/")
         if failed:
@@ -2111,6 +2165,14 @@ def main() -> int:
         "--mode",
         choices=("pmem", "ublk"),
         help="rootfs mode (default: OSWORLD_MODE or pmem); ab runs both",
+    )
+    parser.add_argument(
+        "--customize",
+        type=Path,
+        help=(
+            "asdax template build --customize script (default: OSWORLD_CUSTOMIZE "
+            "or dev/osworld-customize-rootfs.sh; set OSWORLD_CUSTOMIZE='' to disable)"
+        ),
     )
     parser.add_argument(
         "--base-count",

@@ -31,6 +31,7 @@
 ## 模板约束
 
 - 模板快照绑定内核 Image 与 QEMU 参数：内核或 QEMU 变更后模板必须 `--force` 重建，旧快照不可复用。
+- `asdax template build --image ... --customize <脚本>` 在解层后、`mkfs` 前对暂存 rootfs 执行脚本（`$1` 为 rootfs 路径；脚本路径+内容纳入 lower 缓存键）。OSWorld 镜像是从 VM 安装盘打包的，自带 4.4 GiB `/swapfile`：在 pmem overlayfs 下 `swapon` 会全量 copy-up 进 upper 堵死启动，`dev/osworld-smoke.py` 默认用 `dev/osworld-customize-rootfs.sh` 去 swap、mask `swapfile.swap` 并把桌面/prepare 等待放宽到 300 s，同时把 prepare 步缺少 `OSWORLD_TASK_PREPARED` 判为失败。
 
 ## 验证 playbook
 

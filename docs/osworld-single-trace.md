@@ -67,6 +67,15 @@ dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode "$MODE"  # 离线 C
 root、模板、服务或网络。各阶段详细约定也写在脚本头部 docstring，可用
 `dev/osworld-smoke.py --help` 查看选项。
 
+`build` 默认通过 `asdax template build --customize` 执行
+`dev/osworld-customize-rootfs.sh`：删掉镜像自带的 4.4 GiB `/swapfile` 并 mask
+`swapfile.swap`（否则 pmem 下 `swapon` 触发 overlayfs 全量 copy-up，堵死
+journal-flush 和桌面启动），并把 `osworld-desktop.service` 的 `TimeoutStartSec`
+与 `prepare.sh` 等待 systemd 的上限放宽到 300 s（TCG 冷启动）；设
+`OSWORLD_CUSTOMIZE=''` 可关闭。`replay`/`bench`/`report` 会把 prepare 步返回码
+非 0 或 stdout 缺少 `OSWORLD_TASK_PREPARED` 判为失败，即使 runner 顶层
+`succeeded=true`（否则 prepare 超时后 GUI 步全挂也会被统计成成功）。
+
 ### 多轨迹与不同并发
 
 `all` 固定保持单轨迹流程；多轨迹用独立 `bench` 阶段。建议单轨迹确认镜像兼容后，
@@ -694,6 +703,7 @@ asdax 侧的并发约束：
 | `bench` 报模板不存在 | `--image-map` 绑定的模板名必须恰好是 `osworld`；单条 `run` 不受限 |
 | runner 报本机架构无轨迹池 | 池按 `platform.machine()` 选，`replays-arm` 需 aarch64 宿主机 |
 | 换了内核/QEMU 后沙箱起不来或行为怪 | 快照绑定内核与 QEMU 参数，模板 `--force` 重建；TCG/KVM 快照互不通用 |
+| `prepare.sh` 卡在 100 s 超时、pmem `df /` 多出 4.2 GiB | 镜像自带 `/swapfile` 在 pmem overlayfs 下被 `swapon` 全量 copy-up；用默认的 `dev/osworld-customize-rootfs.sh` 重建模板，勿用 `OSWORLD_CUSTOMIZE=''` |
 | TCG 跑完的耗时/内存数字 | 只能当功能验证；性能结论必须 `--accel kvm` 重建模板后重测 |
 | `--skip-delays` 后与旧结果不可比 | 它改变负载模型；对比实验两组设置必须一致，且用新输出目录（实验身份含 mock/loop/delay 设置） |
 | 套件 README 里的 AENV 命令 | `aenv pull`、`build-template.py`、`sites.sh` 等都是 AgentENV 路径；asdax 流程只用到第一部分列出的命令 |
