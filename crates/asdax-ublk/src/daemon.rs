@@ -227,8 +227,8 @@ async fn create_cow(
     let target = BasicCowTarget::new(&BasicCowConfig {
         origin: origin.canonicalize()?,
         cow: cow.canonicalize()?,
-        origin_dio: true,
-        cow_dio: true,
+        origin_dio: false,
+        cow_dio: false,
         chunksize_kb: COW_CHUNK_SIZE_KB,
     })?;
     let device = start_device(ctrl_ring, target, COW_QUEUE_DEPTH, COW_IO_BUF_SIZE_KB).await?;

@@ -145,9 +145,9 @@ comparison.json / comparison.md ab 同并发批次的内存差值与百分比（
   按比例分摊共享页；跨 QEMU 合计 RAM PSS 才是这些 VM 的 RAM 物理页分摊总量。
 * pagecache：fincore 单位是 bytes。pmem_lower/upper 是 rootfs.erofs 和每沙箱
   upper-pmem.ext4；ublk_rootfs/rootfs_cow 是单层 rootfs.ext4 和每沙箱
-  rootfs-cow.raw；ublk_memory_base 是模板 memory.raw。ublk rootfs/cow
-  direct-I/O 的 fincore
-  接近 0 是预期；ublk/pmem 都使用共享 buffered loop + MAP_PRIVATE RAM，没有
+  rootfs-cow.raw；ublk_memory_base 是模板 memory.raw。ublk rootfs/cow 的
+  COW 设备由 daemon 以 buffered I/O 打开（不再 O_DIRECT），fincore 反映
+  backing 文件的真实驻留；ublk/pmem 都使用共享 buffered loop + MAP_PRIVATE RAM，没有
   memory-cow.raw。块设备 page cache 不通过 backing
   文件 fincore 推断，而以 RAM VMA smaps 为准。pagecache-metrics.csv 用
   kind/sandbox_id/path 区分来源。
