@@ -9,7 +9,7 @@
 - `make` 用 `make -C <仓库根> <目标>` 从任意目录调用（recipe 已带 ROOT 防护）；GNU make 不向上搜 Makefile——在无 Makefile 的子目录里裸跑 `make <目标>` 会报 no rule，在 `build/linux-7.3.8` 里裸跑会调到内核自己的 Makefile（报 `.config not found`），都不要做。
 - 产物位置：`build/kernel/Image`、`build/bin/{qemu-system-aarch64,virtiofsd,envd,asdax-ublk-daemon,mkfs.erofs,regctl}`、源码树 `build/linux-7.3.8{,-build}`、`build/qemu-11.1.4{,-build}`、tarball/busybox 在 `build/dl/`。
 - 所有 asdax loop/COW 设备由单个 `asdax-ublk-daemon` 管理；serve/template build 自动启动或复用 `build/state/ublk-daemon.sock`。删除顺序固定为 STOP_DEV → 等 queue worker → 关闭 ublkc/ring → DEL_DEV，不再调用外部 `ublk add/del`，也不要恢复 `Device::drop` 后台删除。
-- `asdax template build --image` 不走 Docker：`regctl` 直拉 OCI blob，lower 按 manifest digest 缓存在 `build/state/cache/`（普通文件，可整目录删除）；`--lower erofs` 用 `mkfs.erofs`，默认仍是 ext4。
+- `asdax template build --image` 不走 Docker：`regctl` 直拉 OCI blob，lower 按 manifest digest + 模式 scope 缓存在 `build/state/cache/`（普通文件，可整目录删除）；`--lower erofs` 用 `mkfs.erofs -Enoinline_data`（避免 `FLAT_INLINE` 丢失 `S_DAX` 导致大文件进 guest page cache），缓存 scope 带 `-noinline` 后缀；默认仍是 ext4。pmem lower/upper 镜像统一按 128 MiB（`PMEM_ALIGN`）补齐，保证 guest 共享 FS-DAX vmemmap（要求 128 MiB `MIN_MEMORY_BLOCK_SIZE` 对齐）生效。
 
 ## 构建与补丁机制
 

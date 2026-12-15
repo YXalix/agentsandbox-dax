@@ -91,12 +91,13 @@ fn file_uri(path: &Path) -> String {
 }
 
 /// Size of the writable upper pmem device: the template's disk capacity,
-/// padded to the 2 MiB alignment `ublk::create_pmem_upper` gives the backing
-/// file.  Zero when the upper stays on its virtio-blk disk.
+/// padded to the [`crate::template::PMEM_ALIGN`] alignment
+/// `ublk::create_pmem_upper` gives the backing file.  Zero when the upper
+/// stays on its virtio-blk disk.
 fn upper_pmem_size(meta: &TemplateMeta) -> u64 {
-    const MIB2: u64 = 2 << 20;
+    const ALIGN: u64 = crate::template::PMEM_ALIGN;
     if meta.upper_pmem {
-        meta.disk.div_ceil(MIB2) * MIB2
+        meta.disk.div_ceil(ALIGN) * ALIGN
     } else {
         0
     }
@@ -612,7 +613,7 @@ mod tests {
             mode: Mode::Pmem,
             lower_fs: crate::template::LowerFs::Erofs,
             backing: "/state/templates/base/rootfs.erofs".into(),
-            backing_size: 3 << 20,
+            backing_size: crate::template::PMEM_ALIGN,
             ..dax_meta()
         }
     }
@@ -738,7 +739,7 @@ mod tests {
             "2".into(),
             "-m".into(),
             // The virtio-pmem device needs slots to attach.
-            "128M,slots=4,maxmem=131M".into(),
+            "128M,slots=4,maxmem=256M".into(),
             "-object".into(),
             "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=off,readonly=on,rom=off,discard-data=off".into(),
             "-machine".into(),
@@ -746,7 +747,7 @@ mod tests {
             // The shared lower: every sandbox of the template maps the same
             // image, read-only and shared, as its FS-DAX pmem device.
             "-object".into(),
-            "memory-backend-file,id=pmem,size=3145728,mem-path=/state/templates/base/rootfs.erofs,share=on,readonly=on,discard-data=off".into(),
+            "memory-backend-file,id=pmem,size=134217728,mem-path=/state/templates/base/rootfs.erofs,share=on,readonly=on,discard-data=off".into(),
             "-device".into(),
             "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
             "-drive".into(),
@@ -810,13 +811,13 @@ mod tests {
             "-smp".into(),
             "2".into(),
             "-m".into(),
-            "128M,slots=4,maxmem=20611M".into(),
+            "128M,slots=4,maxmem=20736M".into(),
             "-object".into(),
             "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=off,readonly=on,rom=off,discard-data=off".into(),
             "-machine".into(),
             "memory-backend=mem".into(),
             "-object".into(),
-            "memory-backend-file,id=pmem,size=3145728,mem-path=/state/templates/base/rootfs.erofs,share=on,readonly=on,discard-data=off".into(),
+            "memory-backend-file,id=pmem,size=134217728,mem-path=/state/templates/base/rootfs.erofs,share=on,readonly=on,discard-data=off".into(),
             "-device".into(),
             "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
             "-object".into(),

@@ -238,12 +238,11 @@ pub async fn create_rootfs_cow(cfg: &Config, dir: &Path, origin: &Path) -> Resul
 
 /// A per-VM ext4 upper mapped as a writable virtio-pmem device instead of a
 /// virtio-blk disk: the guest mounts it with `dax=always`, so overlay writes
-/// land directly in the file's host pages.  The size is padded up to 2 MiB
-/// because the pmem backend wants a huge-page-aligned mapping, like the pmem
-/// lower.
+/// land directly in the file's host pages.  The size is padded up to
+/// [`crate::template::PMEM_ALIGN`] like the pmem lower so the guest can use
+/// shared FS-DAX vmemmap metadata for both devices.
 pub async fn create_pmem_upper(dir: &Path, size: u64) -> Result<PathBuf> {
-    const MIB2: u64 = 2 << 20;
-    let rounded = size.div_ceil(MIB2) * MIB2;
+    let rounded = size.div_ceil(crate::template::PMEM_ALIGN) * crate::template::PMEM_ALIGN;
     let backing = dir.join("upper-pmem.ext4");
     std::fs::File::create(&backing)?.set_len(rounded)?;
     make_ext4(&backing, None).await?;

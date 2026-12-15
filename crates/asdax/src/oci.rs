@@ -14,6 +14,7 @@
 //! hard-links the cached lower instead of downloading, extracting and
 //! formatting again.
 
+use std::ffi::OsStr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -163,7 +164,18 @@ pub(crate) async fn format_lower(
     match format {
         LowerFs::Ext4 => crate::ublk::make_rootfs(backing, rootfs, extra).await,
         LowerFs::Erofs => {
-            util::run(&cfg.mkfs_erofs, &[backing.as_os_str(), rootfs.as_os_str()]).await
+            // Tail-packed (FLAT_INLINE) inodes do not get S_DAX in the guest,
+            // so every binary or library with a partial tail block would be
+            // read into the guest page cache instead of mapped off pmem.
+            util::run(
+                &cfg.mkfs_erofs,
+                &[
+                    OsStr::new("-Enoinline_data"),
+                    backing.as_os_str(),
+                    rootfs.as_os_str(),
+                ],
+            )
+            .await
         }
     }
 }

@@ -32,6 +32,10 @@ const META: &str = "meta.json";
 /// Printed by PID 1 while it waits for the snapshot (tools-image/init).
 const GATE_READY: &str = "AENV_TEMPLATE_READY";
 const MIB: u64 = 1 << 20;
+/// Alignment for virtio-pmem lower and upper images.  Besides the 2 MiB pmem
+/// mapping alignment, the guest's shared FS-DAX vmemmap mode requires the
+/// whole range to be aligned to MIN_MEMORY_BLOCK_SIZE (128 MiB on arm64).
+pub(crate) const PMEM_ALIGN: u64 = 128 << 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TemplateMeta {
@@ -124,6 +128,14 @@ impl LowerFs {
         match self {
             Self::Ext4 => "rootfs.ext4",
             Self::Erofs => "rootfs.erofs",
+        }
+    }
+
+    /// Extra OCI lower cache scope for format options that change the image.
+    pub fn cache_suffix(&self) -> &'static str {
+        match self {
+            Self::Ext4 => "",
+            Self::Erofs => "-noinline",
         }
     }
 }
@@ -307,7 +319,10 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     let (lower_extra, cache_scope) = if args.mode == Mode::Ublk {
         (args.disk, format!("{}-{}", args.mode.name(), args.disk))
     } else {
-        (0, args.mode.name().to_string())
+        (
+            0,
+            format!("{}{}", args.mode.name(), args.lower.cache_suffix()),
+        )
     };
     let (rootfs, mut image) = match (&args.image, &args.rootfs) {
         (Some(image), _) => {
@@ -364,7 +379,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         )
         .await?;
     }
-    // The pmem backend maps the image as device RAM: pad it up to 2 MiB and
+    // The pmem backend maps the image as device RAM: pad it to PMEM_ALIGN and
     // record the exact size so every sandbox maps the same amount.
     let backing_size = if args.mode == Mode::Pmem {
         pad_for_pmem(&backing)?
@@ -502,17 +517,18 @@ async fn mount_lower(image: &Path, lower: &Path, filesystem: LowerFs) -> Result<
     .await
 }
 
-/// Pad the lower image up to the next 2 MiB boundary and return its new
-/// size.  The pmem backend maps the image as device RAM, which wants a
-/// huge-page-aligned size, and a read-only mapping cannot be resized by
-/// QEMU afterwards.  A cache-hit lower is hard-linked into the OCI cache,
-/// so padding always works on a private copy when the inode is shared.
+/// Pad the lower image up to the next [`PMEM_ALIGN`] boundary and return its
+/// new size.  The pmem backend maps the image as device RAM and a read-only
+/// mapping cannot be resized by QEMU afterwards; the 128 MiB alignment also
+/// lets the guest register shared FS-DAX vmemmap metadata instead of
+/// allocating a full struct page array per PFN.  A cache-hit lower is
+/// hard-linked into the OCI cache, so padding always works on a private copy
+/// when the inode is shared.
 fn pad_for_pmem(backing: &Path) -> Result<u64> {
     use std::os::unix::fs::MetadataExt;
-    const MIB2: u64 = 2 << 20;
     let metadata = std::fs::metadata(backing)?;
     let len = metadata.len();
-    let rounded = len.div_ceil(MIB2) * MIB2;
+    let rounded = len.div_ceil(PMEM_ALIGN) * PMEM_ALIGN;
     if rounded != len {
         if metadata.nlink() > 1 {
             let copy = backing.with_extension("pad");
@@ -792,6 +808,26 @@ mod tests {
         assert_eq!(image.env.get("EMPTY").map(String::as_str), Some(""));
         assert_eq!(image.workdir, None);
         assert_eq!(image.user.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn pads_pmem_lower_to_shared_vmemmap_alignment() {
+        let root = temp_root("pmem-pad");
+        let backing = root.join("rootfs.erofs");
+        std::fs::write(&backing, vec![0u8; (3 << 20) + 1]).unwrap();
+        assert_eq!(pad_for_pmem(&backing).unwrap(), PMEM_ALIGN);
+        assert_eq!(std::fs::metadata(&backing).unwrap().len(), PMEM_ALIGN);
+
+        std::fs::write(&backing, vec![0u8; PMEM_ALIGN as usize + 1]).unwrap();
+        assert_eq!(pad_for_pmem(&backing).unwrap(), 2 * PMEM_ALIGN);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scopes_erofs_lower_cache_apart_from_ext4() {
+        assert_eq!(LowerFs::Ext4.cache_suffix(), "");
+        assert_ne!(LowerFs::Erofs.cache_suffix(), "");
     }
 
     /// Templates built before `lower_fs` existed keep loading as ext4.
