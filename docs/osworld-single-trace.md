@@ -104,7 +104,12 @@ ext4；pmem 仍为 `rootfs.erofs + upper-pmem.ext4`。两组完整结果
 分别在 `R/ublk/`、`R/pmem/`。两组 RAM 都使用同一个共享 buffered loop 块设备上的
 `MAP_PRIVATE` 映射，避免把 RAM 后端差异混入 rootfs 收益。`R/comparison.md` 分列
 guest RAM PSS、pmem lower/upper/host PSS、QEMU other/总 PSS 与 host used 差值，
-`comparison.json` 另含各项绝对值、RSS、每 VM PSS、guest used/cache。节省定义为
+`comparison.json` 另含各项绝对值、RSS、每 VM PSS、guest used/cache 首末峰值与
+增长量。`R/comparison.html`（自包含）与 `R/charts/*.svg` 用 venv 中的 matplotlib
+生成各指标随并发变化的 ublk/pmem 折线对比图：收益 MiB 与百分比、宿主机/QEMU
+PSS、每 VM PSS、guest mem_used/mem_cache 以及各并发批次的 PSS 时序叠加。
+对 ab 根目录执行 `dev/osworld-smoke.py --stage report "$S" "$I" -o "$R"` 会重新
+生成两组单模式报告并刷新上述对比图。节省定义为
 **ublk − pmem**，正数表示 pmem 占用更少。默认模板名为 `osworld-smoke-ublk` 和
 `osworld-smoke`；显式 `OSWORLD_TEMPLATE` 在 ab 中作为前缀并自动追加模式后缀。
 
@@ -153,6 +158,7 @@ benchmark-pagecache-metrics.csv # 多轨迹 backing fincore 明细
 benchmark-image-map.json        # 全部指向当前模板的映射
 ublk/ 与 pmem/                  # ab 两组独立完整结果（仅 ab）
 comparison.json / comparison.md # ab 同并发内存差值与百分比（仅 ab）
+comparison.html / charts/       # ab 各指标随并发的 ublk/pmem 折线对比图（仅 ab）
 ```
 
 `pagecache-metrics.csv` 的 `kind` 区分 `pmem_lower`（共享 `rootfs.erofs`）、

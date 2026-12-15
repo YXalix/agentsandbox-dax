@@ -63,10 +63,12 @@ run-config.json 的旧单模式目录时继续原地读写；直接传 R/ublk �
 * bench：运行多轨迹 runner bench，按 ratios 逐批改变并发，采集所有 guest、host、
   QEMU 和 pagecache 时序。需要 build 产物，可不经 mock/replay。
 * ab：自动构建单层 ublk rootfs 基线与 pmem 实验组，以相同参数依次执行两组
-  bench，输出逐并发批次的内存差值，再生成两组 HTML 报告。
+  bench，输出两组 HTML 报告与 comparison.json/md，并生成各指标随并发变化的
+  ublk/pmem 折线对比图（charts/*.svg）和自包含 comparison.html。
 * report：离线重建 command-timing.csv、envd-metrics.csv 和 index.html，并汇总
   replay/ 与 benchmark/ 中已有的 replay-result.json。失败回放也可尝试 report；
-  不需要重复 bench 的并发参数，自动沿用 run-config.json。
+  不需要重复 bench 的并发参数，自动沿用 run-config.json。对 ab 根目录执行
+  --stage report 会同时刷新两组单模式报告并重新生成 comparison.html 对比图。
 
 多轨迹并发与 ublk A/B
 ====================
@@ -133,12 +135,20 @@ benchmark-pagecache-metrics.csv 多轨迹 backing fincore 明细
 benchmark-image-map.json        全部指向当前模板的 bench 映射
 ublk/ 与 pmem/                  ab 两组独立 run 目录（仅 ab）
 comparison.json / comparison.md ab 同并发批次的内存差值与百分比（仅 ab）
+comparison.html / charts/       ab 各指标随并发变化的 ublk/pmem 折线对比图（仅 ab）
 
 采样口径
 ========
 * guest：runner 通过 envd GET /metrics 每 0.5 秒采样一次，并在每步前后采样；
   envd-metrics.csv 的 mem_used_gib/mem_cache_gib 来自 guest /proc。原始数据也嵌在
-  replay-result.json 的 envd_metrics 中，单位是 bytes。
+  replay-result.json 的 envd_metrics 中，单位是 bytes。mem_used = MemTotal -
+  MemAvailable：内核 si_mem_available() 只扣除 min(文件页缓存/2, wmark_low)
+  （4G guest 的 wmark_low 约 55 MiB）与一半 SReclaimable，因此 mem_used 已排除
+  绝大部分可回收文件页缓存，近似匿名页 + shmem + Slab + 页表 + vmemmap 等不可
+  回收占用，不能再减 mem_cache。mem_cache = Cached + SReclaimable（含
+  tmpfs/shmem 与非 DAX 文件页缓存）；ublk 把文件缓存留在 guest RAM，pmem 则
+  主要放在宿主机 pmem 映射中，两者不能当作同一物理池直接相减，跨模式物理
+  占用以 QEMU 总 PSS 为准。
 * host：每 2 秒读取 /proc/meminfo 和本模板 QEMU 的完整 smaps，按命令行中的
   mem/pmem/upmem backend 路径分类 VMA；内存字段单位是 KiB。summary 的 host used =
   MemTotal - MemAvailable，另保留 MemTotal - MemFree。RSS 会重复计算共享页，PSS
@@ -270,6 +280,288 @@ QEMU_MEMORY_FIELDS = (
     "qemu_pmem_pss_kib",
     "qemu_other_pss_kib",
 )
+
+AB_CHART_SCRIPT = r'''
+"""Render ublk-vs-pmem A/B SVG charts from comparison.json (runs in the venv)."""
+
+import csv
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+UBLK_COLOR = "#c0392b"
+PMEM_COLOR = "#1f6fb2"
+GOOD_COLOR = "#2e8b57"
+BAD_COLOR = "#c0392b"
+
+
+def series_by_concurrency(batches, mode, group, field, scale):
+    grouped = {}
+    for batch in batches:
+        value = ((batch.get(mode) or {}).get(group) or {}).get(field)
+        if isinstance(value, (int, float)):
+            grouped.setdefault(int(batch["concurrency"]), []).append(value / scale)
+    return {
+        conc: sum(values) / len(values)
+        for conc, values in sorted(grouped.items())
+        if values
+    }
+
+
+def savings_series(batches, name, scale):
+    grouped = {}
+    for batch in batches:
+        value = (batch.get("savings") or {}).get(name)
+        if isinstance(value, (int, float)):
+            grouped.setdefault(int(batch["concurrency"]), []).append(value / scale)
+    return {
+        conc: sum(values) / len(values)
+        for conc, values in sorted(grouped.items())
+        if values
+    }
+
+
+def plot_pair(ax, ublk, pmem, title, ylabel):
+    xs = sorted(set(ublk) | set(pmem))
+    if not xs:
+        ax.set_visible(False)
+        return
+    ux = [c for c in xs if c in ublk]
+    uy = [ublk[c] for c in ux]
+    px = [c for c in xs if c in pmem]
+    py = [pmem[c] for c in px]
+    ax.plot(ux, uy, color=UBLK_COLOR, linestyle="--", marker="o", linewidth=2, label="ublk")
+    ax.plot(px, py, color=PMEM_COLOR, linestyle="-", marker="s", linewidth=2, label="pmem")
+    common = [c for c in xs if c in ublk and c in pmem]
+    if common:
+        ax.fill_between(
+            common,
+            [ublk[c] for c in common],
+            [pmem[c] for c in common],
+            where=[pmem[c] <= ublk[c] for c in common],
+            color=GOOD_COLOR,
+            alpha=0.12,
+            interpolate=True,
+        )
+        ax.fill_between(
+            common,
+            [ublk[c] for c in common],
+            [pmem[c] for c in common],
+            where=[pmem[c] > ublk[c] for c in common],
+            color=BAD_COLOR,
+            alpha=0.12,
+            interpolate=True,
+        )
+    all_y = uy + py
+    span = max(all_y) - min(all_y)
+    pad = span * 0.16 if span > 0 else max(abs(all_y[0]) * 0.16, 1.0)
+    for cx, cy in zip(ux, uy):
+        ax.annotate(
+            f"{cy:.1f}", (cx, cy), textcoords="offset points", xytext=(0, 7),
+            ha="center", fontsize=8, color=UBLK_COLOR,
+        )
+    for cx, cy in zip(px, py):
+        ax.annotate(
+            f"{cy:.1f}", (cx, cy), textcoords="offset points", xytext=(0, -13),
+            ha="center", fontsize=8, color=PMEM_COLOR,
+        )
+    xlabel = "Concurrency"
+    if common:
+        last = common[-1]
+        base = ublk[last]
+        if base > 0 and pmem[last] != base:
+            saved_pct = (base - pmem[last]) / base * 100
+            verb = "saves" if saved_pct >= 0 else "costs"
+            xlabel = f"Concurrency   (at conc {last}: pmem {verb} {abs(saved_pct):.1f}%)"
+    ax.set_ylim(min(all_y) - pad, max(all_y) + pad)
+    ax.set_xticks(xs)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, fontsize=11)
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="best", fontsize=9)
+
+
+def save_savings(batches, path):
+    metrics = (
+        ("qemu_pss_peak_kib", "QEMU Total PSS Saved", 1024),
+        ("qemu_ram_pss_peak_kib", "Guest RAM PSS Saved", 1024),
+        ("host_mem_used_peak_kib", "Host Used Saved", 1024),
+    )
+    colors = ["#1f6fb2", "#2e8b57", "#8e44ad"]
+    fig, (ax_mib, ax_pct) = plt.subplots(1, 2, figsize=(12, 4.6))
+    xs = sorted({int(b["concurrency"]) for b in batches})
+    for (field, label, scale), color in zip(metrics, colors):
+        mib = savings_series(batches, field, scale)
+        pct = savings_series(batches, f"{field}_percent", 1)
+        offset = (0, -16) if field == "host_mem_used_peak_kib" else (0, 8)
+        for ax, data, suffix in ((ax_mib, mib, ""), (ax_pct, pct, "%")):
+            cx = [c for c in xs if c in data]
+            cy = [data[c] for c in cx]
+            if not cy:
+                continue
+            ax.plot(cx, cy, marker="o", linewidth=2, color=color, label=label)
+            for x, y in zip(cx, cy):
+                ax.annotate(
+                    f"{y:.1f}{suffix}", (x, y), textcoords="offset points",
+                    xytext=offset, ha="center", fontsize=8, color=color,
+                    bbox={"boxstyle": "square,pad=0.1", "fc": "white", "ec": "none", "alpha": 0.8},
+                )
+    ax_mib.axhline(0, color="#888888", linewidth=0.8)
+    ax_pct.axhline(0, color="#888888", linewidth=0.8)
+    ax_mib.margins(y=0.22)
+    ax_pct.margins(y=0.22)
+    for ax, title, ylabel in (
+        (ax_mib, "pmem Savings vs ublk (ublk - pmem)", "Saved MiB (positive = pmem uses less)"),
+        (ax_pct, "pmem Savings Percentage", "Saved %"),
+    ):
+        ax.set_title(title, fontsize=11)
+        ax.set_xlabel("Concurrency")
+        ax.set_ylabel(ylabel)
+        ax.set_xticks(xs)
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=9)
+    fig.tight_layout()
+    fig.savefig(path, format="svg")
+    plt.close(fig)
+
+
+def save_timeseries(ublk_dir, pmem_dir, batches, out_dir):
+    generated = []
+    run_batches = {}
+    for mode, run_dir in (("ublk", ublk_dir), ("pmem", pmem_dir)):
+        summary_path = run_dir / "summary.json"
+        if not summary_path.is_file():
+            continue
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        for item in (summary.get("benchmark") or {}).get("batches") or []:
+            run_batches[(mode, int(item["ratio"]), int(item["repeat"]))] = item
+    by_conc = {}
+    for batch in batches:
+        by_conc.setdefault(int(batch["concurrency"]), []).append(batch)
+    for conc, items in sorted(by_conc.items()):
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4.2))
+        has_data = False
+        for mode, run_dir, color, ls in (
+            ("ublk", ublk_dir, UBLK_COLOR, "--"),
+            ("pmem", pmem_dir, PMEM_COLOR, "-"),
+        ):
+            csv_path = run_dir / "benchmark-host-metrics.csv"
+            if not csv_path.is_file():
+                continue
+            with csv_path.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            for batch in items:
+                info = run_batches.get((mode, int(batch["ratio"]), int(batch["repeat"])))
+                if not info or not info.get("started_at") or not info.get("completed_at"):
+                    continue
+                started = datetime.fromisoformat(info["started_at"]).timestamp()
+                completed = datetime.fromisoformat(info["completed_at"]).timestamp()
+                window = [r for r in rows if started <= float(r["timestamp"]) <= completed]
+                if not window:
+                    continue
+                has_data = True
+                t0 = float(window[0]["timestamp"])
+                rel = [float(r["timestamp"]) - t0 for r in window]
+                axes[0].plot(
+                    rel, [float(r["qemu_pss_kib"]) / 1024 for r in window],
+                    color=color, linestyle=ls, linewidth=1.8, label=mode,
+                )
+                axes[1].plot(
+                    rel, [float(r["qemu_ram_pss_kib"]) / 1024 for r in window],
+                    color=color, linestyle=ls, linewidth=1.8, label=mode,
+                )
+        if not has_data:
+            plt.close(fig)
+            continue
+        for ax, title in zip(
+            axes,
+            (f"Concurrency {conc}: QEMU Total PSS", f"Concurrency {conc}: Guest RAM PSS"),
+        ):
+            ax.set_title(title, fontsize=11)
+            ax.set_xlabel("Elapsed seconds in batch")
+            ax.set_ylabel("MiB")
+            ax.grid(True, alpha=0.3)
+            ax.legend(fontsize=9)
+        fig.tight_layout()
+        name = f"timeseries-conc{conc}.svg"
+        fig.savefig(out_dir / name, format="svg")
+        plt.close(fig)
+        generated.append(name)
+    return generated
+
+
+def main():
+    comparison_path, out_dir, ublk_dir, pmem_dir = map(Path, sys.argv[1:5])
+    comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
+    batches = comparison["batches"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    generated = []
+
+    save_savings(batches, out_dir / "savings.svg")
+    generated.append("savings.svg")
+
+    grids = (
+        (
+            "host-qemu-memory.svg",
+            "Host / QEMU Physical Memory (batch peak)",
+            (
+                ("QEMU Total PSS", "memory", "qemu_pss_peak_kib", 1024, "MiB"),
+                ("Guest RAM PSS", "memory", "qemu_ram_pss_peak_kib", 1024, "MiB"),
+                ("pmem Host PSS (lower + upper)", "memory", "qemu_pmem_pss_peak_kib", 1024, "MiB"),
+                ("Host Used (MemTotal - MemAvailable)", "memory", "host_mem_used_peak_kib", 1024, "MiB"),
+            ),
+        ),
+        (
+            "per-vm-memory.svg",
+            "Per-VM Scaling and Private Memory (batch peak)",
+            (
+                ("QEMU Total PSS per VM", "memory", "qemu_pss_per_vm_peak_kib", 1024, "MiB / VM"),
+                ("Guest RAM PSS per VM", "memory", "qemu_ram_pss_per_vm_peak_kib", 1024, "MiB / VM"),
+                ("Guest RAM Private RSS (total)", "memory", "qemu_ram_private_peak_kib", 1024, "MiB"),
+                ("QEMU Other PSS (total)", "memory", "qemu_other_pss_peak_kib", 1024, "MiB"),
+            ),
+        ),
+        (
+            "guest-memory.svg",
+            "Guest envd Memory and Rootfs Pagecache (batch peak)",
+            (
+                ("Guest mem_used (Total - Available)", "guest_metrics", "mem_used_peak_bytes", 2**20, "MiB"),
+                ("Guest mem_used Growth (peak - first)", "guest_metrics", "mem_used_growth_bytes", 2**20, "MiB"),
+                ("Guest mem_cache (Cached + SReclaimable)", "guest_metrics", "mem_cache_peak_bytes", 2**20, "MiB"),
+                ("Rootfs Lower fincore", "memory", "rootfs_lower_fincore_peak_bytes", 2**20, "MiB"),
+            ),
+        ),
+    )
+    for filename, suptitle, panels in grids:
+        fig, axes = plt.subplots(2, 2, figsize=(12, 8.5))
+        for ax, (title, group, field, scale, ylabel) in zip(axes.flat, panels):
+            plot_pair(
+                ax,
+                series_by_concurrency(batches, "ublk", group, field, scale),
+                series_by_concurrency(batches, "pmem", group, field, scale),
+                title,
+                ylabel,
+            )
+        fig.suptitle(suptitle, fontsize=13)
+        fig.tight_layout(rect=(0, 0, 1, 0.96))
+        fig.savefig(out_dir / filename, format="svg")
+        plt.close(fig)
+        generated.append(filename)
+
+    generated.extend(save_timeseries(ublk_dir, pmem_dir, batches, out_dir))
+    print(json.dumps(generated))
+
+
+if __name__ == "__main__":
+    main()
+'''
 
 
 class HostSampler:
@@ -605,6 +897,8 @@ class Smoke:
         self.summary_md = self.run_dir / "summary.md"
         self.comparison_json = self.run_dir / "comparison.json"
         self.comparison_md = self.run_dir / "comparison.md"
+        self.comparison_html = self.run_dir / "comparison.html"
+        self.comparison_charts_dir = self.run_dir / "charts"
         self.config_path = self.run_dir / "run-config.json"
         self.stage_history = self.run_dir / "stages.jsonl"
         self.host_metrics = self.run_dir / "host-metrics.csv"
@@ -621,6 +915,15 @@ class Smoke:
 
     def _resolve_run_dir(self, output_root: Path) -> Path:
         if self.requested_stage == "ab" or output_root.name == self.mode:
+            return output_root
+        if (
+            self.requested_stage == "report"
+            and not (output_root / "run-config.json").is_file()
+            and all(
+                (output_root / mode / "summary.json").is_file()
+                for mode in ("ublk", "pmem")
+            )
+        ):
             return output_root
         mode_dir = output_root / self.mode
         if (mode_dir / "run-config.json").is_file():
@@ -721,10 +1024,30 @@ class Smoke:
             encoding="utf-8",
         )
 
+    def is_ab_report_root(self) -> bool:
+        return self.requested_stage == "report" and all(
+            (self.run_dir / mode / "summary.json").is_file()
+            and (self.run_dir / mode / "run-config.json").is_file()
+            for mode in ("ublk", "pmem")
+        )
+
     def prepare_output(self) -> None:
         if self.run_dir.exists() and not self.run_dir.is_dir():
             raise StageError(f"output path is not a directory: {self.run_dir}")
         nonempty = self.run_dir.exists() and any(self.run_dir.iterdir())
+        if self.is_ab_report_root():
+            saved = json.loads(
+                (self.run_dir / "ublk" / "run-config.json").read_text(encoding="utf-8")
+            )
+            self.base_count = saved.get("base_count", self.base_count)
+            self.ratios = saved.get("ratios", self.ratios)
+            self.repeats = saved.get("repeats", self.repeats)
+            self.total_multiplier = saved.get(
+                "total_multiplier", self.total_multiplier
+            )
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self.summary_enabled = True
+            return
         if self.requested_stage == "report" and (
             not self.args.output_dir or not self.config_path.is_file()
         ):
@@ -1163,6 +1486,9 @@ class Smoke:
             summary[f"{name}_first_bytes"] = items[0] if items else None
             summary[f"{name}_last_bytes"] = items[-1] if items else None
             summary[f"{name}_peak_bytes"] = max(items) if items else None
+            summary[f"{name}_growth_bytes"] = (
+                max(items) - items[0] if items else None
+            )
         return summary
 
     def batch_memory(self, batch: dict) -> dict:
@@ -1391,6 +1717,8 @@ class Smoke:
                 "benchmark_image_map": str(self.bench_image_map),
                 "comparison_json": str(self.comparison_json),
                 "comparison_md": str(self.comparison_md),
+                "comparison_html": str(self.comparison_html),
+                "comparison_charts_dir": str(self.comparison_charts_dir),
                 "benchmark_serve_log": str(self.log_dir / "benchmark-serve.log"),
                 "serve_log": str(self.log_dir / "serve.log"),
                 "run_config": str(self.config_path),
@@ -1475,6 +1803,7 @@ class Smoke:
                     "## virtio-pmem / ublk A/B",
                     "",
                     f"- 对比报告：`{self.comparison_md}`",
+                    f"- 折线对比图报告：`{self.comparison_html}`",
                     "- 节省 = ublk − pmem；正数表示 pmem 占用更少。",
                 ]
             )
@@ -1878,14 +2207,34 @@ class Smoke:
                 ("qemu_pmem_pss_peak_kib", "memory", "qemu_pmem_pss_peak_kib"),
                 ("qemu_other_pss_peak_kib", "memory", "qemu_other_pss_peak_kib"),
                 (
+                    "guest_mem_used_first_bytes",
+                    "guest_metrics",
+                    "mem_used_first_bytes",
+                ),
+                (
                     "guest_mem_used_peak_bytes",
                     "guest_metrics",
                     "mem_used_peak_bytes",
                 ),
                 (
+                    "guest_mem_used_growth_bytes",
+                    "guest_metrics",
+                    "mem_used_growth_bytes",
+                ),
+                (
+                    "guest_mem_cache_first_bytes",
+                    "guest_metrics",
+                    "mem_cache_first_bytes",
+                ),
+                (
                     "guest_mem_cache_peak_bytes",
                     "guest_metrics",
                     "mem_cache_peak_bytes",
+                ),
+                (
+                    "guest_mem_cache_growth_bytes",
+                    "guest_metrics",
+                    "mem_cache_growth_bytes",
                 ),
             )
             for output_name, section, field in metrics:
@@ -1960,11 +2309,27 @@ class Smoke:
         def percent(value: float | None) -> str:
             return "n/a" if value is None else f"{value:.1f}%"
 
+        def bytes_mib(value: float | None) -> str:
+            return "n/a" if value is None else f"{value / 2**20:.1f}"
+
         def saving_cell(savings: dict, name: str) -> str:
             return (
                 f"{kib_mib(savings.get(name))} "
                 f"({percent(savings.get(f'{name}_percent'))})"
             )
+
+        def byte_saving_cell(savings: dict, name: str) -> str:
+            return (
+                f"{bytes_mib(savings.get(name))} "
+                f"({percent(savings.get(f'{name}_percent'))})"
+            )
+
+        def guest_span(metrics: dict, name: str) -> str:
+            first = metrics.get(f"{name}_first_bytes")
+            peak = metrics.get(f"{name}_peak_bytes")
+            if first is None or peak is None:
+                return "n/a"
+            return f"{bytes_mib(first)}→{bytes_mib(peak)}"
 
         lines = [
             "# virtio-pmem 多沙箱内存 A/B",
@@ -2001,12 +2366,215 @@ class Smoke:
         lines.extend(
             [
                 "",
-                "各组绝对值、每 VM RAM/总 PSS、RAM private/shared、QEMU RSS、guest mem_used/mem_cache 及 MemTotal-MemFree 差值见 comparison.json。",
+                "## Guest envd 内存（MiB）",
+                "",
+                "- guest mem_used = MemTotal - MemAvailable：内核仅保留 min(文件缓存/2, wmark_low)（约 55 MiB）与一半 SReclaimable，已排除绝大部分文件页缓存，不能再减 mem_cache。",
+                "- guest mem_cache = Cached + SReclaimable（含 tmpfs/shmem 与非 DAX 文件缓存）；ublk 的 guest cache 对应 pmem 的宿主机 pmem 页，不是额外开销，跨模式物理总量以 QEMU 总 PSS 为准。",
+                "",
+                "| ratio/repeat | 并发 | ublk used 首→峰 | pmem used 首→峰 | used 峰值节省 | ublk cache 首→峰 | pmem cache 首→峰 | cache 峰值节省 |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for batch in self.comparison["batches"]:
+            savings = batch["savings"]
+            ublk_guest = batch["ublk"].get("guest_metrics") or {}
+            pmem_guest = batch["pmem"].get("guest_metrics") or {}
+            lines.append(
+                f"| {batch['ratio']}/{batch['repeat']} | {batch['concurrency']} | "
+                f"{guest_span(ublk_guest, 'mem_used')} | {guest_span(pmem_guest, 'mem_used')} | "
+                f"{byte_saving_cell(savings, 'guest_mem_used_peak_bytes')} | "
+                f"{guest_span(ublk_guest, 'mem_cache')} | {guest_span(pmem_guest, 'mem_cache')} | "
+                f"{byte_saving_cell(savings, 'guest_mem_cache_peak_bytes')} |"
+            )
+        lines.extend(
+            [
+                "",
+                "各组绝对值、每 VM RAM/总 PSS、RAM private/shared、QEMU RSS、guest mem_used/mem_cache 首末峰值与增长量及 host MemTotal-MemFree 差值见 comparison.json。",
                 "各组完整的 lower/upper、memory.raw fincore 见各自 pagecache CSV；块设备 page cache 以 QEMU RAM VMA 的 smaps 为准。",
                 "TCG 可做内存结构对照；耗时与性能结论必须在 KVM 上复测。",
             ]
         )
+        charts = self.write_comparison_charts(ublk_dir, pmem_dir)
+        if charts:
+            titles = {
+                "savings.svg": "pmem 收益随并发变化",
+                "host-qemu-memory.svg": "宿主机 / QEMU 物理内存随并发变化",
+                "per-vm-memory.svg": "每 VM 扩展性与私有内存随并发变化",
+                "guest-memory.svg": "Guest 内部内存与 Pagecache 随并发变化",
+            }
+            lines.extend(
+                [
+                    "",
+                    "## 折线对比图",
+                    "",
+                    f"- 自包含 HTML 报告：[comparison.html]({self.comparison_html.name})",
+                    "",
+                ]
+            )
+            for name in charts:
+                title = titles.get(name, f"批次时序对比（{name}）")
+                lines.extend([f"### {title}", "", f"![{title}](charts/{name})", ""])
         self.comparison_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if charts:
+            self.write_comparison_html(ublk_dir, pmem_dir, charts)
+
+    def write_comparison_charts(self, ublk_dir: Path, pmem_dir: Path) -> list[str]:
+        if not self.python.is_file():
+            self.log(f"missing {self.python}; skipping A/B charts (run --stage build first)")
+            return []
+        self.stage = "ab-charts"
+        if self.comparison_charts_dir.exists():
+            shutil.rmtree(self.comparison_charts_dir)
+        result = subprocess.run(
+            [
+                str(self.python),
+                "-c",
+                AB_CHART_SCRIPT,
+                str(self.comparison_json),
+                str(self.comparison_charts_dir),
+                str(ublk_dir),
+                str(pmem_dir),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode:
+            raise StageError(f"A/B chart generation failed: {result.stderr.strip()}")
+        return json.loads(result.stdout)
+
+    def write_comparison_html(
+        self, ublk_dir: Path, pmem_dir: Path, charts: list[str]
+    ) -> None:
+        self.stage = "ab-html"
+        comparison = self.comparison
+        batches = comparison["batches"]
+        last = batches[-1]
+        last_savings = last["savings"]
+
+        def card(title: str, field: str, unit: str, scale: float) -> str:
+            value = last_savings.get(field)
+            pct = last_savings.get(f"{field}_percent")
+            if value is None:
+                return ""
+            pct_text = f"{pct:.1f}%" if isinstance(pct, (int, float)) else "n/a"
+            css = "good" if value >= 0 else "bad"
+            verb = "节省" if value >= 0 else "多出"
+            return (
+                f'<div class="card"><div class="card-title">{title}（并发 {last["concurrency"]}）</div>'
+                f'<div class="card-value {css}">{abs(value) / scale:,.1f} {unit}</div>'
+                f'<div class="card-sub">{verb} {pct_text}（ublk − pmem）</div></div>'
+            )
+
+        cards = "".join(
+            (
+                card("QEMU 总 PSS", "qemu_pss_peak_kib", "MiB", 1024),
+                card("Guest RAM PSS", "qemu_ram_pss_peak_kib", "MiB", 1024),
+                card("Host Used", "host_mem_used_peak_kib", "MiB", 1024),
+                card("Guest mem_cache 峰值", "guest_mem_cache_peak_bytes", "MiB", 2**20),
+            )
+        )
+        titles = {
+            "savings.svg": "1. pmem 收益随并发变化",
+            "host-qemu-memory.svg": "2. 宿主机 / QEMU 物理内存随并发变化",
+            "per-vm-memory.svg": "3. 每 VM 扩展性与私有内存随并发变化",
+            "guest-memory.svg": "4. Guest 内部内存与 Pagecache 随并发变化",
+        }
+        chart_sections = []
+        for name in charts:
+            heading = titles.get(name, f"5. 批次时序对比（{name}）")
+            svg = (self.comparison_charts_dir / name).read_text(encoding="utf-8")
+            svg = svg[svg.find("<svg") :]
+            chart_sections.append(f"<section><h2>{heading}</h2>{svg}</section>")
+
+        def mib(value: float | None) -> str:
+            return "n/a" if value is None else f"{value / 1024:,.1f}"
+
+        def bmib(value: float | None) -> str:
+            return "n/a" if value is None else f"{value / 2**20:,.1f}"
+
+        rows = []
+        for batch in batches:
+            s = batch["savings"]
+            um = batch["ublk"].get("memory") or {}
+            pm = batch["pmem"].get("memory") or {}
+            ug = batch["ublk"].get("guest_metrics") or {}
+            pg = batch["pmem"].get("guest_metrics") or {}
+            rows.append(
+                "<tr>"
+                f"<td>{batch['ratio']}/{batch['repeat']}</td><td>{batch['concurrency']}</td>"
+                f"<td>{mib(um.get('qemu_pss_peak_kib'))}</td><td>{mib(pm.get('qemu_pss_peak_kib'))}</td>"
+                f"<td>{mib(um.get('qemu_ram_pss_peak_kib'))}</td><td>{mib(pm.get('qemu_ram_pss_peak_kib'))}</td>"
+                f"<td>{mib(pm.get('qemu_pmem_pss_peak_kib'))}</td>"
+                f"<td>{mib(um.get('host_mem_used_peak_kib'))}</td><td>{mib(pm.get('host_mem_used_peak_kib'))}</td>"
+                f"<td>{bmib(ug.get('mem_used_peak_bytes'))}</td><td>{bmib(pg.get('mem_used_peak_bytes'))}</td>"
+                f"<td>{bmib(ug.get('mem_cache_peak_bytes'))}</td><td>{bmib(pg.get('mem_cache_peak_bytes'))}</td>"
+                "</tr>"
+            )
+        config = {
+            key: comparison.get(key)
+            for key in ("base_count", "ratios", "repeats", "total_multiplier")
+        }
+        accel = json.loads((ublk_dir / "summary.json").read_text(encoding="utf-8")).get(
+            "host", {}
+        ).get("accel", "unknown")
+        html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>virtio-pmem vs ublk 多沙箱内存 A/B</title>
+<style>
+body {{ font-family: -apple-system, "Noto Sans CJK SC", "Segoe UI", sans-serif; margin: 0; background: #f6f8fa; color: #1f2328; }}
+main {{ max-width: 1280px; margin: 0 auto; padding: 24px; }}
+h1 {{ margin-bottom: 4px; }} h2 {{ margin-top: 32px; font-size: 18px; }}
+.meta, .note {{ color: #57606a; font-size: 13px; line-height: 1.6; }}
+.cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin: 20px 0; }}
+.card {{ background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; }}
+.card-title {{ font-size: 13px; color: #57606a; }}
+.card-value {{ font-size: 26px; font-weight: 700; margin: 6px 0; }}
+.card-sub {{ font-size: 12px; color: #57606a; }}
+.good {{ color: #1a7f37; }} .bad {{ color: #cf222e; }}
+section {{ background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 16px; margin-bottom: 20px; }}
+section svg {{ width: 100%; height: auto; }}
+table {{ width: 100%; border-collapse: collapse; background: #fff; font-size: 13px; }}
+th, td {{ border: 1px solid #d0d7de; padding: 6px 8px; text-align: right; }}
+th {{ background: #f0f3f6; }} td:nth-child(-n+2), th:nth-child(-n+2) {{ text-align: center; }}
+a {{ color: #0969da; }}
+</style>
+</head>
+<body><main>
+<h1>virtio-pmem vs ublk 多沙箱内存 A/B</h1>
+<div class="meta">
+生成时间：{now_iso()}；加速方式：{accel}；并发参数：{config}；repeat 批次取均值。<br>
+ublk 基线：<code>{ublk_dir}</code>（<a href="ublk/benchmark/index.html">ublk 单组报告</a>）；
+pmem 实验组：<code>{pmem_dir}</code>（<a href="pmem/benchmark/index.html">pmem 单组报告</a>）。
+</div>
+<div class="cards">{cards}</div>
+<div class="note">
+口径：各点为批次采样窗口内峰值的均值；guest mem_used = MemTotal − MemAvailable（已排除绝大部分可回收文件页缓存，不能再减 mem_cache）；
+guest mem_cache = Cached + SReclaimable（ublk 把文件缓存放在 guest RAM，pmem 主要放在宿主机 pmem 映射中），跨模式物理总量以 QEMU 总 PSS 为准。
+TCG 仅用于功能与内存结构验证，性能结论请在 KVM 复测。
+</div>
+{''.join(chart_sections)}
+<section>
+<h2>6. 峰值数据汇总（MiB）</h2>
+<table>
+<thead><tr>
+<th>ratio/repeat</th><th>并发</th>
+<th>ublk QEMU PSS</th><th>pmem QEMU PSS</th>
+<th>ublk RAM PSS</th><th>pmem RAM PSS</th><th>pmem host PSS</th>
+<th>ublk host used</th><th>pmem host used</th>
+<th>ublk mem_used</th><th>pmem mem_used</th>
+<th>ublk mem_cache</th><th>pmem mem_cache</th>
+</tr></thead>
+<tbody>{''.join(rows)}</tbody>
+</table>
+</section>
+</main></body></html>
+"""
+        self.comparison_html.write_text(html, encoding="utf-8")
 
     def ab_child(self, name: str, stage: str, mode: str) -> None:
         command = [
@@ -2042,11 +2610,16 @@ class Smoke:
             self.ab_child(f"ab-{mode}-build", "build", mode)
         for mode in modes:
             self.ab_child(f"ab-{mode}-bench", "bench", mode)
-        self.write_comparison(self.run_dir / "ublk", self.run_dir / "pmem")
         for mode in modes:
             self.ab_child(f"ab-{mode}-report", "report", mode)
+        self.write_comparison(self.run_dir / "ublk", self.run_dir / "pmem")
 
     def report_stage(self) -> None:
+        if self.is_ab_report_root():
+            for mode in ("ublk", "pmem"):
+                self.ab_child(f"ab-{mode}-report", "report", mode)
+            self.write_comparison(self.run_dir / "ublk", self.run_dir / "pmem")
+            return
         found = False
         failed = []
         if self.load_results(self.replay_dir):
