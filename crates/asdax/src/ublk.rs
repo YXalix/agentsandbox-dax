@@ -142,14 +142,6 @@ impl SharedDevice {
 }
 
 impl DevicePool {
-    pub async fn acquire_loop(
-        self: &Arc<Self>,
-        cfg: &Config,
-        backing: &Path,
-    ) -> Result<SharedDevice> {
-        self.acquire(cfg, backing, true).await
-    }
-
     pub async fn acquire_loop_buffered(
         self: &Arc<Self>,
         cfg: &Config,
@@ -209,10 +201,6 @@ pub fn device_path(id: u32) -> PathBuf {
     PathBuf::from(format!("/dev/ublkb{id}"))
 }
 
-pub async fn add_loop(cfg: &Config, backing: &Path) -> Result<Device> {
-    add_loop_with_io(cfg, backing, true, true).await
-}
-
 async fn add_loop_with_io(
     cfg: &Config,
     backing: &Path,
@@ -235,6 +223,19 @@ pub async fn create_upper(cfg: &Config, dir: &Path, size: u64) -> Result<(PathBu
     Ok((device.path(), device))
 }
 
+/// A sandbox's single-layer rootfs: a COW ublk device over the shared
+/// template image.  The daemon opens the origin read-only, so guest writes
+/// only ever land in the per-sandbox sparse cow file, which is sized like the
+/// origin (its ext4 already reserves the writable `--disk` space).
+pub async fn create_rootfs_cow(cfg: &Config, dir: &Path, origin: &Path) -> Result<Device> {
+    let size = std::fs::metadata(origin)
+        .with_context(|| format!("stat rootfs origin {}", origin.display()))?
+        .len();
+    let cow = dir.join("rootfs-cow.raw");
+    std::fs::File::create(&cow)?.set_len(size)?;
+    add_cow_with_id(cfg, dir, origin, &cow, "rootfs-ublk.id").await
+}
+
 /// A per-VM ext4 upper mapped as a writable virtio-pmem device instead of a
 /// virtio-blk disk: the guest mounts it with `dax=always`, so overlay writes
 /// land directly in the file's host pages.  The size is padded up to 2 MiB
@@ -249,7 +250,7 @@ pub async fn create_pmem_upper(dir: &Path, size: u64) -> Result<PathBuf> {
     Ok(backing)
 }
 
-pub async fn make_rootfs(backing: &Path, rootfs: &Path) -> Result<()> {
+pub async fn make_rootfs(backing: &Path, rootfs: &Path, extra: u64) -> Result<()> {
     let output = Command::new("du")
         .args(["-sk", "--apparent-size"])
         .arg(rootfs)
@@ -269,7 +270,13 @@ pub async fn make_rootfs(backing: &Path, rootfs: &Path) -> Result<()> {
         .parse::<u64>()
         .context("parse rootfs size")?;
     let used = used_kib.saturating_mul(1024);
-    let image_size = used.saturating_add(used / 5).saturating_add(128 << 20);
+    // `extra` is writable space baked into the filesystem itself: the
+    // single-layer ublk root has no separate upper disk, so its `--disk`
+    // capacity lives in the ext4 free space.
+    let image_size = used
+        .saturating_add(used / 5)
+        .saturating_add(128 << 20)
+        .saturating_add(extra);
     std::fs::File::create(backing)?.set_len(image_size)?;
     make_ext4(backing, Some(rootfs)).await
 }
@@ -289,9 +296,19 @@ pub async fn make_ext4(backing: &Path, rootfs: Option<&Path>) -> Result<()> {
 }
 
 pub async fn add_cow(cfg: &Config, dir: &Path, origin: &Path, cow: &Path) -> Result<Device> {
+    add_cow_with_id(cfg, dir, origin, cow, "memory-ublk.id").await
+}
+
+async fn add_cow_with_id(
+    cfg: &Config,
+    dir: &Path,
+    origin: &Path,
+    cow: &Path,
+    id_name: &str,
+) -> Result<Device> {
     let (id, _) = client(cfg).create_cow(origin, cow).await?;
     wait_device(id).await?;
-    std::fs::write(dir.join("memory-ublk.id"), format!("{id}\n"))?;
+    std::fs::write(dir.join(id_name), format!("{id}\n"))?;
     Ok(Device { id })
 }
 

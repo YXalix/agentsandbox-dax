@@ -89,8 +89,9 @@ dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R" \
 ```
 
 `ab` 自动构建并依次运行 `ublk` 基线和 `pmem` 实验组，runner 与并发参数完全一致。
-ublk 将 OCI 各层扁平化为**单个 `rootfs.ext4`**，通过 direct-I/O ublk 读 lower、
-每沙箱 `upper.ext4` 写入；pmem 仍为 `rootfs.erofs + upper-pmem.ext4`。两组完整结果
+ublk 将 OCI 各层扁平化为**单个 `rootfs.ext4`**，每沙箱一个 COW ublk 设备（稀疏
+`rootfs-cow.raw`）叠加其上，guest 直接 rw 挂载、无 overlayfs，`--disk` 容量预留进
+ext4；pmem 仍为 `rootfs.erofs + upper-pmem.ext4`。两组完整结果
 分别在 `R/ublk/`、`R/pmem/`。两组 RAM 都使用同一个共享 buffered loop 块设备上的
 `MAP_PRIVATE` 映射，避免把 RAM 后端差异混入 rootfs 收益。`R/comparison.md` 分列
 guest RAM PSS、pmem lower/upper/host PSS、QEMU other/总 PSS 与 host used 差值，
@@ -147,8 +148,8 @@ comparison.json / comparison.md # ab 同并发内存差值与百分比（仅 ab�
 
 `pagecache-metrics.csv` 的 `kind` 区分 `pmem_lower`（共享 `rootfs.erofs`）、
 `pmem_upper`（每沙箱 `upper-pmem.ext4`）、`ublk_rootfs`（单层 `rootfs.ext4`）、
-`ublk_upper`（每沙箱 `upper.ext4`）和 `ublk_memory_base`（模板 `memory.raw`）；
-以 `sandbox_id/path` 追溯对象。ublk rootfs/upper direct-I/O 的 fincore 接近 0
+`ublk_rootfs_cow`（每沙箱 `rootfs-cow.raw`）和 `ublk_memory_base`（模板 `memory.raw`）；
+以 `sandbox_id/path` 追溯对象。ublk rootfs/cow direct-I/O 的 fincore 接近 0
 是预期；ublk/pmem RAM 都没有 memory-cow 通道。host used 按
 `MemTotal - MemAvailable` 汇总，另有 `MemTotal - MemFree`。QEMU 按本次服务的
 进程树识别，并按 mem/pmem/upmem backend 拆出 RAM、pmem lower/upper 和 other 的
@@ -517,8 +518,10 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
   每台沙箱的写入落在自己私有的第二块 pmem1（`share=on,readonly=off`，guest 以
   `ext4 -o rw,dax=always` 挂为 overlay upper）；guest 内 overlayfs 组合，全程无
   virtio-blk。
-- **ublk（基线组）**：rootfs lower 是同模板共享的 direct-I/O ublk ext4 块设备
-  （模板目录里的 `rootfs.ext4`），guest 用普通块设备 + 自己的 page cache。
+- **ublk（基线组）**：单层 rootfs（AgentENV 风格）——每沙箱一个 COW ublk 设备
+  （稀疏 `rootfs-cow.raw`）叠加在模板共享的 `rootfs.ext4` 上，guest 直接
+  `mount -o rw /dev/vda`，无 lower/upper、无 overlayfs；`--disk` 容量已预留进
+  模板 ext4 的空闲空间。
 
 ## B4 单条回放参数与结果判读
 
@@ -579,10 +582,11 @@ asdax 侧的并发约束：
 
 要回答的问题是「rootfs 文件页跨沙箱共享到底省多少」。
 
-- **基线组 `--mode ublk`（原始方案）**：rootfs lower 是同模板共享的 direct-I/O ublk
-  ext4 块设备，**guest 自己维护 page cache**——每个 guest 读过的文件页都填在各自
-  guest RAM 里（写入触发 COW，变成每沙箱私有内存），N 台沙箱读同一份文件就是 N 份。
-  宿主 page cache 不参与：ublk server 对 backing 文件走 O_DIRECT，`fincore` 恒 ≈0。
+- **基线组 `--mode ublk`（单层 COW rootfs）**：每沙箱一个 COW ublk 设备叠加在同
+  模板共享的 `rootfs.ext4` 上（ublk server 对 origin/cow 走 O_DIRECT），guest 直接
+  rw 挂载这唯一的一块盘，**guest 自己维护 page cache**——每个 guest 读过的文件页
+  都填在各自 guest RAM 里（写入触发 COW，落在每沙箱私有的稀疏 cow 文件），N 台沙箱
+  读同一份文件就是 N 份。宿主 page cache 不参与，`fincore` 恒 ≈0。
 - **实验组 `--mode pmem`**：文件页留在宿主机 page cache（QEMU 共享映射 `rootfs.erofs`），
   全组只付一份，guest 只付 vmemmap 物化。
 

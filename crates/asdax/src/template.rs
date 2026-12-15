@@ -189,7 +189,9 @@ pub struct BuildArgs {
     #[arg(long = "env", value_parser = parse_env)]
     pub env: Vec<(String, String)>,
 
-    /// Disk size of each sandbox's writable ext4 upper; sparse, so only content costs space
+    /// Writable space per sandbox; sparse, so only content costs space.  For
+    /// ublk templates, whose single-layer rootfs has no separate upper disk,
+    /// this capacity is reserved inside the ext4 image itself.
     #[arg(long, default_value = "20G", value_parser = parse_size)]
     pub disk: u64,
 
@@ -223,6 +225,10 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     anyhow::ensure!(
         args.mode != Mode::Pmem || args.lower == LowerFs::Erofs,
         "pmem requires --lower erofs: the image itself becomes the pmem device"
+    );
+    anyhow::ensure!(
+        args.mode != Mode::Ublk || args.lower == LowerFs::Ext4,
+        "ublk mounts the single-layer rootfs read-write; it needs --lower ext4"
     );
     anyhow::ensure!(
         !args.upper_pmem || args.mode == Mode::Pmem,
@@ -289,14 +295,34 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
 
     let started = Instant::now();
     let backing = dir.join(args.lower.backing_name());
+    // The single-layer ublk rootfs has no separate upper disk: its writable
+    // `--disk` capacity is baked into the ext4 image.  Scope the OCI lower
+    // cache by mode (and, for ublk, by disk size) so a lower built for one
+    // mode is never reused where its size would be wrong.
+    let (lower_extra, cache_scope) = if args.mode == Mode::Ublk {
+        (
+            args.disk,
+            format!("{}-{}", args.mode.name(), args.disk),
+        )
+    } else {
+        (0, args.mode.name().to_string())
+    };
     let (rootfs, mut image) = match (&args.image, &args.rootfs) {
         (Some(image), _) => {
             // regctl pulls the image; oci.rs applies the layers, formats the
             // lower (cached by manifest digest) and links it into `backing`.
             // The unpacked tree stays in the scratch, unless the cached lower
             // made the extraction unnecessary.
-            let source =
-                oci::convert_image_to_lower(cfg, image, args.lower, &scratch, &backing).await?;
+            let source = oci::convert_image_to_lower(
+                cfg,
+                image,
+                args.lower,
+                &scratch,
+                &backing,
+                lower_extra,
+                &cache_scope,
+            )
+            .await?;
             (source.tree, source.settings)
         }
         (None, Some(rootfs)) => (Some(rootfs.canonicalize()?), ImageSettings::default()),
@@ -324,7 +350,14 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     // The OCI path already built and linked the lower; a `--rootfs` input is
     // formatted here, uncached.
     if args.image.is_none() {
-        oci::format_lower(cfg, args.lower, rootfs.as_deref().unwrap(), &backing).await?;
+        oci::format_lower(
+            cfg,
+            args.lower,
+            rootfs.as_deref().unwrap(),
+            &backing,
+            lower_extra,
+        )
+        .await?;
     }
     // The pmem backend maps the image as device RAM: pad it up to 2 MiB and
     // record the exact size so every sandbox maps the same amount.
@@ -355,15 +388,13 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         let mut devices = Vec::new();
         let root = match meta.mode {
             Mode::Ublk => {
-                let lower = ublk::add_loop(cfg, &meta.backing).await?;
-                let lower_path = lower.path();
-                devices.push(lower);
-                let (upper, device) = ublk::create_upper(cfg, &scratch, meta.disk).await?;
+                // The template VM carries the same single-layer COW root a
+                // sandbox gets; the snapshot is taken at the gate, before
+                // the guest ever mounts it.
+                let device = ublk::create_rootfs_cow(cfg, &scratch, &meta.backing).await?;
+                let path = device.path();
                 devices.push(device);
-                Root::Ublk {
-                    lower: lower_path,
-                    upper,
-                }
+                Root::Ublk { device: path }
             }
             Mode::Pmem => {
                 let upper = if meta.upper_pmem {

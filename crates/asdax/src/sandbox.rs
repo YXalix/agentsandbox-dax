@@ -251,18 +251,13 @@ impl App {
         let prepared = async {
             let root = match meta.mode {
                 Mode::Ublk => {
-                    let lower = self
-                        .device_pool
-                        .acquire_loop(&self.cfg, &meta.backing)
-                        .await?;
-                    let lower_path = lower.path();
-                    shared_devices.push(lower);
-                    let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
+                    // Single-layer rootfs: one per-sandbox COW ublk device
+                    // over the shared template image; the guest mounts it
+                    // read-write directly, with no upper disk or overlayfs.
+                    let device = ublk::create_rootfs_cow(&self.cfg, dir, &meta.backing).await?;
+                    let path = device.path();
                     devices.push(device);
-                    Root::Ublk {
-                        lower: lower_path,
-                        upper,
-                    }
+                    Root::Ublk { device: path }
                 }
                 // The shared lower is the template's image file; every
                 // sandbox QEMU maps it read-only through its pmem backend.
@@ -447,7 +442,7 @@ async fn teardown(cfg: &Config, dir: &Path) {
 }
 
 async fn delete_stale_devices(cfg: &Config, dir: &Path) {
-    for name in ["memory-ublk.id", "upper-ublk.id"] {
+    for name in ["memory-ublk.id", "rootfs-ublk.id", "upper-ublk.id"] {
         let Ok(id) = std::fs::read_to_string(dir.join(name)) else {
             continue;
         };

@@ -54,19 +54,26 @@ pub(crate) struct ImageSource {
 
 /// Fill `backing` with the read-only lower for `image`, extracting layer
 /// blobs through `scratch` when the cache does not already hold it.
+///
+/// `extra` is writable space baked into the filesystem (the single-layer
+/// ublk rootfs reserves its `--disk` capacity inside the ext4 image);
+/// `cache_scope` keeps such mode-specific lowers apart in the OCI lower
+/// cache.
 pub(crate) async fn convert_image_to_lower(
     cfg: &Config,
     image: &str,
     format: LowerFs,
     scratch: &Path,
     backing: &Path,
+    extra: u64,
+    cache_scope: &str,
 ) -> Result<ImageSource> {
     let started = std::time::Instant::now();
     let manifest = fetch_manifest(&cfg.regctl, image).await?;
     let settings = fetch_settings(&cfg.regctl, &manifest.reference, &manifest.value).await?;
     let digest_hex = manifest.digest_hex();
 
-    let cache_dir = cfg.cache().join("lower").join(&digest_hex);
+    let cache_dir = cfg.cache().join("lower").join(&digest_hex).join(cache_scope);
     let cached = cache_dir.join(format.backing_name());
     if cached.is_file() {
         link_or_copy(&cached, backing)?;
@@ -106,7 +113,7 @@ pub(crate) async fn convert_image_to_lower(
     // cannot leave a half-formatted image at the cached path.
     let writing = cache_dir.join(format!("{}.tmp", format.backing_name()));
     std::fs::create_dir_all(&cache_dir)?;
-    format_lower(cfg, format, &staging, &writing).await?;
+    format_lower(cfg, format, &staging, &writing, extra).await?;
     std::fs::rename(&writing, &cached)?;
     link_or_copy(&cached, backing)?;
     info!(
@@ -126,14 +133,17 @@ pub(crate) async fn convert_image_to_lower(
 
 /// Format an extracted rootfs tree into `backing`, bypassing the cache (used
 /// for `--rootfs` directory input, where there is no image digest to key on).
+/// `extra` reserves writable space inside the filesystem (see
+/// [`convert_image_to_lower`]).
 pub(crate) async fn format_lower(
     cfg: &Config,
     format: LowerFs,
     rootfs: &Path,
     backing: &Path,
+    extra: u64,
 ) -> Result<()> {
     match format {
-        LowerFs::Ext4 => crate::ublk::make_rootfs(backing, rootfs).await,
+        LowerFs::Ext4 => crate::ublk::make_rootfs(backing, rootfs, extra).await,
         LowerFs::Erofs => {
             util::run(&cfg.mkfs_erofs, &[backing.as_os_str(), rootfs.as_os_str()]).await
         }

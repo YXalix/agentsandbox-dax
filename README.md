@@ -10,18 +10,18 @@
 
 | 模式 | rootfs lower | 模板内存 | 用途 |
 | --- | --- | --- | --- |
-| `ublk` | server 按需创建并共享的 direct-I/O ublk ext4 设备 | server 共享 buffered ublk，各 QEMU 使用 `MAP_PRIVATE` | 纯块设备对照组 |
+| `ublk` | 每沙箱一个 COW ublk 设备（稀疏 `rootfs-cow.raw`）叠加在模板共享的 `rootfs.ext4` 上，guest 直接 rw 挂载、无 overlayfs | server 共享 buffered ublk，各 QEMU 使用 `MAP_PRIVATE` | 纯块设备对照组 |
 | `dax` | 宿主机可写挂载 ext4，经 virtiofs DAX 暴露给 guest 的只读 lower | 每沙箱 direct-I/O ublk COW，QEMU 共享映射 | 验证宿主机文件 page cache 跨 guest 共享 |
 | `nodax` | 与 `dax` 相同，但不启用 DAX | 与 `dax` 相同 | virtiofs 无 DAX 对照组；仅支持 KVM |
 | `pmem` | 同模板共享的 `rootfs.erofs` 文件，经 virtio-pmem 暴露给 guest（`dax=always` 挂载） | 与 `ublk` 相同：server 共享 buffered ublk，各 QEMU 使用 `MAP_PRIVATE` | 不经 FUSE/virtiofsd 的宿主机 page cache 跨 guest 共享 |
 
-所有模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后 upper 被删除。`dax/nodax` 的宿主机 ext4 lower 使用 `rw,noatime` 挂载，仅用于让 DAX `setupmapping` 能以 `O_RDWR` 打开文件并建立可写共享 memslot；guest 中的 lower 仍为只读。这个权限模型面向可信沙箱验证，不适用于需要防止 guest 或 virtiofsd 篡改共享 lower 的不可信租户。
+除 `ublk` 外的模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后 upper 被删除。`ublk` 模式是单层 rootfs（AgentENV 风格）：COW 在宿主机块设备层完成，guest 直接读写挂载唯一的一块 virtio-blk。`dax/nodax` 的宿主机 ext4 lower 使用 `rw,noatime` 挂载，仅用于让 DAX `setupmapping` 能以 `O_RDWR` 打开文件并建立可写共享 memslot；guest 中的 lower 仍为只读。这个权限模型面向可信沙箱验证，不适用于需要防止 guest 或 virtiofsd 篡改共享 lower 的不可信租户。
 
 `pmem` 模式必须 `--lower erofs`：模板的 `rootfs.erofs` 在构建时补齐到 2 MiB 边界并记录大小（`backing_size`），每台沙箱的 QEMU 以 `memory-backend-file share=on,readonly=on` 直接映射同一个镜像文件作为 virtio-pmem 设备；guest 把 `/dev/pmem0` 以 `erofs -o ro,dax=always` 挂到 overlayfs 下面。FS-DAX 读取直接落在 QEMU 映射的宿主机 page cache 页上，因此同一模板的 N 台沙箱只付一份文件页，也不需要 virtiofsd。`dev/pmem-shared-smoke.sh [名字]` 用两台沙箱验证这一点：fincore 显示镜像只驻留一份、两台 QEMU 的 pagemap 在 pmem 后端 VMA 上解析出相同 PFN、guest `Cached` 读取前后保持不变。
 
 `pmem` 模式加 `--upper-pmem` 时，每台沙箱的可写 upper 也放进自己的第二块 virtio-pmem（`share=on,readonly=off` 的私有文件，尺寸即 `--disk`）：guest 把 `/dev/pmem1` 以 `ext4 -o rw,dax=always` 挂为 overlay upper，overlay 写入同样直接落在文件页上，全程没有 virtio-blk。恢复后的 virtio-pmem flush 依赖 `patches/qemu/0005`（上游 virtio-pmem 没有注册 vmstate，快照恢复后第一次 flush 会因 vring 序号失配而 EIO）。
 
-`ublk` 和 `pmem` 都通过 server 的共享内存设备池共享模板 RAM 的宿主 page cache：各 QEMU 以 `MAP_PRIVATE` 映射同一个 buffered loop 块设备，写入后才产生各 VM 的私有匿名页。设备按 backing 文件和 I/O 模式复用，最后一个沙箱退出时回收；模板本身不再持久占用 ublk。`pmem` 相对 `ublk` 的内存差异因此可归到 rootfs/upper 通道，不会再混入不同的 RAM COW 后端。`dax` 的主要增量收益是 rootfs 文件页共享，不能把两种模式的全部内存差异都解释为 virtiofsd 的收益。
+`ublk` 和 `pmem` 都通过 server 的共享内存设备池共享模板 RAM 的宿主 page cache：各 QEMU 以 `MAP_PRIVATE` 映射同一个 buffered loop 块设备，写入后才产生各 VM 的私有匿名页。内存设备按 backing 文件和 I/O 模式复用，最后一个沙箱退出时回收；模板本身不再持久占用 ublk。`pmem` 相对 `ublk` 的内存差异因此可归到 rootfs 通道，不会再混入不同的 RAM COW 后端。`dax` 的主要增量收益是 rootfs 文件页共享，不能把两种模式的全部内存差异都解释为 virtiofsd 的收益。
 
 ### DAXFS 对照组（dev 层面）
 
@@ -250,7 +250,8 @@ build/state/templates/<name>/
 
 build/state/sandboxes/<id>/
   memory-cow.raw         # dax/nodax 的稀疏私有内存 upper
-  upper.ext4
+  rootfs-cow.raw         # ublk 的稀疏私有 rootfs COW（--disk 容量已预留进模板 ext4）
+  upper.ext4             # dax/nodax/pmem(非 --upper-pmem) 的可写 upper
   qemu.log
   vfsd.log
   console.log
@@ -259,7 +260,7 @@ build/state/sandboxes/<id>/
 
 `qmp.sock`、`gate.sock` 和 `vfsd.sock` 位于 `runtime` 指向的短路径，不使用沙箱状态目录，因此 checkout 路径超过 Unix socket 的 `SUN_LEN` 限制也能启动。运行目录随 VM 销毁自动删除，服务重启时也会通过 `runtime` 链接清理陈旧目录。可用 `ASDAX_RUNTIME_DIR` 或全局 `--runtime-dir` 修改位置。
 
-`asdax template delete <name>...` 先检查占用，再清理旧格式模板或 server 池遗留的 ublk 设备、卸载 `lower`，最后删除目录。ublk 模式的 rootfs/内存设备由 server 池按需创建，最后一个沙箱退出时删除；server 重启也会按 backing 路径清理遗留设备。`meta.json` 无法读取的模板（例如中断的构建留下的）同样可以删除，但其中断前创建的设备可能残留，可用 `ublk list` 检查。有沙箱进程仍在使用模板时命令会拒绝执行并给出进程号，先删除这些沙箱：`asdax sandbox list --template <name>`。
+`asdax template delete <name>...` 先检查占用，再清理旧格式模板或 server 池遗留的 ublk 设备、卸载 `lower`，最后删除目录。ublk 模式的 rootfs 是每沙箱 COW 设备（内存设备由 server 池按需创建），最后一个沙箱退出时删除；server 重启也会按 backing 路径清理遗留设备。`meta.json` 无法读取的模板（例如中断的构建留下的）同样可以删除，但其中断前创建的设备可能残留，可用 `ublk list` 检查。有沙箱进程仍在使用模板时命令会拒绝执行并给出进程号，先删除这些沙箱：`asdax sandbox list --template <name>`。
 
 可通过全局参数或对应 `ASDAX_*` 环境变量覆盖 QEMU、virtiofsd、内核、initramfs、ublk 和状态目录路径，详见：
 

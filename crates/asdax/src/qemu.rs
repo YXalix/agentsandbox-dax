@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::qmp::Qmp;
-use crate::template::{LowerFs, TemplateMeta};
+use crate::template::TemplateMeta;
 use crate::ublk;
 use crate::util;
 
@@ -30,7 +30,8 @@ pub enum Mode {
     Dax,
     /// virtiofs without DAX: the guest keeps its own page cache.
     Nodax,
-    /// The lower and the writable upper on separate direct-I/O ublk devices.
+    /// Single-layer rootfs: one per-sandbox COW ublk device, mounted
+    /// read-write directly; no upper disk, no overlayfs.
     Ublk,
     /// The shared EROFS lower in a virtio-pmem device: the guest mounts it
     /// with `dax=always`, so reads land directly on the host page cache the
@@ -77,8 +78,9 @@ impl Accel {
 pub enum Root {
     /// Read-only ext4 share and a writable upper on /dev/vda.
     VirtioFs { shared: PathBuf, upper: PathBuf },
-    /// Read-only ext4 on /dev/vda and a writable upper on /dev/vdb.
-    Ublk { lower: PathBuf, upper: PathBuf },
+    /// Writable ext4 on /dev/vda, a per-sandbox COW ublk device the guest
+    /// mounts as its whole root filesystem.
+    Ublk { device: PathBuf },
     /// The shared read-only EROFS lower in a virtio-pmem device and a
     /// writable upper on /dev/vda.
     Pmem { lower: PathBuf, upper: PathBuf },
@@ -209,28 +211,16 @@ fn extend_root_args(
                 "virtio-blk-pci,drive=upper,addr=0x3".into(),
             ]);
         }
-        Root::Ublk { lower, upper } => {
+        Root::Ublk { device } => {
             append.push_str(" aenv_root=ublk");
-            // The guest mounts the shared lower device itself; only the
-            // EROFS format needs a non-default filesystem type.
-            if meta.lower_fs == LowerFs::Erofs {
-                append.push_str(" aenv_lower=erofs");
-            }
             args.extend([
                 "-drive".into(),
                 format!(
-                    "file={},if=none,id=lower,format=raw,cache=none,readonly=on",
-                    lower.display()
+                    "file={},if=none,id=root,format=raw,cache=none",
+                    device.display()
                 ),
                 "-device".into(),
-                "virtio-blk-pci,drive=lower,addr=0x2".into(),
-                "-drive".into(),
-                format!(
-                    "file={},if=none,id=upper,format=raw,cache=none",
-                    upper.display()
-                ),
-                "-device".into(),
-                "virtio-blk-pci,drive=upper,addr=0x3".into(),
+                "virtio-blk-pci,drive=root,addr=0x2".into(),
             ]);
         }
         Root::Pmem { lower, upper } => {
@@ -634,6 +624,15 @@ mod tests {
         }
     }
 
+    fn ublk_meta() -> TemplateMeta {
+        TemplateMeta {
+            mode: Mode::Ublk,
+            lower_fs: crate::template::LowerFs::Ext4,
+            backing: "/state/templates/base/rootfs.ext4".into(),
+            ..dax_meta()
+        }
+    }
+
     #[test]
     fn uses_private_memory_without_vhost_user() {
         assert!(Mode::Ublk.uses_private_memory());
@@ -831,6 +830,71 @@ mod tests {
             "-append".into(),
             "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=pmem aenv_upper=pmem"
                 .into(),
+            "-netdev".into(),
+            "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
+            "-device".into(),
+            "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            "-serial".into(),
+            "file:/state/vm/console.log".into(),
+            "-serial".into(),
+            "unix:/run/vm/gate.sock,server=on,wait=off".into(),
+            "-qmp".into(),
+            "unix:/run/vm/qmp.sock,server=on,wait=off".into(),
+            "-display".into(),
+            "none".into(),
+            "-monitor".into(),
+            "none".into(),
+            "-no-reboot".into(),
+            "-incoming".into(),
+            "defer".into(),
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn builds_expected_ublk_command_line() {
+        let args = qemu_args(
+            &config(),
+            &ublk_meta(),
+            &VmPaths {
+                state_dir: Path::new("/state/vm"),
+                runtime_dir: Path::new("/run/vm"),
+            },
+            20_000,
+            &Root::Ublk {
+                device: "/dev/ublkb7".into(),
+            },
+            Path::new("/state/memory.raw"),
+            true,
+        );
+
+        // Single-layer rootfs: exactly one virtio-blk, no upper disk and no
+        // pmem device.
+        let expected: Vec<String> = vec![
+            "-M".into(),
+            "virt".into(),
+            "-accel".into(),
+            "tcg".into(),
+            "-cpu".into(),
+            "max".into(),
+            "-smp".into(),
+            "2".into(),
+            "-m".into(),
+            "128M".into(),
+            "-object".into(),
+            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=off,readonly=on,rom=off,discard-data=off".into(),
+            "-machine".into(),
+            "memory-backend=mem".into(),
+            "-drive".into(),
+            "file=/dev/ublkb7,if=none,id=root,format=raw,cache=none".into(),
+            "-device".into(),
+            "virtio-blk-pci,drive=root,addr=0x2".into(),
+            "-kernel".into(),
+            "/build/Image".into(),
+            "-initrd".into(),
+            "/build/initramfs.cpio.gz".into(),
+            "-append".into(),
+            "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=ublk".into(),
             "-netdev".into(),
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),

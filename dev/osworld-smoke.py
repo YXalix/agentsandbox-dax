@@ -74,8 +74,9 @@ run-config.json 的旧单模式目录时继续原地读写；直接传 R/ublk �
         --base-count 2 --ratios 1,2,4 --repeats 1 --total-multiplier 1
 
 ab 在 R/ublk 与 R/pmem 下保留两组完整产物，并写 R/comparison.json 与
-R/comparison.md。ublk 模板由 OCI 层扁平化为单个 rootfs.ext4，以 direct-I/O
-ublk 挂载，写入每沙箱 upper.ext4；pmem 模板仍用 rootfs.erofs + upper-pmem。
+R/comparison.md。ublk 模板由 OCI 层扁平化为单个 rootfs.ext4，每沙箱一个
+COW ublk 设备（稀疏 rootfs-cow.raw，--disk 容量已预留进 ext4）直接挂载，
+guest 内无 overlayfs；pmem 模板仍用 rootfs.erofs + upper-pmem。
 默认模板分别为 osworld-smoke-ublk 和 osworld-smoke；显式 OSWORLD_TEMPLATE
 在 ab 中作为前缀，自动追加 -ublk/-pmem。
 
@@ -94,8 +95,8 @@ N=2、ratios=1,2、repeats=1，TCG 上不要盲目提高并发，性能结论必
 benchmark-host-metrics.csv 和 benchmark-pagecache-metrics.csv。summary.json 的
 benchmark.batches[] 按批次 started_at/completed_at 对齐宿主采样，包含 concurrency、
 running_peak、QEMU 总 RSS/PSS、guest RAM PSS/private/shared、pmem lower/upper
-RSS/PSS、QEMU other PSS、每 VM RAM/总 PSS、host used、lower/upper 和 memory base
-fincore 峰值，另有每批及全局 guest 汇总。RAM PSS 是 guest RAM VMA 的实际物理页
+RSS/PSS、QEMU other PSS、每 VM RAM/总 PSS、host used、rootfs lower/每沙箱 cow
+（pmem 为 lower/upper）和 memory base fincore 峰值，另有每批及全局 guest 汇总。RAM PSS 是 guest RAM VMA 的实际物理页
 分摊；pmem host PSS 是 lower+upper VMA 的分摊；guest envd used 是 guest 内部逻辑
 用量，三者不能混用。RSS 会重复计共享页，不能单独用于判断收益。ab 的 comparison
 按 ratio/repeat 对齐两组批次，以 ublk − pmem 计算上述分项、host used 和 guest
@@ -140,8 +141,9 @@ comparison.json / comparison.md ab 同并发批次的内存差值与百分比（
   MemTotal - MemAvailable，另保留 MemTotal - MemFree。RSS 会重复计算共享页，PSS
   按比例分摊共享页；跨 QEMU 合计 RAM PSS 才是这些 VM 的 RAM 物理页分摊总量。
 * pagecache：fincore 单位是 bytes。pmem_lower/upper 是 rootfs.erofs 和每沙箱
-  upper-pmem.ext4；ublk_rootfs/upper 是单层 rootfs.ext4 和每沙箱 upper.ext4；
-  ublk_memory_base 是模板 memory.raw。ublk rootfs/upper direct-I/O 的 fincore
+  upper-pmem.ext4；ublk_rootfs/rootfs_cow 是单层 rootfs.ext4 和每沙箱
+  rootfs-cow.raw；ublk_memory_base 是模板 memory.raw。ublk rootfs/cow
+  direct-I/O 的 fincore
   接近 0 是预期；ublk/pmem 都使用共享 buffered loop + MAP_PRIVATE RAM，没有
   memory-cow.raw。块设备 page cache 不通过 backing
   文件 fincore 推断，而以 RAM VMA smaps 为准。pagecache-metrics.csv 用
@@ -276,7 +278,7 @@ class HostSampler:
             "qemu_ram_shared_kib,qemu_pmem_lower_rss_kib,qemu_pmem_lower_pss_kib,"
             "qemu_pmem_upper_rss_kib,qemu_pmem_upper_pss_kib,qemu_pmem_pss_kib,"
             "qemu_other_pss_kib,qemu_count,pmem_lower_fincore_bytes,pmem_upper_fincore_bytes,"
-            "ublk_rootfs_fincore_bytes,ublk_upper_fincore_bytes,"
+            "ublk_rootfs_fincore_bytes,ublk_rootfs_cow_fincore_bytes,"
             "ublk_memory_base_fincore_bytes,ublk_memory_cow_fincore_bytes\n",
             encoding="utf-8",
         )
@@ -311,7 +313,7 @@ class HostSampler:
                         "pmem_lower",
                         "pmem_upper",
                         "ublk_rootfs",
-                        "ublk_upper",
+                        "ublk_rootfs_cow",
                         "ublk_memory_base",
                         "ublk_memory_cow",
                     )
@@ -334,7 +336,7 @@ class HostSampler:
                         totals["pmem_lower"],
                         totals["pmem_upper"],
                         totals["ublk_rootfs"],
-                        totals["ublk_upper"],
+                        totals["ublk_rootfs_cow"],
                         totals["ublk_memory_base"],
                         totals["ublk_memory_cow"],
                     ]
@@ -493,7 +495,7 @@ class HostSampler:
                 continue
             for kind, name in (
                 ("pmem_upper", "upper-pmem.ext4"),
-                ("ublk_upper", "upper.ext4"),
+                ("ublk_rootfs_cow", "rootfs-cow.raw"),
                 ("ublk_memory_cow", "memory-cow.raw"),
             ):
                 path = sandbox / name
@@ -1191,7 +1193,9 @@ class Smoke:
             "pmem_lower_fincore_peak_bytes": peak("pmem_lower_fincore_bytes"),
             "pmem_upper_fincore_peak_bytes": peak("pmem_upper_fincore_bytes"),
             "ublk_rootfs_fincore_peak_bytes": peak("ublk_rootfs_fincore_bytes"),
-            "ublk_upper_fincore_peak_bytes": peak("ublk_upper_fincore_bytes"),
+            "ublk_rootfs_cow_fincore_peak_bytes": peak(
+                "ublk_rootfs_cow_fincore_bytes"
+            ),
             "ublk_memory_base_fincore_peak_bytes": peak(
                 "ublk_memory_base_fincore_bytes"
             ),
@@ -1364,7 +1368,7 @@ class Smoke:
                 f"{self.accel}"
                 if self.requested_stage == "ab"
                 else f"- 模板：`{self.template}`（{self.mode} + {self.lower_fs} + "
-                f"{'pmem upper' if self.mode == 'pmem' else 'ublk upper'}，{self.accel}）"
+                f"{'pmem upper' if self.mode == 'pmem' else '单层 COW rootfs'}，{self.accel}）"
             ),
             f"- 轨迹：`{self.trajectory}`（{self.trajectory_steps or '?'} 步）",
             f"- 跳过录制等待：{self.skip_delays}",
@@ -1444,7 +1448,7 @@ class Smoke:
 
         pmem_upper = pagecache_metrics.get("pmem_upper", {})
         ublk_rootfs = pagecache_metrics.get("ublk_rootfs", {})
-        ublk_upper = pagecache_metrics.get("ublk_upper", {})
+        ublk_rootfs_cow = pagecache_metrics.get("ublk_rootfs_cow", {})
         ublk_base = pagecache_metrics.get("ublk_memory_base", {})
         ublk_cow = pagecache_metrics.get("ublk_memory_cow", {})
         lines.extend(
@@ -1483,7 +1487,7 @@ class Smoke:
                 ),
                 (
                     f"- ublk rootfs fincore 峰值：{bytes_mib(ublk_rootfs.get('fincore_peak_bytes'))}；"
-                    f"ublk upper：{bytes_mib(ublk_upper.get('fincore_peak_bytes'))}"
+                    f"ublk rootfs cow：{bytes_mib(ublk_rootfs_cow.get('fincore_peak_bytes'))}"
                 ),
                 (
                     f"- ublk memory base fincore 峰值：{bytes_mib(ublk_base.get('fincore_peak_bytes'))}；"
@@ -1640,7 +1644,7 @@ class Smoke:
         pagecache_metrics = self.pagecache_summary(pagecache_path)
         required = {
             "pmem": {"pmem_lower", "pmem_upper", "ublk_memory_base"},
-            "ublk": {"ublk_rootfs", "ublk_upper", "ublk_memory_base"},
+            "ublk": {"ublk_rootfs", "ublk_rootfs_cow", "ublk_memory_base"},
         }[self.mode]
         missing = sorted(required - pagecache_metrics.keys())
         if missing:
