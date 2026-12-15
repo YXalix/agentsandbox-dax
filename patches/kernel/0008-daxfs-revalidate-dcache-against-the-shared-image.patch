@@ -1,0 +1,451 @@
+From 7c36aa9dae3fe23d0215c8bdc0780ba9a13287d0 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzhou@local>
+Date: Tue, 15 Dec 2026 03:09:06 +0800
+Subject: [PATCH] daxfs: revalidate dcache against the shared image (mutation
+ epoch)
+
+Each kernel's dcache is private, but the image can be mutated by any
+other participant at any time, so cached answers (positive dentries,
+negative dentries, i_size, ovl_pages pointers) silently go stale: a
+name created by the host after the guest once cached a miss stays
+invisible to it forever, and content rewritten under an unchanged size
+reads as old bytes.  Two pieces fix this:
+
+- d_revalidate on every dentry (set_default_d_op at fill_super): the
+  fast path is one shared-memory load; when the mutation epoch moved,
+  the overlay dirent chain is re-walked - the name must still exist,
+  point at the same inode, and tombstones invalidate positive entries
+  and keep negative ones.  A stale positive drops out so VFS redoes
+  the lookup; a stale negative frees the name to be found.  LOOKUP_RCU
+  bails to a reference walk before any walk (the epoch fast path is
+  safe under RCU, mirroring fuse_dentry_revalidate).
+
+- a shared mutation epoch carved out of the overlay header's reserved
+  area (layout unchanged, older images still mount): bumped after
+  every publishing store - dirent create/delete, inode entry update,
+  data page publish, in-place write_iter content, setattr.  Readers
+  cache the epoch; d_revalidate and daxfs_refresh_isize (open/
+  getattr) compare and on mismatch refresh size/nlink and drop the
+  per-inode ovl_pages cache (entries are cache-aside pointers; erasing
+  just forces re-resolution through the DAX hash).
+
+Coherence granularity becomes open-to-open (NFS-like): an fd already
+open does not observe foreign writes until reopen or the next open/
+getattr revalidation.  Long-lived mmap PTEs installed before a foreign
+COW keep mapping the replaced page until this side faults or remaps;
+stores within one page are coherent by hardware.
+
+7.3.8 adaptations (upstream guards only reach 6.19): d_revalidate has
+the newer (inode, qstr, dentry, flags) signature with the parent and
+name passed in, and s_d_op is gone - set_default_d_op() replaces it.
+---
+ fs/daxfs/daxfs.h        |  9 ++++
+ fs/daxfs/daxfs_format.h | 13 +++++-
+ fs/daxfs/dir.c          | 99 +++++++++++++++++++++++++++++++++++++++++
+ fs/daxfs/file.c         | 25 +++++++++++
+ fs/daxfs/inode.c        | 21 +++++++++
+ fs/daxfs/overlay.c      | 40 +++++++++++++++++
+ fs/daxfs/super.c        |  8 ++++
+ 7 files changed, 214 insertions(+), 1 deletion(-)
+
+diff --git a/fs/daxfs/daxfs.h b/fs/daxfs/daxfs.h
+index e793a5380..9524bcb3a 100644
+--- a/fs/daxfs/daxfs.h
++++ b/fs/daxfs/daxfs.h
+@@ -114,6 +114,11 @@ struct daxfs_inode_info {
+ 	struct daxfs_base_inode *raw;	/* On-disk inode (base image) */
+ 	u64 data_offset;		/* Cached data offset */
+ 	struct xarray ovl_pages;	/* Local cache: pgoff → overlay page ptr */
++	/*
++	 * Shared mutation epoch this inode's caches (ovl_pages, i_size)
++	 * were last validated at; see daxfs_overlay_mut_epoch().
++	 */
++	u64 mut_epoch;
+ };
+ 
+ static inline struct daxfs_info *DAXFS_SB(struct super_block *sb)
+@@ -129,10 +134,12 @@ static inline struct daxfs_inode_info *DAXFS_I(struct inode *inode)
+ /* super.c */
+ extern const struct super_operations daxfs_super_ops;
+ extern struct inode *daxfs_iget(struct super_block *sb, u64 ino);
++extern void daxfs_inode_drop_ovl_pages(struct inode *inode);
+ 
+ /* dir.c */
+ extern const struct inode_operations daxfs_dir_inode_ops;
+ extern const struct file_operations daxfs_dir_ops;
++extern const struct dentry_operations daxfs_dentry_ops;
+ 
+ /* file.c */
+ extern const struct inode_operations daxfs_file_inode_ops;
+@@ -266,6 +273,8 @@ extern int daxfs_overlay_delete_dirent(struct daxfs_info *info,
+ 				       u64 parent_ino,
+ 				       const char *name, u16 name_len);
+ extern u64 daxfs_overlay_alloc_ino(struct daxfs_info *info);
++extern u64 daxfs_overlay_mut_epoch(struct daxfs_info *info);
++extern void daxfs_overlay_bump_epoch(struct daxfs_info *info);
+ extern int daxfs_overlay_iterate_dir(struct daxfs_info *info,
+ 				     u64 parent_ino,
+ 				     struct dir_context *ctx,
+diff --git a/fs/daxfs/daxfs_format.h b/fs/daxfs/daxfs_format.h
+index b7527085c..62ea7e0e1 100644
+--- a/fs/daxfs/daxfs_format.h
++++ b/fs/daxfs/daxfs_format.h
+@@ -198,7 +198,18 @@ struct daxfs_overlay_header {
+ 	__le64 free_data;		/* Free list: data page entries */
+ 	__le64 free_dirent;		/* Free list: dirent entries */
+ 
+-	__u8   reserved[4096 - 72];	/* Pad to 4KB */
++	/*
++	 * Mutation epoch: every participant CAS-bumps this after publishing
++	 * any mutation (dirent insert/tombstone, inode entry update, data
++	 * page publish, in-place content write).  Readers cache the value
++	 * they last validated against; a mismatch means caches built before
++	 * the change (dcache, ovl_pages, i_size) must be re-walked.  Carved
++	 * out of the former reserved area, so the 4KB header layout is
++	 * unchanged and images created by older tools still mount.
++	 */
++	__le64 mut_epoch;
++
++	__u8   reserved[4096 - 80];	/* Pad to 4KB */
+ };
+ 
+ /*
+diff --git a/fs/daxfs/dir.c b/fs/daxfs/dir.c
+index 9478eee39..0667dbe99 100644
+--- a/fs/daxfs/dir.c
++++ b/fs/daxfs/dir.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/fs.h>
++#include <linux/namei.h>
+ #include "daxfs.h"
+ 
+ /*
+@@ -71,6 +72,104 @@ static bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
+ 	return false;
+ }
+ 
++/*
++ * Cross-kernel dcache coherency.
++ *
++ * Each kernel's dcache (and negative dentries) is private: another
++ * participant can create, delete or replace a name in the shared image
++ * at any time, and this kernel's cached answer would silently go stale.
++ * Every dcache hit therefore revalidates against the shared overlay.
++ *
++ * The mutation epoch makes the common case (nothing changed anywhere
++ * since the last validation) one shared-memory load; a mismatch forces
++ * a real dirent walk.  d_fsdata holds the epoch the entry was last
++ * validated at; 0 also means "not validated yet" and is sound because
++ * a dentry can only come into existence through a real walk.
++ *
++ * Limits: a dentry may still hold a positive answer for an fd opened
++ * before a foreign change until it is reopened (open-to-open coherency,
++ * NFS-like); mmap PTEs installed before a foreign COW keep mapping the
++ * replaced page until this side faults or remaps (same-page stores are
++ * coherent by hardware).
++ */
++static int daxfs_d_revalidate(struct inode *dir, const struct qstr *name,
++			      struct dentry *dentry, unsigned int flags)
++{
++	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
++	struct inode *inode = d_inode_rcu(dentry);
++	struct daxfs_ovl_dirent_entry *de;
++	struct daxfs_ovl_inode_entry *oie;
++	struct daxfs_inode_info *di;
++	u64 epoch;
++	int valid = 0;
++
++	if (!info->overlay)
++		return 1;	/* static images are immutable */
++
++	/* Fast path: validated at the current epoch and nothing mutated
++	 * anywhere since — one shared-memory load, safe under RCU (see
++	 * fuse_dentry_revalidate for the same pattern).  LOOKUP_REVAL
++	 * asks for a real revalidation, so skip the fast path for it. */
++	epoch = daxfs_overlay_mut_epoch(info);
++	if (epoch == (u64)(unsigned long)READ_ONCE(dentry->d_fsdata) &&
++	    !(flags & LOOKUP_REVAL))
++		return 1;
++
++	if (flags & LOOKUP_RCU)
++		return -ECHILD;	/* the full walk needs ref-walk mode */
++
++	de = daxfs_overlay_lookup_dirent(info, dir->i_ino,
++					 name->name, name->len);
++
++	if (!de || (le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE)) {
++		/* The name is gone: a positive dentry dies, a negative one
++		 * stays valid. */
++		valid = !inode;
++		goto out;
++	}
++
++	if (!inode) {
++		/* Negative dentry but the name exists now: invalidate so VFS
++		 * redoes the lookup and finds it. */
++		goto out;
++	}
++
++	if (le64_to_cpu(de->child_ino) != inode->i_ino) {
++		/* The name was re-created and now points at another inode. */
++		goto out;
++	}
++
++	/*
++	 * Name and inode still match.  If anything mutated since this
++	 * inode's caches were built, refresh size/nlink and drop cached
++	 * overlay page pointers (they may reference COW-replaced pages).
++	 */
++	di = DAXFS_I(inode);
++	if (epoch != di->mut_epoch) {
++		oie = daxfs_overlay_get_inode(info, inode->i_ino);
++		if (oie) {
++			loff_t size = le64_to_cpu(READ_ONCE(oie->size));
++
++			if (size != i_size_read(inode)) {
++				daxfs_inode_drop_ovl_pages(inode);
++				i_size_write(inode, size);
++				daxfs_update_blocks(inode);
++			}
++			set_nlink(inode, le32_to_cpu(READ_ONCE(oie->nlink)));
++		}
++		di->mut_epoch = epoch;
++	}
++	valid = 1;
++
++out:
++	WRITE_ONCE(dentry->d_fsdata, (void *)(unsigned long)epoch);
++	return valid;
++}
++
++const struct dentry_operations daxfs_dentry_ops = {
++	.d_revalidate	= daxfs_d_revalidate,
++};
++
+ /*
+  * Unified lookup: overlay first, then base image.
+  * If the overlay has a tombstone for this name, it's deleted.
+diff --git a/fs/daxfs/file.c b/fs/daxfs/file.c
+index 5cda40564..b107f79f5 100644
+--- a/fs/daxfs/file.c
++++ b/fs/daxfs/file.c
+@@ -18,14 +18,28 @@
+  * Re-read i_size from the overlay inode (shared DAX memory) so that
+  * cross-host writes that extend a file become visible immediately.
+  * This is cheap — one pointer dereference into DAX memory.
++ *
++ * Additionally, if the shared mutation epoch moved past the one this
++ * inode's caches were built at, the cached overlay page pointers may
++ * point at pages another host COW-replaced: drop them so the read path
++ * re-resolves through the DAX hash.  Called from open()/getattr(), so
++ * cross-participant content coherence is open-to-open granularity.
+  */
+ static void daxfs_refresh_isize(struct inode *inode, struct daxfs_info *info)
+ {
++	struct daxfs_inode_info *di = DAXFS_I(inode);
+ 	struct daxfs_ovl_inode_entry *oie;
++	u64 epoch;
+ 
+ 	if (!info->overlay)
+ 		return;
+ 
++	epoch = daxfs_overlay_mut_epoch(info);
++	if (epoch != di->mut_epoch) {
++		daxfs_inode_drop_ovl_pages(inode);
++		di->mut_epoch = epoch;
++	}
++
+ 	oie = daxfs_overlay_get_inode(info, inode->i_ino);
+ 	if (oie) {
+ 		loff_t ovl_size = le64_to_cpu(READ_ONCE(oie->size));
+@@ -488,6 +502,15 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 	iocb->ki_pos = pos;
+ 	inode_set_mtime_to_ts(inode,
+ 		inode_set_ctime_to_ts(inode, current_time(inode)));
++
++	/*
++	 * In-place page writes never go through the overlay publish path,
++	 * so bump the epoch here: other participants' cached page pointers
++	 * and sizes must revalidate after this write.  Adopt the new epoch
++	 * locally so our own fresh ovl_pages survive the next open().
++	 */
++	daxfs_overlay_bump_epoch(info);
++	DAXFS_I(inode)->mut_epoch = daxfs_overlay_mut_epoch(info);
+ 	return total;
+ }
+ 
+@@ -557,6 +580,8 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	}
+ 
+ 	setattr_copy(idmap, inode, attr);
++	daxfs_overlay_bump_epoch(info);
++	DAXFS_I(inode)->mut_epoch = daxfs_overlay_mut_epoch(info);
+ 	return 0;
+ }
+ 
+diff --git a/fs/daxfs/inode.c b/fs/daxfs/inode.c
+index a1da76241..5ef87d748 100644
+--- a/fs/daxfs/inode.c
++++ b/fs/daxfs/inode.c
+@@ -21,6 +21,7 @@ struct inode *daxfs_alloc_inode(struct super_block *sb)
+ 
+ 	di->raw = NULL;
+ 	di->data_offset = 0;
++	di->mut_epoch = 0;
+ 	xa_init(&di->ovl_pages);
+ 
+ 	return &di->vfs_inode;
+@@ -32,6 +33,25 @@ void daxfs_free_inode(struct inode *inode)
+ 	kmem_cache_free(daxfs_inode_cachep, DAXFS_I(inode));
+ }
+ 
++/*
++ * Invalidate the per-inode overlay-page cache after another participant
++ * mutated this file's data.  The entries are cache-aside pointers: a
++ * lookup that misses simply re-reads the page from the DAX hash, so
++ * erasing under the array lock is safe against concurrent local readers
++ * and drops no shared state.
++ */
++void daxfs_inode_drop_ovl_pages(struct inode *inode)
++{
++	struct daxfs_inode_info *di = DAXFS_I(inode);
++	XA_STATE(xas, &di->ovl_pages, 0);
++	void *page;
++
++	xas_lock(&xas);
++	xas_for_each(&xas, page, ULONG_MAX)
++		xas_store(&xas, NULL);
++	xas_unlock(&xas);
++}
++
+ static void daxfs_inode_init_once(void *obj)
+ {
+ 	struct daxfs_inode_info *di = obj;
+@@ -105,6 +125,7 @@ struct inode *daxfs_iget(struct super_block *sb, u64 ino)
+ 	inode->i_size = size;
+ 	daxfs_update_blocks(inode);
+ 	set_nlink(inode, nlink);
++	di->mut_epoch = daxfs_overlay_mut_epoch(info);
+ 
+ 	inode_set_mtime_to_ts(inode,
+ 		inode_set_atime_to_ts(inode,
+diff --git a/fs/daxfs/overlay.c b/fs/daxfs/overlay.c
+index 69666333c..4778f7e23 100644
+--- a/fs/daxfs/overlay.c
++++ b/fs/daxfs/overlay.c
+@@ -520,6 +520,7 @@ int daxfs_overlay_set_inode(struct daxfs_info *info, u64 ino,
+ 	 * high-frequency replace path is ever added.
+ 	 */
+ 
++	daxfs_overlay_bump_epoch(info);
+ 	return 0;
+ }
+ 
+@@ -602,6 +603,8 @@ void *daxfs_overlay_publish_page(struct daxfs_info *info, u64 ino,
+ 	if (ret)
+ 		return NULL;
+ 
++	/* The page became publicly visible: content caches must revalidate. */
++	daxfs_overlay_bump_epoch(info);
+ 	return page;
+ }
+ 
+@@ -963,6 +966,7 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
+ 		 */
+ 		overlay_pool_free(ovl, pool_off, DAXFS_OVL_DIRENT);
+ 		dirent_set_live(ovl->mem_model, existing, child_ino, child_mode);
++		daxfs_overlay_bump_epoch(info);
+ 		return 0;
+ 	}
+ 	if (ret) {
+@@ -972,6 +976,7 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
+ 	}
+ 
+ 	overlay_dirlist_prepend(ovl, info, parent_ino, pool_off);
++	daxfs_overlay_bump_epoch(info);
+ 	return 0;
+ }
+ 
+@@ -1005,6 +1010,7 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
+ 			WRITE_ONCE(de->flags,
+ 				   cpu_to_le32(DAXFS_OVL_DIRENT_TOMBSTONE));
+ 			daxfs_publish_fence(ovl->mem_model);
++			daxfs_overlay_bump_epoch(info);
+ 			return 0;
+ 		}
+ 	}
+@@ -1050,6 +1056,7 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
+ 		WRITE_ONCE(existing->flags,
+ 			   cpu_to_le32(DAXFS_OVL_DIRENT_TOMBSTONE));
+ 		daxfs_publish_fence(ovl->mem_model);
++		daxfs_overlay_bump_epoch(info);
+ 		return 0;
+ 	}
+ 	if (ret) {
+@@ -1058,9 +1065,42 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
+ 	}
+ 
+ 	overlay_dirlist_prepend(ovl, info, parent_ino, pool_off);
++	daxfs_overlay_bump_epoch(info);
+ 	return 0;
+ }
+ 
++/*
++ * Mutation epoch accessors.  Mutators bump after their last publishing
++ * store; revalidators compare against the value their caches were built
++ * at (see daxfs_d_revalidate / daxfs_refresh_isize).
++ */
++u64 daxfs_overlay_mut_epoch(struct daxfs_info *info)
++{
++	struct daxfs_overlay *ovl = info->overlay;
++
++	if (!ovl)
++		return 0;
++
++	return daxfs_load_once64(ovl->mem_model, &ovl->header->mut_epoch);
++}
++
++void daxfs_overlay_bump_epoch(struct daxfs_info *info)
++{
++	struct daxfs_overlay *ovl = info->overlay;
++	u64 cur;
++
++	if (!ovl)
++		return;
++
++	do {
++		cur = daxfs_load_once64(ovl->mem_model, &ovl->header->mut_epoch);
++	} while (daxfs_cas64(ovl->mem_model, &ovl->header->mut_epoch,
++			     cur, cur + 1) != cur);
++
++	/* Make the bump visible after every store it brackets. */
++	daxfs_publish_fence(ovl->mem_model);
++}
++
+ /*
+  * Allocate a new inode number (atomic).
+  */
+diff --git a/fs/daxfs/super.c b/fs/daxfs/super.c
+index cc252578a..b65f52dea 100644
+--- a/fs/daxfs/super.c
++++ b/fs/daxfs/super.c
+@@ -278,6 +278,14 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
+ 	sb->s_op = &daxfs_super_ops;
+ 	sb->s_magic = DAXFS_SUPER_MAGIC;
+ 
++	/*
++	 * The shared image can be mutated by another participant at any
++	 * time, so every dcache hit is revalidated against the overlay
++	 * (cross-kernel coherency; see daxfs_d_revalidate).  Must be set
++	 * before the root dentry is created so all dentries get the ops.
++	 */
++	set_default_d_op(sb, &daxfs_dentry_ops);
++
+ 	/* Read-only unless overlay is present */
+ 	if (!info->overlay)
+ 		sb->s_flags |= SB_RDONLY;
+-- 
+2.43.0
+
