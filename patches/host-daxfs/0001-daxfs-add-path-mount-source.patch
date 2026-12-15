@@ -1,0 +1,280 @@
+From 78d3f9501b2f92b68ead39421b6d8bc08e92b5d7 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzhou@local>
+Date: Tue, 15 Dec 2026 01:42:45 +0800
+Subject: [PATCH] daxfs: add a path= mount source for file-backed shared memory
+
+The phys= and dmabuf= mount sources cannot reach a virtio-pmem guest
+backing, which on the host is just a regular file opened by QEMU's
+memory-backend-file.  Add a path= source that pins and vmaps the file's
+page-cache pages for the mount lifetime: the mapped view then aliases
+every MAP_SHARED mapping of the same file, so host kernel and guest
+operate on the same coherent DRAM pages and the lock-free overlay
+protocol stays correct within that single coherence domain.
+
+Holding page references keeps reclaim from dropping pages mid-mount;
+stores through the vmap stay visible to the other side.  daxfs_mem_exit
+marks the pages dirty before dropping the mapping, since vmap stores
+bypass the page-mkwrite dirty tracking that guest-side MAP_SHARED writes
+get - that is what carries host-side stores into the file on clean
+unmount.  A host crash mid-mount loses host-side stores; acceptable for
+this validation-oriented backend, and noted here as its known limit.
+
+path= is rejected together with phys= or dmabuf=; size comes from
+i_size_read (round to pages), so both participants mount a region of
+identical size.
+---
+ daxfs/dax_mem.c | 124 ++++++++++++++++++++++++++++++++++++++++++++++++
+ daxfs/daxfs.h   |   4 ++
+ daxfs/super.c   |  21 +++++++-
+ 3 files changed, 148 insertions(+), 1 deletion(-)
+
+diff --git a/daxfs/dax_mem.c b/daxfs/dax_mem.c
+index e1ab69c..bae3d07 100644
+--- a/daxfs/dax_mem.c
++++ b/daxfs/dax_mem.c
+@@ -12,6 +12,7 @@
+ #include <linux/slab.h>
+ #include <linux/dma-buf.h>
+ #include <linux/mm.h>
++#include <linux/pagemap.h>
+ #include <linux/sched.h>
+ #include <linux/sizes.h>
+ #include <linux/uio.h>
+@@ -108,6 +109,105 @@ int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
+ 	return 0;
+ }
+ 
++/**
++ * daxfs_mem_init_path - Initialize storage from a regular file path
++ * @info: filesystem info structure to initialize
++ * @path: path of the backing file
++ *
++ * The file's page-cache pages are pinned and vmap()'d for the mount
++ * lifetime, so the mapped view aliases every other MAP_SHARED mapping
++ * of the same file.  The motivating setup is a QEMU memory-backend-file
++ * backing a guest's virtio-pmem: host kernel and guest then operate on
++ * the same coherent DRAM pages, and the lock-free overlay protocol is
++ * correct within that single coherence domain.
++ *
++ * Holding references on the pages keeps reclaim from dropping them
++ * mid-mount, so stores through the vmap stay visible to the other
++ * side; daxfs_mem_exit() marks the pages dirty so those stores also
++ * reach the file for clean unmounts (a host crash mid-mount loses
++ * host-side stores, which this validation-oriented backend accepts).
++ *
++ * Returns 0 on success, negative error code on failure.
++ */
++int daxfs_mem_init_path(struct daxfs_info *info, const char *path)
++{
++	struct inode *inode;
++	struct page **pages;
++	loff_t size;
++	size_t npages, i;
++	void *mem;
++	struct file *file;
++	int ret;
++
++	file = filp_open(path, O_RDWR, 0);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++
++	inode = file_inode(file);
++	if (!S_ISREG(inode->i_mode)) {
++		pr_err("daxfs: '%s' is not a regular file\n", path);
++		fput(file);
++		return -EINVAL;
++	}
++
++	size = round_up(i_size_read(inode), PAGE_SIZE);
++	if (!size) {
++		pr_err("daxfs: '%s' is empty\n", path);
++		fput(file);
++		return -EINVAL;
++	}
++	npages = size / PAGE_SIZE;
++
++	pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
++	if (!pages) {
++		fput(file);
++		return -ENOMEM;
++	}
++
++	for (i = 0; i < npages; i++) {
++		struct page *page;
++
++		page = read_mapping_page(inode->i_mapping, i, NULL);
++		if (IS_ERR(page)) {
++			ret = PTR_ERR(page);
++			pr_err("daxfs: failed to read page %zu of '%s': %d\n",
++			       i, path, ret);
++			goto err_pages;
++		}
++		pages[i] = page;
++
++		/* Pinning a large file is a long non-atomic stretch. */
++		if (!(i & 255))
++			cond_resched();
++	}
++
++	mem = vmap(pages, npages, VM_MAP, PAGE_KERNEL);
++	if (!mem) {
++		pr_err("daxfs: failed to vmap %zu pages of '%s'\n", npages, path);
++		ret = -ENOMEM;
++		goto err_pages;
++	}
++
++	info->file = file;
++	info->pages = pages;
++	info->page_count = npages;
++	info->mem = mem;
++	info->size = size;
++	info->phys_addr = 0;
++
++	pr_info("daxfs: coherence backend = %s\n",
++		info->mem_model == DAXFS_MEM_CXL3 ? "cxl3" : "coherent");
++
++	return 0;
++
++err_pages:
++	while (i--)
++		put_page(pages[i]);
++	kvfree(pages);
++	fput(file);
++	return ret;
++}
++
+ /**
+  * daxfs_mem_exit - Release storage mapping
+  * @info: filesystem info structure
+@@ -118,6 +218,30 @@ void daxfs_mem_exit(struct daxfs_info *info)
+ 		dma_buf_vunmap(info->dmabuf, &info->dma_map);
+ 		dma_buf_put(info->dmabuf);
+ 		info->dmabuf = NULL;
++	} else if (info->file) {
++		struct address_space *mapping = info->file->f_mapping;
++		size_t i;
++
++		/*
++		 * Stores through the vmap bypass the page-mkwrite dirty
++		 * tracking that guest/QEMU-side MAP_SHARED writes get, so
++		 * mark every page dirty before dropping the mapping: this
++		 * is what carries host-side writes into the file.
++		 */
++		for (i = 0; i < info->page_count; i++)
++			set_page_dirty_lock(info->pages[i]);
++
++		vunmap(info->mem);
++
++		for (i = 0; i < info->page_count; i++)
++			put_page(info->pages[i]);
++		kvfree(info->pages);
++		info->pages = NULL;
++		info->page_count = 0;
++
++		filemap_write_and_wait(mapping);
++		fput(info->file);
++		info->file = NULL;
+ 	} else if (info->mem) {
+ 		memunmap(info->mem);
+ 	}
+diff --git a/daxfs/daxfs.h b/daxfs/daxfs.h
+index e793a53..55624af 100644
+--- a/daxfs/daxfs.h
++++ b/daxfs/daxfs.h
+@@ -80,6 +80,9 @@ struct daxfs_info {
+ 	size_t size;			/* Total size */
+ 	struct dma_buf *dmabuf;		/* held dma-buf reference (if mounted via fd) */
+ 	struct iosys_map dma_map;	/* vmap of dma-buf */
++	struct file *file;		/* backing file (if mounted via path=) */
++	struct page **pages;		/* pinned page-cache pages for path= */
++	size_t page_count;		/* number of entries in pages[] */
+ 	char *name;			/* Mount name for identification */
+ 
+ 	/* VFS superblock back-pointer (for inode iteration) */
+@@ -173,6 +176,7 @@ extern int daxfs_mem_init_dmabuf(struct daxfs_info *info,
+ 				 struct file *dmabuf_file);
+ extern int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
+ 			       size_t size);
++extern int daxfs_mem_init_path(struct daxfs_info *info, const char *path);
+ extern void daxfs_mem_exit(struct daxfs_info *info);
+ 
+ /* Pointer/offset conversion */
+diff --git a/daxfs/super.c b/daxfs/super.c
+index cc25257..ea638bb 100644
+--- a/daxfs/super.c
++++ b/daxfs/super.c
+@@ -21,6 +21,7 @@ enum daxfs_param {
+ 	Opt_size,
+ 	Opt_name,
+ 	Opt_dmabuf,
++	Opt_path,
+ 	Opt_validate,
+ 	Opt_backing,
+ 	Opt_export,
+@@ -32,6 +33,7 @@ static const struct fs_parameter_spec daxfs_fs_parameters[] = {
+ 	fsparam_u64("size", Opt_size),
+ 	fsparam_string("name", Opt_name),
+ 	fsparam_fd("dmabuf", Opt_dmabuf),
++	fsparam_string("path", Opt_path),
+ 	fsparam_flag("validate", Opt_validate),
+ 	fsparam_string("backing", Opt_backing),
+ 	fsparam_string("export", Opt_export),
+@@ -44,6 +46,7 @@ struct daxfs_fs_context {
+ 	size_t size;
+ 	char *name;
+ 	struct file *dmabuf_file;	/* dma-buf file from FSCONFIG_SET_FD */
++	char *path;			/* backing file path for path= mounts */
+ 	char *backing_path;		/* backing file path for pcache */
+ 	char *export_path;		/* directory to export into namespace */
+ 	char *mem_model;		/* "coherent" | "cxl3" (optional override) */
+@@ -78,6 +81,12 @@ static int daxfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
+ 			fput(ctx->dmabuf_file);
+ 		ctx->dmabuf_file = get_file(param->file);
+ 		break;
++	case Opt_path:
++		kfree(ctx->path);
++		ctx->path = kstrdup(param->string, GFP_KERNEL);
++		if (!ctx->path)
++			return -ENOMEM;
++		break;
+ 	case Opt_validate:
+ 		ctx->validate = true;
+ 		break;
+@@ -132,16 +141,25 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
+ 	}
+ 
+ 	/* Initialize memory mapping via storage layer */
++	if (ctx->path && (ctx->phys_addr || ctx->dmabuf_file)) {
++		pr_err("daxfs: 'path' is mutually exclusive with 'phys'/'dmabuf'\n");
++		ret = -EINVAL;
++		goto err_free;
++	}
+ 	if (ctx->dmabuf_file) {
+ 		ret = daxfs_mem_init_dmabuf(info, ctx->dmabuf_file);
+ 		if (ret)
+ 			goto err_free;
++	} else if (ctx->path) {
++		ret = daxfs_mem_init_path(info, ctx->path);
++		if (ret)
++			goto err_free;
+ 	} else if (ctx->phys_addr && ctx->size) {
+ 		ret = daxfs_mem_init_phys(info, ctx->phys_addr, ctx->size);
+ 		if (ret)
+ 			goto err_free;
+ 	} else {
+-		pr_err("daxfs: need dmabuf fd or phys/size options\n");
++		pr_err("daxfs: need dmabuf fd, path, or phys/size options\n");
+ 		ret = -EINVAL;
+ 		goto err_free;
+ 	}
+@@ -326,6 +344,7 @@ static void daxfs_free_fc(struct fs_context *fc)
+ 		if (ctx->dmabuf_file)
+ 			fput(ctx->dmabuf_file);
+ 		kfree(ctx->name);
++		kfree(ctx->path);
+ 		kfree(ctx->backing_path);
+ 		kfree(ctx->export_path);
+ 		kfree(ctx->mem_model);
+-- 
+2.43.0
+
