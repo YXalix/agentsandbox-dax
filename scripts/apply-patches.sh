@@ -24,8 +24,9 @@ patch_files=()
 while IFS= read -r f; do patch_files+=("$f"); done < <(compgen -G "$PATCHES_DIR/*.patch" | sort)
 stamp_now="$(for f in "${patch_files[@]}"; do sha256sum "$f"; done | sha256sum | cut -d' ' -f1)"
 
-# `compile_commands.json` is dropped into the trees by the build scripts for
-# clangd; exclude it so it never counts as dirty and `git clean` keeps it.
+# `compile_commands.json` is dropped into the trees by the build scripts and
+# `.clangd` holds local clangd flags; exclude both so neither counts as dirty
+# or gets removed by `git clean`.
 # Resolve via git so linked worktrees (.git is a file, info/exclude lives in
 # the common dir) work the same as standalone clones.
 exclude_file="$(git -C "$SRC" rev-parse --git-path info/exclude)"
@@ -34,8 +35,10 @@ case "$exclude_file" in
     *) exclude_file="$SRC/$exclude_file" ;;
 esac
 mkdir -p "$(dirname "$exclude_file")"
-grep -qxF 'compile_commands.json' "$exclude_file" 2>/dev/null ||
-    printf '%s\n' 'compile_commands.json' >> "$exclude_file"
+for pattern in compile_commands.json .clangd; do
+    grep -qxF "$pattern" "$exclude_file" 2>/dev/null ||
+        printf '%s\n' "$pattern" >> "$exclude_file"
+done
 
 stamp_old="$(cat "$STAMP_FILE" 2>/dev/null || true)"
 old_set=""

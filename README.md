@@ -107,14 +107,15 @@ build/host-daxfs-module/daxfs/daxfs.ko
 
 其中 `daxfs` 产物由 `make daxfs`（`dev/host-daxfs-module.sh build`）生成；宿主内核升级后重跑 `make daxfs` 即可按新 `uname -r` 重编。
 
-QEMU 和内核构建脚本还会为 clangd 生成编译数据库，并复制到各自的源码根目录：
+QEMU 和内核构建脚本还会为 clangd 生成编译数据库，并复制到各自的源码根目录；内核的 clangd 配置由 `kernel/clangd.config` 同步为源码根目录的 `.clangd`（剔除 x86 专有编译参数）：
 
 ```text
 build/qemu-11.1.4/compile_commands.json
 build/linux-7.3.8/compile_commands.json
+build/linux-7.3.8/.clangd
 ```
 
-修改构建配置后重新运行对应脚本即可刷新。文件名采用 clangd 标准的 `compile_commands.json`（复数）。
+修改构建配置或 `kernel/clangd.config` 后重新运行对应脚本即可刷新。文件名采用 clangd 标准的 `compile_commands.json`（复数）。`compile_commands.json` 与 `.clangd` 都会写入源码树的 `.git/info/exclude`，不会触发补丁重放，也不会被 `git clean` 删除。
 
 常用检查：
 

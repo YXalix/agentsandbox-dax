@@ -51,8 +51,12 @@ ninja -C "$OUT" -j"$JOBS" qemu-system-aarch64 qemu-img
 if [ ! -f "$OUT/compile_commands.json" ]; then
     ninja -C "$OUT" -t compdb > "$OUT/compile_commands.json"
 fi
-\cp -f "$OUT/qemu-system-aarch64" "$OUT/qemu-img" "$ROOT/build/bin/" </dev/null
-\cp -f "$OUT/compile_commands.json" "$SRC/compile_commands.json" </dev/null
+for bin in qemu-system-aarch64 qemu-img; do
+    cmp -s "$OUT/$bin" "$ROOT/build/bin/$bin" ||
+        \cp -f "$OUT/$bin" "$ROOT/build/bin/$bin" </dev/null
+done
+cmp -s "$OUT/compile_commands.json" "$SRC/compile_commands.json" ||
+    \cp -f "$OUT/compile_commands.json" "$SRC/compile_commands.json" </dev/null
 # Option ROMs in the relocated datadir (build/bin/../share/qemu): without
 # them any default device (including the default NIC) aborts with
 # `failed to find romfile "efi-virtio.rom"`.
