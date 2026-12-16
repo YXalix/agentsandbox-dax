@@ -21,7 +21,7 @@
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$P/build/kernel/Image}"
-MKDAXFS="$P/build/dl/daxfs/tools/mkdaxfs"
+MKDAXFS="$P/build/host-daxfs-module/tools/mkdaxfs"
 BUSYBOX="$P/build/dl/busybox/busybox"
 D="$(mktemp -d "${SMOKE_DIR:-$P/build}/daxfs-rw-smoke.XXXXXX")"
 REGION="$D/region.raw"

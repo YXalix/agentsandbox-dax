@@ -1,7 +1,7 @@
-From e7b6b1ee24aca8b4a6148fc5dfbe1661ae386760 Mon Sep 17 00:00:00 2001
+From 0b10fa188f25d042ac17aa3b53c18319e53667d8 Mon Sep 17 00:00:00 2001
 From: nashzhou <nashzhou@local>
 Date: Tue, 15 Dec 2026 03:29:56 +0800
-Subject: [PATCH] mkdaxfs: accept a regular file as the -D/--dax target
+Subject: [PATCH 6/7] mkdaxfs: accept a regular file as the -D/--dax target
 
 Split-mode loop-file setups need it: the DAX portion of the image lives
 in a regular file that backs a virtio-pmem region (the guest mounts it
@@ -19,13 +19,14 @@ and mmap it at offset 0.  Device targets are unchanged.
  1 file changed, 31 insertions(+)
 
 diff --git a/tools/mkdaxfs.c b/tools/mkdaxfs.c
-index 24d346c..c18a6d5 100644
+index 24d346c..a425bb8 100644
 --- a/tools/mkdaxfs.c
 +++ b/tools/mkdaxfs.c
-@@ -1080,6 +1080,18 @@ static int mount_daxfs_phys(unsigned long long phys_addr, size_t size,
+@@ -1079,6 +1079,18 @@ static int mount_daxfs_phys(unsigned long long phys_addr, size_t size,
+ 	return 0;
  }
  
- /*
++/*
 + * Is the -D/--dax target a regular file?  Loop-file setups use one: the
 + * file backs a virtio-pmem region (guest mounts it by phys=) and is
 + * mounted on the host with path=, so the image must land at file offset 0.
@@ -37,10 +38,9 @@ index 24d346c..c18a6d5 100644
 +	return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 +}
 +
-+/*
+ /*
   * Read physical address and size of a Device-DAX device from sysfs.
   * For /dev/daxX.Y, reads /sys/bus/dax/devices/daxX.Y/resource and size.
-  * Returns 0 on success, -1 if not a DAX device (no sysfs entry).
 @@ -1653,6 +1665,25 @@ int main(int argc, char *argv[])
  			mem = mmap(NULL, max_size, PROT_READ | PROT_WRITE,
  				   MAP_SHARED, fd, dax_phys);
@@ -69,3 +69,4 @@ index 24d346c..c18a6d5 100644
  			struct lazy_cma_allocation_data alloc = { 0 };
 -- 
 2.43.0
+

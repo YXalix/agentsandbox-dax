@@ -1,5 +1,8 @@
+From 6d274a4493c7ac2fa156944ca719f597ccb64ffc Mon Sep 17 00:00:00 2001
 From: nashzhou <nashzhou@local>
-Subject: [PATCH] daxfs: revalidate base dirents and keep mountpoints across epochs
+Date: Wed, 16 Dec 2026 16:36:57 +0800
+Subject: [PATCH 4/7] daxfs: revalidate base dirents and keep mountpoints
+ across epochs
 
 Mirror of guest-side patches/kernel/0011.  daxfs_d_revalidate() only
 walked the overlay dirent chain, so once any mutation bumped mut_epoch,
@@ -14,11 +17,11 @@ never invalidate a dentry with d_mountpoint() set, and stamp d_fsdata
 with the epoch read at lookup time in daxfs_lookup() so fresh dentries
 do not take the slow revalidation path on their very next access.
 ---
- daxfs/dir.c | 49 +++++++++++++++++++++++++++----------------------
- 1 file changed, 27 insertions(+), 22 deletions(-)
+ daxfs/dir.c | 54 +++++++++++++++++++++++++++++++----------------------
+ 1 file changed, 32 insertions(+), 22 deletions(-)
 
 diff --git a/daxfs/dir.c b/daxfs/dir.c
-index 9478eee..b3f6c21 100644
+index 8fcdeb9..fc3eee1 100644
 --- a/daxfs/dir.c
 +++ b/daxfs/dir.c
 @@ -101,7 +101,7 @@ static int daxfs_d_revalidate(struct dentry *dentry, unsigned int flags)
@@ -34,9 +37,7 @@ index 9478eee..b3f6c21 100644
  	de = daxfs_overlay_lookup_dirent(info, dir->i_ino,
  					 dentry->d_name.name,
  					 dentry->d_name.len);
-+	if (de && (le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE))
-+		de = NULL;
- 
+-
 -	if (!de || (le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE)) {
 -		/* The name is gone: a positive dentry dies, a negative one
 -		 * stays valid. */
@@ -52,6 +53,9 @@ index 9478eee..b3f6c21 100644
 -
 -	if (le64_to_cpu(de->child_ino) != inode->i_ino) {
 -		/* The name was re-created and now points at another inode. */
++	if (de && (le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE))
++		de = NULL;
++
 +	if (de) {
 +		if (!inode || le64_to_cpu(de->child_ino) != inode->i_ino)
 +			goto out;
@@ -119,3 +123,4 @@ index 9478eee..b3f6c21 100644
  static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 -- 
 2.43.0
+

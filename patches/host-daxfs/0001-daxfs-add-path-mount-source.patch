@@ -1,7 +1,8 @@
-From 78d3f9501b2f92b68ead39421b6d8bc08e92b5d7 Mon Sep 17 00:00:00 2001
+From 70b82c49456ae738bb52f1fbfefc9a40e98aa0c2 Mon Sep 17 00:00:00 2001
 From: nashzhou <nashzhou@local>
 Date: Tue, 15 Dec 2026 01:42:45 +0800
-Subject: [PATCH] daxfs: add a path= mount source for file-backed shared memory
+Subject: [PATCH 1/7] daxfs: add a path= mount source for file-backed shared
+ memory
 
 The phys= and dmabuf= mount sources cannot reach a virtio-pmem guest
 backing, which on the host is just a regular file opened by QEMU's

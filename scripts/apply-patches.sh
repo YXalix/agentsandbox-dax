@@ -26,7 +26,14 @@ stamp_now="$(for f in "${patch_files[@]}"; do sha256sum "$f"; done | sha256sum |
 
 # `compile_commands.json` is dropped into the trees by the build scripts for
 # clangd; exclude it so it never counts as dirty and `git clean` keeps it.
-exclude_file="$SRC/.git/info/exclude"
+# Resolve via git so linked worktrees (.git is a file, info/exclude lives in
+# the common dir) work the same as standalone clones.
+exclude_file="$(git -C "$SRC" rev-parse --git-path info/exclude)"
+case "$exclude_file" in
+    /*) ;;
+    *) exclude_file="$SRC/$exclude_file" ;;
+esac
+mkdir -p "$(dirname "$exclude_file")"
 grep -qxF 'compile_commands.json' "$exclude_file" 2>/dev/null ||
     printf '%s\n' 'compile_commands.json' >> "$exclude_file"
 

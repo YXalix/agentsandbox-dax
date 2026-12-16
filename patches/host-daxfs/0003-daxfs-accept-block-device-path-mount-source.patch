@@ -1,12 +1,15 @@
-From ee384256152a31ed58ad27a7cf6477a913ce3874 Mon Sep 17 00:00:00 2001
+From 1ae4e950d328b293a4bdebb871e29a7679778b93 Mon Sep 17 00:00:00 2001
 From: asdax <asdax@local>
 Date: Wed, 16 Dec 2026 12:53:56 +0800
-Subject: [PATCH] daxfs: accept a block device as the path= mount source
+Subject: [PATCH 3/7] daxfs: accept a block device as the path= mount source
 
 A daxfs region backed by a ublk loop device (e.g. a per-sandbox COW
 virtio-pmem region) is a block device on the host.  Pin and vmap its
 bd_inode page-cache pages the same way as a regular file so the host
 workspace mount aliases the exact pages QEMU maps into the guest.
+---
+ daxfs/dax_mem.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
 
 diff --git a/daxfs/dax_mem.c b/daxfs/dax_mem.c
 index bae3d07..387ae88 100644

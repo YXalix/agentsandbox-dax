@@ -1,5 +1,7 @@
+From 383edc6778cdddcd52807bdace20ed690abe4553 Mon Sep 17 00:00:00 2001
 From: nashzhou <nashzhou@local>
-Subject: [PATCH] mkdaxfs: scale split builds past 4 GiB and 100k inodes
+Date: Wed, 16 Dec 2026 16:36:57 +0800
+Subject: [PATCH 7/7] mkdaxfs: scale split builds past 4 GiB and 100k inodes
 
 Three fixes needed for desktop-sized split rootfs images:
 
@@ -16,12 +18,14 @@ Three fixes needed for desktop-sized split rootfs images:
   over a multi-GiB MAP_SHARED mapping.  Read/write errors now fail the
   build instead of silently leaving a truncated backing file.
 ---
- tools/mkdaxfs.c |  216 ++++++++++++++++++++++++++++++++++++++++++++-----------
- 1 file changed, 172 insertions(+), 44 deletions(-)
+ tools/mkdaxfs.c | 214 ++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 171 insertions(+), 43 deletions(-)
 
+diff --git a/tools/mkdaxfs.c b/tools/mkdaxfs.c
+index a425bb8..f85aaa7 100644
 --- a/tools/mkdaxfs.c
 +++ b/tools/mkdaxfs.c
-@@ -71,7 +71,7 @@
+@@ -71,7 +71,7 @@ struct lazy_cma_allocation_data {
  #define LAZY_CMA_IOCTL_ALLOC	_IOWR(LAZY_CMA_IOC_MAGIC, 0x0, \
  				      struct lazy_cma_allocation_data)
  
@@ -30,7 +34,7 @@ Three fixes needed for desktop-sized split rootfs images:
  
  struct file_entry {
  	char path[PATH_MAX];
-@@ -83,6 +83,7 @@
+@@ -83,6 +83,7 @@ struct file_entry {
  	uint32_t child_count;
  	bool is_hardlink;
  	struct file_entry *next;
@@ -38,7 +42,7 @@ Three fixes needed for desktop-sized split rootfs images:
  };
  
  struct hardlink_entry {
-@@ -100,24 +101,122 @@
+@@ -100,24 +101,122 @@ static uint32_t next_ino = 1;
  static struct hardlink_entry *hardlink_map;
  static uint64_t backing_file_size;
  
@@ -167,7 +171,7 @@ Three fixes needed for desktop-sized split rootfs images:
  	}
  	return NULL;
  }
-@@ -133,6 +232,7 @@
+@@ -133,6 +232,7 @@ static void add_hardlink(dev_t dev, ino_t ino, uint32_t daxfs_ino)
  	e->daxfs_ino = daxfs_ino;
  	e->next = hardlink_map;
  	hardlink_map = e;
@@ -175,7 +179,7 @@ Three fixes needed for desktop-sized split rootfs images:
  }
  
  static struct file_entry *add_file(const char *path, struct stat *st)
-@@ -186,6 +286,7 @@
+@@ -186,6 +286,7 @@ static struct file_entry *add_file(const char *path, struct stat *st)
  		files_tail->next = e;
  		files_tail = e;
  	}
@@ -183,7 +187,7 @@ Three fixes needed for desktop-sized split rootfs images:
  	file_count++;
  
  	return e;
-@@ -256,6 +357,7 @@
+@@ -256,6 +357,7 @@ static void build_tree(void)
  	char parent_path[PATH_MAX];
  	char *slash;
  
@@ -191,7 +195,7 @@ Three fixes needed for desktop-sized split rootfs images:
  	for (e = files_head; e; e = e->next) {
  		if (e->path[0] == '\0') {
  			e->parent_ino = 0;
-@@ -273,6 +375,10 @@
+@@ -273,6 +375,10 @@ static void build_tree(void)
  		if (parent) {
  			e->parent_ino = parent->ino;
  			parent->child_count++;
@@ -202,7 +206,7 @@ Three fixes needed for desktop-sized split rootfs images:
  		}
  	}
  }
-@@ -315,13 +421,13 @@
+@@ -315,13 +421,13 @@ static int calculate_offsets(bool split, bool export)
  
  			/*
  			 * Split/export mode addresses file data through the
@@ -223,7 +227,7 @@ Three fixes needed for desktop-sized split rootfs images:
  			 */
  			if (split && e->st.st_size > 0) {
  				uint64_t last_pgoff =
-@@ -329,14 +435,14 @@
+@@ -329,14 +435,14 @@ static int calculate_offsets(bool split, bool export)
  					 (uint64_t)e->st.st_size - 1) /
  					block_size;
  
@@ -241,7 +245,7 @@ Three fixes needed for desktop-sized split rootfs images:
  								     (uint64_t)block_size));
  					return -1;
  				}
-@@ -527,16 +633,15 @@
+@@ -527,16 +633,15 @@ static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
  			if (e->child_count > 0) {
  				dirents = mem + e->data_offset;
  
@@ -249,17 +253,16 @@ Three fixes needed for desktop-sized split rootfs images:
 -					if (child->parent_ino == e->ino) {
 -						struct daxfs_dirent *de = &dirents[dirent_idx++];
 -						size_t name_len = strlen(child->name);
--
++				for (child = child_heads ? child_heads[e->ino] : NULL;
++				     child; child = child->sibling_next) {
++					struct daxfs_dirent *de = &dirents[dirent_idx++];
++					size_t name_len = strlen(child->name);
+ 
 -						de->ino = htole32(child->ino);
 -						de->mode = htole32(child->st.st_mode);
 -						de->name_len = htole16(name_len);
 -						memcpy(de->name, child->name, name_len);
 -					}
-+				for (child = child_heads ? child_heads[e->ino] : NULL;
-+				     child; child = child->sibling_next) {
-+					struct daxfs_dirent *de = &dirents[dirent_idx++];
-+					size_t name_len = strlen(child->name);
-+
 +					de->ino = htole32(child->ino);
 +					de->mode = htole32(child->st.st_mode);
 +					de->name_len = htole16(name_len);
@@ -267,7 +270,7 @@ Three fixes needed for desktop-sized split rootfs images:
  				}
  			}
  		}
-@@ -548,8 +653,8 @@
+@@ -548,8 +653,8 @@ static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
  static int write_backing_file(const char *backing_path, const char *src_dir)
  {
  	struct file_entry *e;
@@ -278,7 +281,7 @@ Three fixes needed for desktop-sized split rootfs images:
  
  	if (backing_file_size == 0) {
  		printf("No regular file data to write to backing file\n");
-@@ -562,44 +667,67 @@
+@@ -562,44 +667,67 @@ static int write_backing_file(const char *backing_path, const char *src_dir)
  		return -1;
  	}
  
@@ -363,3 +366,4 @@ Three fixes needed for desktop-sized split rootfs images:
  /*
 -- 
 2.43.0
+

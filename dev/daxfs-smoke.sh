@@ -51,7 +51,8 @@ if [ "$MODE" = erofs ]; then
     "$P/build/bin/mkfs.erofs" "$LOWER" "$D/rootfs" >/dev/null
 else
     LOWER="$D/rootfs.daxfs"
-    "$P/build/dl/daxfs/tools/mkdaxfs" -d "$D/rootfs" -o "$LOWER" >/dev/null
+    "$P/dev/host-daxfs-module.sh" tools >/dev/null
+    "$P/build/host-daxfs-module/tools/mkdaxfs" -d "$D/rootfs" -o "$LOWER" >/dev/null
 fi
 pad2mib "$(stat -c %s "$LOWER")" "$LOWER"
 LOWER_SIZE=$(stat -c %s "$LOWER")

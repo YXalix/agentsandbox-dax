@@ -1,8 +1,8 @@
-From eb6d191dde3c675c4d777699268494386fc552d9 Mon Sep 17 00:00:00 2001
+From 2b6dedb154fac07f140f101a0a6bbc74882e97e7 Mon Sep 17 00:00:00 2001
 From: nashzhou <nashzhou@local>
 Date: Tue, 15 Dec 2026 03:11:32 +0800
-Subject: [PATCH] daxfs: revalidate dcache against the shared image (mutation
- epoch)
+Subject: [PATCH 2/7] daxfs: revalidate dcache against the shared image
+ (mutation epoch)
 
 Mirror of the guest-side fix (patches/kernel/0008): each kernel's
 dcache is private while the image can be mutated by any other
