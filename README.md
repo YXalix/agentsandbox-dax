@@ -340,7 +340,7 @@ python -m benchmark.agent_replay.runner developer bench \
 
 ## 开发工具
 
-- `dev/osworld-smoke.py <suite目录> <OSWorld镜像>`：OSWorld 单/多轨迹回放、guest/host/pagecache 采样、HTML 报告与 summary；`--stage check|build|mock|replay|bench|ab|report|all` 支持分阶段执行，`--mode {pmem,ublk,daxfs}` 选择 rootfs 模式，结果按 `<输出根目录>/<mode>/` 隔离；`ab` 默认跑 ublk/pmem 同参数多沙箱 A/B，加 `--ab-modes pmem,daxfs` 可对比 pmem 与 daxfs（`--backing-pmem`）并输出内存节省对比图与 hostexec 路由计数，详见脚本头部说明和 `docs/osworld-single-trace.md`。注意 OSWorld 轨迹全是 GUI 桌面操作（不命中 hostexec 白名单），且 TCG 下 daxfs 冷启动 GNOME 超过镜像内 `start-desktop.sh` 写死的 40 s 等待上限会导致 `osworld-desktop.service` 重启循环，桌面性能对比建议在 KVM 上进行。
+- `dev/osworld-smoke.py <suite目录> <OSWorld镜像>`：OSWorld 单/多轨迹回放、guest/host/pagecache 采样、HTML 报告与 summary；`--stage check|build|mock|replay|bench|ab|report|all` 支持分阶段执行，`--mode {pmem,ublk,daxfs}` 选择 rootfs 模式，结果按 `<输出根目录>/<mode>/` 隔离；`ab` 默认跑 ublk/pmem 同参数多沙箱 A/B，加 `--ab-modes pmem,daxfs` 可对比 pmem 与 daxfs（`--backing-pmem`）并输出内存节省对比图与 hostexec 路由计数；`ab` 会校验并复用配置匹配且未旧于当前内核/QEMU 的模板（支持先单模式 `--stage replay` 冒烟再直接跑 `ab`），`--force` 仅重跑 bench，`--rebuild` 强制重建模板，详见脚本头部说明和 `docs/osworld-single-trace.md`。注意 OSWorld 轨迹全是 GUI 桌面操作（不命中 hostexec 白名单），且 TCG 下 daxfs 冷启动 GNOME 超过镜像内 `start-desktop.sh` 写死的 40 s 等待上限会导致 `osworld-desktop.service` 重启循环，桌面性能对比建议在 KVM 上进行。
 - `dev/sdk-smoke.py`：E2B SDK 端到端冒烟。
 - `dev/dax-smoke.sh`：不经过服务的 virtiofs DAX/nodax 启动验证。
 - `dev/overlay-smoke.sh`：overlay 与写隔离验证。

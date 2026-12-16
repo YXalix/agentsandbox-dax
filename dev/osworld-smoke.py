@@ -1,184 +1,235 @@
 #!/usr/bin/env python3
-"""OSWorld 单条/多轨迹：检查、构建、并发回放与共享内存收益汇总。
+"""OSWorld 单条/多轨迹回放：支持 pmem、ublk、daxfs 三种 rootfs 模式的构建、并发压测与内存 A/B 对比。
 
-只依赖 Python 标准库；suite 的运行依赖由 uv 安装到
-build/osworld-smoke/venv。必须在 agentsandbox-dax 仓库中运行本脚本，但不要求
-当前目录是仓库根目录。镜像由 asdax/regctl 直接拉取，不使用 Docker。
+只依赖 Python 标准库；suite 的运行依赖由 uv 安装到 build/osworld-smoke/venv。
+必须在 agentsandbox-dax 仓库内运行本脚本（不要求当前目录是仓库根目录）。
+OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
 
 环境前提
 ========
-* Linux aarch64；check/build/mock/replay/bench/ab/all 需要 root（ublk、挂载、/proc）。
-* 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip 和 zstd；
+* Linux aarch64；check/build/mock/replay/bench/ab/all 需要 root（ublk、loop 挂载、/proc）。
+* 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip、zstd、gcc；
   首次全量构建还需要内核/QEMU 的常规编译依赖。
-* 私有 registry 的凭据沿用 Docker 配置。report 只读已有结果，不需要 root、
+* daxfs 模式额外需要宿主内核头文件（/lib/modules/$(uname -r)/build）：
+  build 阶段会自动运行 dev/host-daxfs-module.sh tools 构建 mkdaxfs，
+  mock/replay/bench 前若未加载 host daxfs 模块会自动执行 load（用于挂载
+  host workspace 并拦截 hostexec 纯文件命令）。
+* 私有 registry 凭据沿用 Docker 配置。report 阶段只读已有结果，不需要 root、
   模板、服务或网络。
-* 有 /dev/kvm 时自动使用 KVM，否则使用 TCG；TCG 结果只用于功能验证。
+* 有 /dev/kvm 时自动使用 KVM，否则使用 TCG。TCG 仅用于功能与内存结构验证，
+  耗时/性能结论必须在 KVM 上复测；内核或 QEMU 变更后必须重跑 build（--force）
+  重建模板，旧快照不可跨版本复用。
 
-一键完整执行（兼容最初的调用方式）
-==================================
-在 agentsandbox-dax 仓库根目录执行：
+三种模式对照
+============
+三种模式的 guest 主内存（RAM）都通过每沙箱私有 COW ublk 设备（memory-cow.raw，
+模板 memory.raw 由 daemon 以 buffered I/O 只读打开）映射为 QEMU id=mem VMA。
+区别在 rootfs 与文件数据的存放和共享方式：
 
+* pmem（--mode pmem，默认模板 osworld-smoke）：
+  - 镜像：OCI 层扁平化为未压缩 EROFS（-Enoinline_data，保留 S_DAX），按 128 MiB
+    对齐后作为只读 virtio-pmem（id=pmem → pmem_lower VMA），所有沙箱共享同一
+    宿主机文件页缓存；每沙箱另有独立可写 ext4 upper-pmem.ext4（id=upmem →
+    pmem_upper VMA），guest 内挂载 erofs + ext4 + overlayfs 三层。
+  - guest 缓存：lower/upper 普通文件的 read() 与 mmap() 均走 FS-DAX，不占 guest
+    页缓存；但 erofs 目录没有 S_DAX，find/路径解析会把目录块读入 guest 页缓存，
+    且三层 VFS 的 dentry/inode slab（SReclaimable）逐层叠加。
+* ublk（--mode ublk，默认模板 osworld-smoke-ublk）：
+  - 镜像：OCI 层扁平化为单个可写 ext4（rootfs.ext4，--disk 容量预留进文件系统），
+    每沙箱一个 COW ublk 设备（稀疏 rootfs-cow.raw）以只读 virtio-blk 挂给 guest
+    直接读写挂载，guest 内无 overlayfs。
+  - guest 缓存：guest 内自行缓存全部文件数据（计入 guest Cached 与 RAM PSS）；
+    跨沙箱仅通过 daemon buffered I/O 共享宿主机 rootfs.ext4 / rootfs-cow.raw 页缓存。
+* daxfs（--mode daxfs，默认模板 osworld-smoke-daxfs，固定启用 --backing-pmem）：
+  - 镜像：OCI 层直接构建 daxfs split 镜像（复用与 pmem 相同的 pmem-noinline EROFS
+    缓存，只读 loop 挂载后运行 mkdaxfs，不再解包第二份 rootfs）。文件数据写入
+    backing.img，super+base 元数据+overlay+64 MiB pcache 写入 region.raw（均按
+    128 MiB 稀疏对齐）。pcache tag 为 32-bit 页偏移，支持 >4 GiB 的大 rootfs。
+  - 运行：两块以 ublk 为后端的 virtio-pmem——pmem0 为每沙箱私有 COW ublk
+    （region-cow.raw，id=pmem → pmem_lower VMA，模板 region.raw 只读，防止 guest
+    直接写 /dev/pmem0 投毒其他沙箱）；pmem1 为池化共享只读 direct-I/O ublk loop
+    （id=daxdata → pmem_backing VMA），guest 以 backing_phys= 挂载。
+  - guest 缓存：base 文件 read() 直接从共享 backing_mem 拷到用户态，read() 与
+    MAP_SHARED mmap() 均不分配 guest 页缓存，纯读对 region-cow.raw 零写入。
+    guest 内仅一层 daxfs（无 overlayfs）。
+  - hostexec：host 挂载同一 region+backing 作为 workspace，E2B SDK Process.Start
+    中的纯文件命令（cat/grep/find/sed/ls/heredoc 写等白名单）直接在 host 执行，
+    路由计数记录在 summary 的 command_routes / hostexec 路由中。
+
+快速开始（单轨迹全流程）
+========================
     dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite \
-        'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
+        'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv' \
+        --mode pmem
 
-等价于 --stage all，依次执行 check -> build -> mock -> replay -> report；all 固定为
-单轨迹，不会自动启动多轨迹并发。默认写入
-build/osworld-smoke/runs/<时间戳>-<pid>/<mode>/；完整执行要求模式子目录为空。
+等价于 --stage all，依次执行 check -> build -> mock -> replay -> report（all 固定为
+单轨迹，不自动启动多轨迹并发）。默认写入
+build/osworld-smoke/runs/<时间戳>-<pid>/<mode>/，要求模式子目录为空。
+--mode 可换成 ublk 或 daxfs。
 
 分阶段执行
 ==========
-建议显式指定同一个实验根目录。单模式自动写入其 pmem/ 或 ublk/ 子目录，
-每次执行都会更新该目录的 summary.json/summary.md，并向 stages.jsonl 追加一条记录；
-各模式的 run-config.json 独立防止混用不同 suite、镜像或参数。
+建议显式指定实验根目录 R。单模式读写 R/<mode>/（支持 pmem、ublk、daxfs 三个子目录
+并存），每次执行更新该目录的 summary.json/summary.md 并追加 stages.jsonl；
+run-config.json 会校验跨阶段参数一致（轨迹与并发参数除外）。
 
     S=/path/to/agent-workload-benchmark-suite
     I='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
     R=build/osworld-smoke/runs/osworld-demo
-    MODE=pmem  # 改成 ublk 即走单层 ublk rootfs，五阶段复用同一个 R
+    MODE=daxfs  # pmem | ublk | daxfs
 
-    dev/osworld-smoke.py --stage check  "$S" "$I" --output-dir "$R" --mode "$MODE"
-    dev/osworld-smoke.py --stage build  "$S" "$I" --output-dir "$R" --mode "$MODE"
-    dev/osworld-smoke.py --stage mock   "$S" "$I" --output-dir "$R" --mode "$MODE"
-    dev/osworld-smoke.py --stage replay "$S" "$I" --output-dir "$R" --mode "$MODE"
-    dev/osworld-smoke.py --stage report "$S" "$I" --output-dir "$R" --mode "$MODE"
-
-一键单轨迹同样支持 dev/osworld-smoke.py --stage all "$S" "$I" --mode ublk。
-上述命令实际读写 R/$MODE/，因此同一个 R 可分别保留两组完整实验。传入已含
-run-config.json 的旧单模式目录时继续原地读写；直接传 R/ublk 或 R/pmem 也可以。
+    dev/osworld-smoke.py --stage check  "$S" "$I" -o "$R" --mode "$MODE"
+    dev/osworld-smoke.py --stage build  "$S" "$I" -o "$R" --mode "$MODE"
+    dev/osworld-smoke.py --stage mock   "$S" "$I" -o "$R" --mode "$MODE"
+    dev/osworld-smoke.py --stage replay "$S" "$I" -o "$R" --mode "$MODE"
+    dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode "$MODE"
 
 各阶段职责：
-* check：检查宿主、suite、命令、架构和磁盘余量；不编译、不拉镜像、不起服务。
-* build：make artifacts release，按 --mode 强制重建并保留 pmem 或单层 ublk
-  rootfs 模板，准备 Python 依赖，选择当前架构轨迹池中步骤最少的一条轨迹。
-  默认通过 --customize 执行 dev/osworld-customize-rootfs.sh（去掉镜像自带
-  /swapfile 避免 overlayfs copy-up，并放宽桌面 unit / prepare.sh 的 TCG
-  冷启动等待上限；设 OSWORLD_CUSTOMIZE='' 可关闭）。执行前可只跑 check。
-* mock：启动独立 asdax serve，执行 runner check 和不创建沙箱的 mock 回放，
-  随后停止服务。需要 build 产生的模板和 Python 环境。
+* check：检查宿主权限/架构、suite 完整性、外部命令与磁盘余量；不编译、不拉镜像、不起服务。
+* build：make artifacts release（daxfs 额外构建 mkdaxfs），按 --mode 强制重建模板，
+  安装 Python 依赖，并选择当前架构轨迹池中步骤最少的一条轨迹。默认通过 --customize
+  执行 dev/osworld-customize-rootfs.sh（去掉镜像自带 4.4 GiB /swapfile 避免 overlayfs
+  copy-up 堵死启动，放宽桌面 unit / prepare.sh 等待到 300 s；OSWORLD_CUSTOMIZE='' 关闭）。
+* mock：启动独立 asdax serve（仅监听 127.0.0.1 随机空闲端口），执行 runner check 和
+  不创建沙箱的 mock 回放，随后停止服务。需要 build 产物。
 * replay：启动独立服务，周期采集 guest envd、宿主机 /proc/meminfo、QEMU 分 VMA
-  RSS/PSS 和 pmem/ublk backing 的 fincore，执行真实单条回放并读取 replay-result.json，
-  随后停止服务。可不经 mock，但必须有 build 产物。prepare 步返回码非 0 或缺少
-  OSWORLD_TASK_PREPARED，或缺少 guest 周期样本、host 样本、任一 pmem/ublk
-  pagecache 通道时，即使轨迹 succeeded 也会判为失败（bench 同样检查 prepare）。
-* bench：运行多轨迹 runner bench，按 ratios 逐批改变并发，采集所有 guest、host、
-  QEMU 和 pagecache 时序。需要 build 产物，可不经 mock/replay。
-* ab：自动构建基线与实验组模板（默认 --ab-modes ublk,pmem；可用
-  --ab-modes pmem,daxfs 对比 virtio-pmem 与 daxfs split），以相同参数依次
-  执行两组 bench，输出两组 HTML 报告与 comparison.json/md，并生成各指标随
-  并发变化的折线对比图（charts/*.svg）和自包含 comparison.html。
+  RSS/PSS 与各 backing 文件 fincore，执行真实单条回放并读取 replay-result.json，
+  随后停止服务。可不经 mock，但必须有 build 产物。prepare 步返回码非 0、缺少
+  OSWORLD_TASK_PREPARED、缺少 guest 周期样本、host 样本或任一该模式必需的
+  pagecache 通道时，即使轨迹顶层 succeeded=true 也判为失败（bench 同样检查）。
+* bench：运行多轨迹 runner bench，按 ratios 逐批改变并发，采集全部 guest、host、
+  QEMU 与 pagecache 时序。需要 build 产物，可不经 mock/replay。
+* ab：自动构建基线与实验组模板，以相同参数依次执行两组 bench，输出两组 HTML 报告、
+  comparison.json/md、charts/*.svg 折线图与自包含 comparison.html。
 * report：离线重建 command-timing.csv、envd-metrics.csv 和 index.html，并汇总
-  replay/ 与 benchmark/ 中已有的 replay-result.json。失败回放也可尝试 report；
-  不需要重复 bench 的并发参数，自动沿用 run-config.json。对 ab 根目录执行
-  --stage report 会同时刷新两组单模式报告并重新生成 comparison.html 对比图。
+  replay/ 与 benchmark/ 中已有的 replay-result.json。不需要重复并发参数，自动沿用
+  run-config.json；对 ab 根目录执行 --stage report 会读取 ab-config.json，刷新两组
+  单模式报告并重新生成 comparison.md / comparison.html / charts/。
 
-多轨迹并发与 ublk A/B
+多轨迹并发与 A/B 对比
 ====================
-建议单轨迹确认兼容后，用独立输出目录一键测量多沙箱内存收益：
-
     R=build/osworld-smoke/runs/osworld-ab
+    # 默认对比 ublk（基线）与 pmem（实验组）
     dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R" \
         --base-count 2 --ratios 1,2,4 --repeats 1 --total-multiplier 1
 
-ab 在 R/<baseline> 与 R/<experiment> 下保留两组完整产物，并写
-R/comparison.json 与 R/comparison.md。ublk 模板由 OCI 层扁平化为单个
-rootfs.ext4，每沙箱一个 COW ublk 设备（稀疏 rootfs-cow.raw，--disk 容量
-已预留进 ext4）直接挂载，guest 内无 overlayfs；pmem 模板用 rootfs.erofs
-+ upper-pmem；daxfs 模板（--backing-pmem）用两块 ublk 后端 virtio-pmem：
-pmem0 为每沙箱私有 COW region（region-cow.raw，super+base 元数据+overlay+
-pcache），pmem1 为池化共享只读 direct-I/O backing.img（backing_phys= 直读，
-guest read()/MAP_SHARED 均不分配 guest 页缓存），host 同时挂载同一 rootfs
-供 hostexec 执行纯文件命令（路由计数见 summary 的 command_routes）。
-默认模板分别为 osworld-smoke-ublk、osworld-smoke 和 osworld-smoke-daxfs；
-显式 OSWORLD_TEMPLATE 在 ab 中作为前缀，自动追加 -<mode>。
+    # 对比 pmem（基线）与 daxfs（实验组）
+    dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R-pmem-daxfs" \
+        --ab-modes pmem,daxfs --base-count 1 --ratios 1,2 --repeats 1
 
-只跑一种模式时显式传 --mode ublk 或 daxfs（默认 pmem），分阶段执行：
+    # 原地重跑已有 ab 目录的 bench 并重新出图（复用模板，不重建）
+    dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R-pmem-daxfs" \
+        --ab-modes pmem,daxfs --force
 
+    # 强制重新构建两组模板后再跑 bench（自动清理旧 bench 产物）
+    dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R-pmem-daxfs" \
+        --ab-modes pmem,daxfs --rebuild
+
+模板复用（先冒烟、再 ab 无需重复 build）：
+* ab 默认不会无条件重建模板。对每个模式依次检查：R/<mode>/run-config.json（若
+  存在）与当前 suite/镜像/模板名/资源/customize 一致、模板文件齐全、meta.json
+  的 mode/memory/smp/disk/accel/upper_pmem/backing_pmem 匹配，且 snapshot.vmstate
+  不旧于当前 build/kernel/Image 与 build/bin/qemu-system-aarch64；全部满足则直接
+  复用并跳过 build，否则自动构建该模式。
+* 因此推荐先对两个模式分别执行 --stage build 与 --stage replay 完成单轨迹冒烟，
+  再直接运行 --stage ab --ab-modes <m1>,<m2> -o "$R"：两组冒烟产物保留在
+  R/<mode>/replay/，ab 只跑多轨迹 bench 与对比报告，不再重复拉镜像/格式化 rootfs。
+* --force 只清理旧 bench 产物与采样后重跑；--rebuild（或 OSWORLD_REBUILD=1）
+  强制重建模板并自动连带 --force 清理旧 bench 产物。
+
+--ab-modes 接受 pmem、ublk、daxfs 中任意两个不同模式，格式为 基线,实验组
+（默认 ublk,pmem；也支持 ublk,daxfs）。节省 = 基线 − 实验组，正数表示实验组占用
+更少，负数表示实验组开销更大。ab 根目录写入 ab-config.json 记录模式对与镜像参数，
+重复执行或离线 report 时会校验一致性；也兼容事先只含 R/<mode>/ 单模式冒烟产物的目录。
+
+ratio=k 时启动 k 个执行进程、每进程最多 N=base-count 个 worker，RUNNING 上限和每批
+任务数（total-multiplier=1 时）都是 k*N；重复次数由 repeats 控制。默认 N=2、
+ratios=1,2、repeats=1，TCG 上不要盲目提高并发。
+
+只跑一种模式的多轨迹并发：
     dev/osworld-smoke.py --stage build "$S" "$I" -o "$R" --mode ublk
     dev/osworld-smoke.py --stage bench "$S" "$I" -o "$R" --mode ublk \
-        --base-count 2 --ratios 1,2,4 --repeats 1 --total-multiplier 1
+        --base-count 2 --ratios 1,2,4 --repeats 1
     dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode ublk
 
-ratio=k 时启动 k 个执行进程、每进程最多 N=base-count 个 worker，RUNNING 上限和
-每批任务数（total-multiplier=1 时）都是 k*N；重复次数由 repeats 控制。默认
-N=2、ratios=1,2、repeats=1，TCG 上不要盲目提高并发，性能结论必须到 KVM 复测。
+mock/replay/bench 在阶段结束或失败时自动停止服务并清理沙箱。模板在阶段结束后保留，
+后续阶段和复跑无需重复拉镜像；显式重跑 build 才会重建模板。默认加 --skip-delays，
+保留录制等待设 OSWORLD_KEEP_DELAYS=1。重复执行 mock/replay/bench/ab 要求对应输出
+目录为空，或加 --force 删除旧阶段产物后原地重跑（run-config.json 与 stages.jsonl 保留；
+ab 复用模板时同理，需强制重建模板用 --rebuild）。
 
-脚本将 suite image-map 的值全部改写成当前模板，输出 benchmark/、独立的
-benchmark-host-metrics.csv 和 benchmark-pagecache-metrics.csv。summary.json 的
-benchmark.batches[] 按批次 started_at/completed_at 对齐宿主采样，包含 concurrency、
-running_peak、QEMU 总 RSS/PSS、guest RAM PSS/private/shared、pmem lower/upper
-RSS/PSS、QEMU other PSS、每 VM RAM/总 PSS、host used、rootfs lower/每沙箱 cow
-（pmem 为 lower/upper）和 memory base fincore 峰值，另有每批及全局 guest 汇总。RAM PSS 是 guest RAM VMA 的实际物理页
-分摊；pmem host PSS 是 lower+upper VMA 的分摊；guest envd used 是 guest 内部逻辑
-用量，三者不能混用。RSS 会重复计共享页，不能单独用于判断收益。ab 的 comparison
-按 ratio/repeat 对齐两组批次，以 ublk − pmem 计算上述分项、host used 和 guest
-used/cache 的峰值差及百分比；正数表示 pmem 节省，负数表示开销。各项是采样窗口内
-的独立峰值，可能来自不同采样时刻，不能把不同分项的峰值直接相加。
-
-mock/replay/bench 默认随机选择空闲 API 端口，服务仅监听 127.0.0.1，并在阶段结束或
-失败时清理。模板不会在阶段结束时删除，因此后续阶段和复跑无需重复拉镜像；
-显式重跑 build 才会重建模板。默认加 --skip-delays，保留录制等待时设
-OSWORLD_KEEP_DELAYS=1。重复执行 mock/replay/bench 要求对应子目录仍为空；加 --force
-可删除当前阶段的旧子目录及其采样文件后原地重跑，run-config.json 和 stages.jsonl
-会保留。也可换一个新的 --output-dir 并先执行 build，或手工移走旧子目录。
-
-产物
-====
-单模式的以下产物位于 R/<mode>/；ab 的两组产物同样分别位于 R/ublk 与 R/pmem。
-run-config.json                  跨阶段一致的输入、模板参数与轨迹选择
-stages.jsonl                    每次阶段执行的状态、耗时和错误
-summary.json / summary.md       最近一次执行及已有回放结果的汇总
-logs/                           各阶段命令日志和 serve.log
-mock/                           mock 的批次、任务与调度产物
-replay/tasks/<任务>/replay-result.json
-replay/command-timing.csv       每步耗时、CPU 与 guest 内存变化
-replay/envd-metrics.csv         guest 内存原始序列（mem_used_gib/mem_cache_gib）
-replay/index.html               自包含指标报告（report 阶段生成）
-host-metrics.csv                宿主机 meminfo、QEMU RSS/PSS 与各通道 fincore 总量
-pagecache-metrics.csv           每个 pmem/ublk backing 文件的 fincore 明细
-benchmark/                     多轨迹 ratio/repeat、任务、CSV 与 HTML
-benchmark-host-metrics.csv      多轨迹 host/QEMU 时序，不覆盖单轨迹文件
-benchmark-pagecache-metrics.csv 多轨迹 backing fincore 明细
-benchmark-image-map.json        全部指向当前模板的 bench 映射
-ublk/ 与 pmem/                  ab 两组独立 run 目录（仅 ab）
-comparison.json / comparison.md ab 同并发批次的内存差值与百分比（仅 ab）
-comparison.html / charts/       ab 各指标随并发变化的 ublk/pmem 折线对比图（仅 ab）
+产物布局
+========
+单模式产物位于 R/<mode>/（pmem、ublk 或 daxfs）；ab 根目录额外包含 ab-config.json、
+comparison.* 和 charts/：
+  run-config.json                   跨阶段一致的输入、模板参数与轨迹选择
+  stages.jsonl                      每次阶段执行的状态、耗时和错误
+  summary.json / summary.md         最近一次执行及已有回放/并发的汇总与 command_routes
+  logs/                             各阶段命令日志、serve.log、benchmark-serve.log
+  mock/                             mock 的批次、任务与调度产物
+  replay/tasks/<任务>/replay-result.json
+  replay/command-timing.csv         每步耗时、CPU 与 guest 内存变化
+  replay/envd-metrics.csv           guest 内存原始序列（mem_used_gib/mem_cache_gib）
+  replay/index.html                 自包含单轨迹指标报告（report 阶段生成）
+  host-metrics.csv                  单轨迹宿主机 meminfo、QEMU 分 VMA RSS/PSS 与 fincore 总量
+  pagecache-metrics.csv             单轨迹各 backing 文件的 fincore 明细
+  benchmark/                        多轨迹 ratio/repeat、任务、CSV 与 HTML
+  benchmark-host-metrics.csv        多轨迹 host/QEMU 时序，不覆盖单轨迹文件
+  benchmark-pagecache-metrics.csv   多轨迹 backing fincore 明细
+  benchmark-image-map.json          全部指向当前模板的 bench 映射
+  ab-config.json                    ab 模式对与公共参数（仅 ab 根目录）
+  comparison.json / comparison.md   ab 同并发批次的内存差值与百分比（仅 ab 根目录）
+  comparison.html / charts/         ab 自包含对比报告与各指标随并发变化折线图（仅 ab 根目录）
 
 采样口径
 ========
-* guest：runner 通过 envd GET /metrics 每 0.5 秒采样一次，并在每步前后采样；
-  envd-metrics.csv 的 mem_used_gib/mem_cache_gib 来自 guest /proc。原始数据也嵌在
-  replay-result.json 的 envd_metrics 中，单位是 bytes。mem_used = MemTotal -
-  MemAvailable：内核 si_mem_available() 只扣除 min(文件页缓存/2, wmark_low)
-  （4G guest 的 wmark_low 约 55 MiB）与一半 SReclaimable，因此 mem_used 已排除
-  绝大部分可回收文件页缓存，近似匿名页 + shmem + Slab + 页表 + vmemmap 等不可
-  回收占用，不能再减 mem_cache。mem_cache = Cached + SReclaimable（含
-  tmpfs/shmem 与非 DAX 文件页缓存）；ublk 把文件缓存留在 guest RAM，pmem 则
-  主要放在宿主机 pmem 映射中，两者不能当作同一物理池直接相减，跨模式物理
-  占用以 QEMU 总 PSS 为准。
-* host：每 2 秒读取 /proc/meminfo 和本模板 QEMU 的完整 smaps，按命令行中的
-  mem/pmem/upmem backend 路径分类 VMA；内存字段单位是 KiB。summary 的 host used =
-  MemTotal - MemAvailable，另保留 MemTotal - MemFree。RSS 会重复计算共享页，PSS
-  按比例分摊共享页；跨 QEMU 合计 RAM PSS 才是这些 VM 的 RAM 物理页分摊总量。
-* pagecache：fincore 单位是 bytes。pmem_lower/upper 是 rootfs.erofs 和每沙箱
-  upper-pmem.ext4；ublk_rootfs/rootfs_cow 是单层 rootfs.ext4 和每沙箱
-  rootfs-cow.raw；ublk_memory_base 是模板 memory.raw。ublk rootfs/cow 的
-  COW 设备由 daemon 以 buffered I/O 打开（不再 O_DIRECT），fincore 反映
-  backing 文件的真实驻留；ublk/pmem 都使用共享 buffered loop + MAP_PRIVATE RAM，没有
-  memory-cow.raw。块设备 page cache 不通过 backing
-  文件 fincore 推断，而以 RAM VMA smaps 为准。pagecache-metrics.csv 用
-  kind/sandbox_id/path 区分来源。
-* guest 和 host 文件都有 wall_ts，host 另有 Unix timestamp；可按时间对齐。
-  summary.json/md 汇总三类样本数、首尾值、峰值和 envd 采样错误。
-
-只有当前请求的阶段全部成功才返回 0；all 还要求真实回放成功且 HTML 报告生成。
-非零命令退出不必然代表轨迹失败，以 replay-result.json 顶层 succeeded 为准。
+* guest：runner 通过 envd GET /metrics 每 0.5 秒采样一次，并在每步前后采样；原始数据
+  嵌在 replay-result.json 的 envd_metrics 中（bytes），并导出到 envd-metrics.csv。
+  - mem_used = MemTotal - MemAvailable：内核 si_mem_available() 只扣除
+    min(文件页缓存/2, wmark_low)（4G guest 的 wmark_low 约 55 MiB）与一半
+    SReclaimable，因此 mem_used 已排除绝大部分可回收文件页缓存，近似匿名页 +
+    shmem + 不可回收 Slab + 页表 + vmemmap 物化等占用，不能再减 mem_cache。
+  - mem_cache = Cached + SReclaimable：包含 tmpfs/shmem（如 initramfs /agentenv、
+    /run、/dev/shm）、非 DAX 页缓存（如 pmem 模式下无 S_DAX 的 erofs 目录块）、
+    以及可回收 VFS slab（dentry/inode；pmem 为 overlayfs+erofs+ext4 三层，daxfs
+    为一层）。三种模式的缓存归属不同，跨模式物理总量以 QEMU 总 PSS 为准。
+* host：每 2 秒读取 /proc/meminfo 和本服务所有 QEMU 的完整 smaps，按命令行中
+  memory-backend-file 的 id 与 mem-path 分类 VMA（内存字段单位 KiB）：
+  - id=mem     → qemu_ram_*（guest RAM；private/shared RSS 与 PSS）
+  - id=pmem    → qemu_pmem_lower_*（pmem 模式为共享 rootfs.erofs；daxfs 模式为每沙箱 COW pmem0 region）
+  - id=upmem   → qemu_pmem_upper_*（pmem --upper-pmem 的每沙箱 upper-pmem.ext4）
+  - id=daxdata → qemu_pmem_backing_*（daxfs --backing-pmem 的共享只读 pmem1 backing）
+  - qemu_pmem_pss_kib = lower + upper + backing；其余 VMA 计入 qemu_other_pss_kib。
+  RSS 会重复计算共享页，PSS 按比例分摊共享页；跨 QEMU 合计 RAM PSS 才是这些 VM 的
+  RAM 物理页分摊总量。summary 的 host used = MemTotal - MemAvailable（把大部分可
+  回收缓存视为可用），另保留 MemTotal - MemFree。
+* pagecache（fincore，单位 bytes）：pagecache-metrics.csv 以 kind/sandbox_id/path
+  区分来源，各模式 kind 如下：
+  - pmem：pmem_lower（模板 rootfs.erofs）、pmem_upper（每沙箱 upper-pmem.ext4）
+  - ublk：ublk_rootfs（模板 rootfs.ext4）、ublk_rootfs_cow（每沙箱 rootfs-cow.raw）
+  - daxfs：daxfs_backing（模板 backing.img）、daxfs_region_base（模板 region.raw，
+    COW origin）、daxfs_region_cow（每沙箱 region-cow.raw）
+  - 通用：ublk_memory_base（模板 memory.raw）、ublk_memory_cow（每沙箱 memory-cow.raw）
+  COW 设备（rootfs/region/memory）由 daemon 以 buffered I/O 打开，fincore 反映
+  backing 文件的真实宿主机驻留；daxfs 的 backing.img 由 daemon 以 O_DIRECT 只读
+  loop 打开，文件本身 fincore 恒接近 0，共享驻留应看 QEMU 的 pmem_backing VMA PSS。
+* hostexec 路由：asdax serve 日志中的 Process.Start 分类结果汇总为 command_routes
+  （host / guest / guest-interactive / guest-no-workspace）。注意当前全部 18 条
+  OSWorld ARM 轨迹均为 prepare.sh + runuser ... pyautogui GUI 操作，不命中纯文件
+  命令白名单，host 分流为 0 属预期；且 TCG 下 daxfs 冷启动 GNOME 可能超过镜像内
+  start-desktop.sh 写死的 40 s 等待上限导致桌面服务重启，OSWorld GUI 对比建议在
+  KVM 上进行。
+* guest 和 host 文件都有 wall_ts，host 另有 Unix timestamp；summary.json/md 汇总
+  三类样本数、首尾值、峰值与采样错误。非零命令退出不必然代表轨迹失败，以
+  replay-result.json 顶层 succeeded 为准；只有当前请求的阶段全部成功才返回 0。
 
 可选覆盖（分阶段复用输出目录时必须保持一致）
 ============================================
 OSWORLD_MODE / --mode           pmem、ublk 或 daxfs，默认 pmem
-OSWORLD_AB_MODES / --ab-modes   ab 的 基线,实验组 模式对，默认 ublk,pmem；
-                               例如 pmem,daxfs 表示节省 = pmem − daxfs
-OSWORLD_TEMPLATE               模板名，默认按模式为 osworld-smoke[-ublk|-daxfs]
+OSWORLD_AB_MODES / --ab-modes   ab 的 基线,实验组 模式对，默认 ublk,pmem
+OSWORLD_REBUILD=1 / --rebuild   ab 强制重建模板（默认复用兼容且未过期的模板）
+OSWORLD_TEMPLATE               模板名，默认 osworld-smoke[-ublk|-daxfs]；
+                               在 ab 中作为前缀自动追加 -<mode>
 OSWORLD_MEMORY / OSWORLD_SMP / OSWORLD_DISK
                                guest 资源，默认 4G / 2 / 8G
 OSWORLD_API_PORT               API 端口，默认随机空闲端口
@@ -186,9 +237,9 @@ OSWORLD_PORT_RANGE             envd 转发端口段，默认 22000-24000
 OSWORLD_REQUEST_TIMEOUT_SEC    API 请求超时，默认 300
 OSWORLD_COMMAND_TIMEOUT_SEC    单命令超时，默认 600
 OSWORLD_GUEST_SAMPLE_INTERVAL_SEC
-                               guest envd 采样间隔，默认 0.5 秒，最小 0.1 秒
+                               guest envd 采样间隔（秒），默认 0.5，最小 0.1
 OSWORLD_HOST_SAMPLE_INTERVAL_SEC
-                               host/QEMU/pagecache 采样间隔，默认 2 秒
+                               host/QEMU/pagecache 采样间隔（秒），默认 2
 OSWORLD_BASE_COUNT / OSWORLD_RATIOS / OSWORLD_REPEATS
                                bench 并发参数，默认 2 / 1,2 / 1
 OSWORLD_TOTAL_MULTIPLIER       每并发槽任务倍数，默认 1
@@ -278,6 +329,16 @@ def positive_int(value: str) -> int:
     if parsed <= 0:
         raise argparse.ArgumentTypeError("must be positive")
     return parsed
+
+
+def parse_size_bytes(spec: str) -> int:
+    """Match asdax's parse_size: plain bytes or K/M/G/T binary suffixes."""
+    split = next((i for i, ch in enumerate(spec) if not ch.isdigit()), len(spec))
+    number, unit = spec[:split], spec[split:].upper()
+    factors = {"": 1, "B": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+    if not number or unit not in factors:
+        raise ValueError(f"invalid size {spec!r} (expected bytes or K/M/G/T)")
+    return int(number) * factors[unit]
 
 
 def prepare_failure(document: dict) -> str | None:
@@ -650,7 +711,8 @@ class HostSampler:
             "qemu_other_pss_kib,qemu_count,pmem_lower_fincore_bytes,pmem_upper_fincore_bytes,"
             "ublk_rootfs_fincore_bytes,ublk_rootfs_cow_fincore_bytes,"
             "ublk_memory_base_fincore_bytes,ublk_memory_cow_fincore_bytes,"
-            "daxfs_backing_fincore_bytes,daxfs_region_cow_fincore_bytes\n",
+            "daxfs_backing_fincore_bytes,daxfs_region_cow_fincore_bytes,"
+            "daxfs_region_base_fincore_bytes\n",
             encoding="utf-8",
         )
         self.pagecache_output.write_text(
@@ -689,6 +751,7 @@ class HostSampler:
                         "ublk_memory_cow",
                         "daxfs_backing",
                         "daxfs_region_cow",
+                        "daxfs_region_base",
                     )
                 }
                 meminfo = self._meminfo()
@@ -714,6 +777,7 @@ class HostSampler:
                         totals["ublk_memory_cow"],
                         totals["daxfs_backing"],
                         totals["daxfs_region_cow"],
+                        totals["daxfs_region_base"],
                     ]
                 )
                 for kind, sandbox_id, path, fincore_bytes in pagecache_rows:
@@ -861,6 +925,17 @@ class HostSampler:
             "daxfs": "daxfs_backing",
         }[self.mode]
         rows = [(lower_kind, "", str(self.image), self._fincore_bytes(self.image))]
+        if self.mode == "daxfs":
+            region_base = self.image.parent / "region.raw"
+            if region_base.is_file():
+                rows.append(
+                    (
+                        "daxfs_region_base",
+                        "",
+                        str(region_base),
+                        self._fincore_bytes(region_base),
+                    )
+                )
         memory_base = self.image.parent / "memory.raw"
         if memory_base.is_file():
             rows.append(
@@ -904,6 +979,7 @@ class Smoke:
         self.ab_modes = parse_ab_modes(
             args.ab_modes or os.environ.get("OSWORLD_AB_MODES", "ublk,pmem")
         )
+        self.rebuild = bool(args.rebuild) or os.environ.get("OSWORLD_REBUILD") == "1"
         self.template = os.environ.get("OSWORLD_TEMPLATE", DEFAULT_TEMPLATES[self.mode])
         self.lower_fs = "erofs" if self.mode == "pmem" else "ext4"
         self.accel = "kvm" if Path("/dev/kvm").exists() else "tcg"
@@ -1131,6 +1207,49 @@ class Smoke:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             self.summary_enabled = True
             return
+        if self.requested_stage == "ab":
+            if nonempty and not self.ab_config_path.is_file():
+                staged_modes = {
+                    entry.name: entry
+                    for entry in self.run_dir.iterdir()
+                    if entry.is_dir() and entry.name != "logs"
+                }
+                if not staged_modes or not set(staged_modes).issubset(self.ab_modes):
+                    raise StageError(
+                        f"output directory is not an empty or compatible ab run: {self.run_dir}"
+                    )
+                for staged_mode, staged_dir in staged_modes.items():
+                    staged_cfg = staged_dir / "run-config.json"
+                    if not staged_cfg.is_file() or json.loads(
+                        staged_cfg.read_text(encoding="utf-8")
+                    ).get("mode") != staged_mode:
+                        raise StageError(
+                            f"staged directory {staged_dir} has no compatible run-config.json"
+                        )
+            if self.ab_config_path.is_file():
+                saved_ab = json.loads(
+                    self.ab_config_path.read_text(encoding="utf-8")
+                )
+                expected = {
+                    "ab_modes": list(self.ab_modes),
+                    "suite": str(self.suite),
+                    "image": self.image,
+                    "memory": self.memory,
+                    "smp": self.smp,
+                    "disk": self.disk,
+                    "accel": self.accel,
+                    "customize": str(self.customize) if self.customize else None,
+                }
+                mismatches = {
+                    key: {"saved": saved_ab.get(key), "current": value}
+                    for key, value in expected.items()
+                    if key in saved_ab and saved_ab[key] != value
+                }
+                if mismatches:
+                    raise StageError(f"ab configuration mismatch: {mismatches}")
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self.summary_enabled = True
+            return
         if self.requested_stage == "report" and (
             not self.args.output_dir or not self.config_path.is_file()
         ):
@@ -1287,9 +1406,11 @@ class Smoke:
                 f"daxfs template {self.template} was not built with --backing-pmem"
             )
         if self.mode == "daxfs" and not Path("/sys/module/daxfs").is_dir():
-            raise StageError(
-                "host daxfs module is not loaded; run dev/host-daxfs-module.sh load first"
+            self.run_command(
+                "daxfs-module", [str(ROOT / "dev/host-daxfs-module.sh"), "load"]
             )
+        if self.mode == "daxfs" and not Path("/sys/module/daxfs").is_dir():
+            raise StageError("host daxfs module failed to load")
         if self.trajectory is None:
             self.select_trajectory()
         if not self.trajectory.is_file():
@@ -1661,6 +1782,9 @@ class Smoke:
             "daxfs_region_cow_fincore_peak_bytes": peak(
                 "daxfs_region_cow_fincore_bytes"
             ),
+            "daxfs_region_base_fincore_peak_bytes": peak(
+                "daxfs_region_base_fincore_bytes"
+            ),
         }
 
     def benchmark_summary(self) -> dict | None:
@@ -1923,6 +2047,7 @@ class Smoke:
         ublk_base = pagecache_metrics.get("ublk_memory_base", {})
         ublk_cow = pagecache_metrics.get("ublk_memory_cow", {})
         daxfs_backing = pagecache_metrics.get("daxfs_backing", {})
+        daxfs_region_base = pagecache_metrics.get("daxfs_region_base", {})
         daxfs_region_cow = pagecache_metrics.get("daxfs_region_cow", {})
         lines.extend(
             [
@@ -1968,6 +2093,7 @@ class Smoke:
                 ),
                 (
                     f"- daxfs backing fincore 峰值：{bytes_mib(daxfs_backing.get('fincore_peak_bytes'))}；"
+                    f"daxfs region base fincore 峰值：{bytes_mib(daxfs_region_base.get('fincore_peak_bytes'))}；"
                     f"daxfs region COW fincore 峰值：{bytes_mib(daxfs_region_cow.get('fincore_peak_bytes'))}"
                 ),
                 "",
@@ -2020,6 +2146,10 @@ class Smoke:
 
     def build_stage(self) -> None:
         self.run_command("build", ["make", "-C", str(ROOT), "artifacts", "release"])
+        if self.mode == "daxfs":
+            self.run_command(
+                "daxfs-tools", [str(ROOT / "dev/host-daxfs-module.sh"), "tools"]
+            )
         command = [
             str(ASDAX),
             "template",
@@ -2138,7 +2268,12 @@ class Smoke:
         required = {
             "pmem": {"pmem_lower", "pmem_upper", "ublk_memory_base"},
             "ublk": {"ublk_rootfs", "ublk_rootfs_cow", "ublk_memory_base"},
-            "daxfs": {"daxfs_backing", "daxfs_region_cow", "ublk_memory_base"},
+            "daxfs": {
+                "daxfs_backing",
+                "daxfs_region_base",
+                "daxfs_region_cow",
+                "ublk_memory_base",
+            },
         }[self.mode]
         missing = sorted(required - pagecache_metrics.keys())
         if missing:
@@ -2741,6 +2876,8 @@ TCG 仅用于功能与内存结构验证，性能结论请在 KVM 复测。
             "--output-dir",
             str(self.run_dir / mode),
         ]
+        if (self.args.force or self.rebuild) and stage == "bench":
+            command.append("--force")
         env = os.environ.copy()
         env["OSWORLD_MODE"] = mode
         env["OSWORLD_CUSTOMIZE"] = str(self.customize) if self.customize else ""
@@ -2748,14 +2885,96 @@ TCG 仅用于功能与内存结构验证，性能结论请在 KVM 复测。
             env["OSWORLD_TEMPLATE"] = f"{env['OSWORLD_TEMPLATE']}-{mode}"
         self.run_command(name, command, env=env)
 
+    def template_status(self, mode: str) -> tuple[bool, str]:
+        """Return whether ab can reuse the existing template for `mode`."""
+        prefix = os.environ.get("OSWORLD_TEMPLATE")
+        template = f"{prefix}-{mode}" if prefix else DEFAULT_TEMPLATES[mode]
+        staged_cfg = self.run_dir / mode / "run-config.json"
+        if staged_cfg.is_file():
+            saved = json.loads(staged_cfg.read_text(encoding="utf-8"))
+            expected = {
+                "suite": str(self.suite),
+                "image": self.image,
+                "mode": mode,
+                "template": template,
+                "memory": self.memory,
+                "smp": self.smp,
+                "disk": self.disk,
+                "accel": self.accel,
+                "customize": str(self.customize) if self.customize else None,
+            }
+            mismatches = [
+                key for key, value in expected.items() if saved.get(key) != value
+            ]
+            if mismatches:
+                return False, f"staged run-config differs on {', '.join(mismatches)}"
+
+        template_dir = ROOT / "build/state/templates" / template
+        required = ["meta.json", "memory.raw", "snapshot.vmstate"]
+        if mode == "daxfs":
+            required.extend(["region.raw", "backing.img"])
+        else:
+            lower_fs = "erofs" if mode == "pmem" else "ext4"
+            required.append(f"rootfs.{lower_fs}")
+        missing = [name for name in required if not (template_dir / name).is_file()]
+        if missing:
+            return False, f"template '{template}' incomplete ({', '.join(missing)})"
+
+        meta = json.loads((template_dir / "meta.json").read_text(encoding="utf-8"))
+        expected_meta = {
+            "mode": mode,
+            "memory_mib": parse_size_bytes(self.memory) >> 20,
+            "smp": self.smp,
+            "disk": parse_size_bytes(self.disk),
+            "accel": self.accel,
+        }
+        if mode == "pmem":
+            expected_meta["upper_pmem"] = True
+        if mode == "daxfs":
+            expected_meta["backing_pmem"] = True
+        meta_mismatches = [
+            key for key, value in expected_meta.items() if meta.get(key) != value
+        ]
+        if meta_mismatches:
+            return False, f"template '{template}' meta differs on {', '.join(meta_mismatches)}"
+
+        snapshot_mtime = (template_dir / "snapshot.vmstate").stat().st_mtime
+        for artifact in (
+            ROOT / "build/kernel/Image",
+            ROOT / "build/bin/qemu-system-aarch64",
+        ):
+            if artifact.is_file() and snapshot_mtime + 1.0 < artifact.stat().st_mtime:
+                return False, f"template '{template}' snapshot older than {artifact.name}"
+        return True, f"template '{template}' matches config and current kernel/QEMU"
+
     def ab_stage(self) -> None:
         base_mode, exp_mode = self.ab_modes
         self.ab_config_path.write_text(
-            json.dumps({"ab_modes": list(self.ab_modes)}, indent=2) + "\n",
+            json.dumps(
+                {
+                    "ab_modes": list(self.ab_modes),
+                    "suite": str(self.suite),
+                    "image": self.image,
+                    "memory": self.memory,
+                    "smp": self.smp,
+                    "disk": self.disk,
+                    "accel": self.accel,
+                    "customize": str(self.customize) if self.customize else None,
+                },
+                indent=2,
+            )
+            + "\n",
             encoding="utf-8",
         )
         for mode in self.ab_modes:
-            self.ab_child(f"ab-{mode}-build", "build", mode)
+            reusable, reason = (
+                (False, "--rebuild requested") if self.rebuild else self.template_status(mode)
+            )
+            if reusable:
+                self.log(f"ab-{mode}-build: reusing {reason} (pass --rebuild to rebuild)")
+            else:
+                self.log(f"ab-{mode}-build: {reason}; building")
+                self.ab_child(f"ab-{mode}-build", "build", mode)
         for mode in self.ab_modes:
             self.ab_child(f"ab-{mode}-bench", "bench", mode)
         for mode in self.ab_modes:
@@ -2931,11 +3150,18 @@ def main() -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="discard existing output and samples before rerunning mock, replay or bench",
+        help="discard existing output and samples before rerunning mock, replay, bench or ab",
+    )
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="force rebuilding templates in --stage ab (default: reuse compatible templates)",
     )
     args = parser.parse_args()
-    if args.force and args.stage not in {"mock", "replay", "bench"}:
-        parser.error("--force is only valid with --stage mock, replay or bench")
+    if args.force and args.stage not in {"mock", "replay", "bench", "ab"}:
+        parser.error("--force is only valid with --stage mock, replay, bench or ab")
+    if args.rebuild and args.stage != "ab":
+        parser.error("--rebuild is only valid with --stage ab")
     return Smoke(args).run()
 
 
