@@ -22,6 +22,7 @@ use time::format_description::well_known::Rfc3339;
 use tracing::info;
 
 use crate::config::Config;
+use crate::hostexec;
 use crate::proxy;
 use crate::sandbox::{App, ENVD_VERSION, NewSandbox, NotFound, SandboxInfo};
 use crate::template;
@@ -57,7 +58,7 @@ async fn envd_traffic(State(app): State<Arc<App>>, req: Request, next: Next) -> 
         .and_then(|id| id.to_str().ok())
         .map(str::to_string);
     match id {
-        Some(id) => proxy::forward(&app, req, &id).await,
+        Some(id) => hostexec::handle(&app, req, &id).await,
         None => next.run(req).await,
     }
 }

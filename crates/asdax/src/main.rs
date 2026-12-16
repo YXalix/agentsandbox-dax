@@ -4,6 +4,7 @@
 mod api;
 mod client;
 mod config;
+mod hostexec;
 mod oci;
 mod overlay;
 mod proxy;

@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow = "1"
 asdax-ublk = { path = "../asdax-ublk" }
 axum = "0.8"
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
@@ -21,12 +22,14 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2"
-nix = { version = "0.31", features = ["mount", "signal"] }
+nix = { version = "0.31", features = ["fs", "mount", "sched", "signal"] }
 serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
 serde_json = "1"
+sha2 = "0.10"
 time = { version = "0.3", features = ["formatting", "macros"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tree-sitter = "0.24"
+tree-sitter-bash = "0.23"
 uuid = { version = "1", features = ["v4"] }

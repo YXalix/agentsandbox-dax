@@ -37,6 +37,14 @@ pub enum Mode {
     /// with `dax=always`, so reads land directly on the host page cache the
     /// QEMU of every sandbox of the template maps.
     Pmem,
+    /// daxfs split image as the whole root filesystem: superblock, base
+    /// metadata, overlay and pcache in a writable virtio-pmem region, file
+    /// data on either a read-only virtio-blk disk served by a ublk loop or
+    /// (with `--backing-pmem`) a second shared read-only virtio-pmem device.
+    /// The host mounts the same region + backing, so the guest root
+    /// filesystem is a workspace the host can run classified-pure SDK
+    /// commands against.
+    Daxfs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -52,7 +60,7 @@ impl Mode {
     }
 
     pub fn uses_private_memory(self) -> bool {
-        matches!(self, Self::Ublk | Self::Pmem)
+        matches!(self, Self::Ublk | Self::Pmem | Self::Daxfs)
     }
 
     pub fn name(self) -> &'static str {
@@ -61,6 +69,7 @@ impl Mode {
             Self::Nodax => "nodax",
             Self::Ublk => "ublk",
             Self::Pmem => "pmem",
+            Self::Daxfs => "daxfs",
         }
     }
 }
@@ -84,6 +93,10 @@ pub enum Root {
     /// The shared read-only EROFS lower in a virtio-pmem device and a
     /// writable upper on /dev/vda.
     Pmem { lower: PathBuf, upper: PathBuf },
+    /// The daxfs split root: metadata, overlay and pcache in a per-sandbox
+    /// virtio-pmem region, file data on /dev/vda or a shared read-only
+    /// virtio-pmem device (`--backing-pmem`).
+    Daxfs { region: PathBuf, backing: PathBuf },
 }
 
 fn file_uri(path: &Path) -> String {
@@ -152,6 +165,15 @@ fn base_args(meta: &TemplateMeta, memory: &Path, private_memory: bool) -> Vec<St
             "{mib}M,slots=4,maxmem={}M",
             mib + u32::try_from(meta.backing_size >> 20).unwrap_or(0)
                 + u32::try_from(upper_pmem_size(meta) >> 20).unwrap_or(0)
+        ),
+        Mode::Daxfs => format!(
+            "{mib}M,slots=4,maxmem={}M",
+            mib + u32::try_from(meta.backing_size >> 20).unwrap_or(0)
+                + if meta.backing_pmem {
+                    u32::try_from(meta.daxfs_backing_size >> 20).unwrap_or(0)
+                } else {
+                    0
+                }
         ),
         _ => format!("{mib}M"),
     };
@@ -263,6 +285,51 @@ fn extend_root_args(
                     ),
                     "-device".into(),
                     "virtio-blk-pci,drive=upper,addr=0x3".into(),
+                ]);
+            }
+        }
+        Root::Daxfs { region, backing } => {
+            append.push_str(" aenv_root=daxfs");
+            // pmem0: superblock + base metadata + overlay + pcache.  With
+            // --backing-pmem each sandbox maps its own COW ublk device over
+            // the read-only template region: untrusted guest writes to pmem0
+            // can never poison other sandboxes or the template.
+            args.extend([
+                "-object".into(),
+                format!(
+                    "memory-backend-file,id=pmem,size={},mem-path={},share=on,readonly=off,discard-data=off",
+                    meta.backing_size,
+                    region.display()
+                ),
+                "-device".into(),
+                "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
+            ]);
+            if meta.backing_pmem {
+                // pmem1: shared read-only base file data on a pooled direct-I/O
+                // ublk loop; backing_phys= keeps base reads out of guest page
+                // cache.
+                append.push_str(" aenv_daxfs_backing=pmem");
+                args.extend([
+                    "-object".into(),
+                    format!(
+                        "memory-backend-file,id=daxdata,size={},mem-path={},share=on,readonly=on,discard-data=off",
+                        meta.daxfs_backing_size,
+                        backing.display()
+                    ),
+                    "-device".into(),
+                    "virtio-pmem-pci,memdev=daxdata,addr=0x4".into(),
+                ]);
+            } else {
+                // The file data disk behind /dev/vda is the shared read-only
+                // ublk loop over the template backing file.
+                args.extend([
+                    "-drive".into(),
+                    format!(
+                        "file={},if=none,id=backing,format=raw,cache=none,readonly=on",
+                        backing.display()
+                    ),
+                    "-device".into(),
+                    "virtio-blk-pci,drive=backing,addr=0x4".into(),
                 ]);
             }
         }
@@ -604,6 +671,9 @@ mod tests {
             memory_device: None,
             disk: 20 << 30,
             upper_pmem: false,
+            backing_pmem: false,
+            daxfs_backing: None,
+            daxfs_backing_size: 0,
             image: ImageSettings::default(),
         }
     }
@@ -630,6 +700,16 @@ mod tests {
             mode: Mode::Ublk,
             lower_fs: crate::template::LowerFs::Ext4,
             backing: "/state/templates/base/rootfs.ext4".into(),
+            ..dax_meta()
+        }
+    }
+
+    fn daxfs_meta() -> TemplateMeta {
+        TemplateMeta {
+            mode: Mode::Daxfs,
+            backing: "/state/templates/base/region.raw".into(),
+            backing_size: crate::template::PMEM_ALIGN,
+            daxfs_backing: Some("/state/templates/base/backing.img".into()),
             ..dax_meta()
         }
     }
@@ -831,6 +911,151 @@ mod tests {
             "-append".into(),
             "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=pmem aenv_upper=pmem"
                 .into(),
+            "-netdev".into(),
+            "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
+            "-device".into(),
+            "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            "-serial".into(),
+            "file:/state/vm/console.log".into(),
+            "-serial".into(),
+            "unix:/run/vm/gate.sock,server=on,wait=off".into(),
+            "-qmp".into(),
+            "unix:/run/vm/qmp.sock,server=on,wait=off".into(),
+            "-display".into(),
+            "none".into(),
+            "-monitor".into(),
+            "none".into(),
+            "-no-reboot".into(),
+            "-incoming".into(),
+            "defer".into(),
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn builds_expected_daxfs_command_line() {
+        let args = qemu_args(
+            &config(),
+            &daxfs_meta(),
+            &VmPaths {
+                state_dir: Path::new("/state/vm"),
+                runtime_dir: Path::new("/run/vm"),
+            },
+            20_000,
+            &Root::Daxfs {
+                region: "/state/vm/region.raw".into(),
+                backing: "/dev/ublkb7".into(),
+            },
+            Path::new("/state/memory.raw"),
+            true,
+        );
+
+        // The split root: a writable pmem region plus a read-only virtio-blk
+        // backing disk; the pluggable slot reserves region space.
+        let expected: Vec<String> = vec![
+            "-M".into(),
+            "virt".into(),
+            "-accel".into(),
+            "tcg".into(),
+            "-cpu".into(),
+            "max".into(),
+            "-smp".into(),
+            "2".into(),
+            "-m".into(),
+            "128M,slots=4,maxmem=256M".into(),
+            "-object".into(),
+            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=off,readonly=on,rom=off,discard-data=off".into(),
+            "-machine".into(),
+            "memory-backend=mem".into(),
+            "-object".into(),
+            "memory-backend-file,id=pmem,size=134217728,mem-path=/state/vm/region.raw,share=on,readonly=off,discard-data=off".into(),
+            "-device".into(),
+            "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
+            "-drive".into(),
+            "file=/dev/ublkb7,if=none,id=backing,format=raw,cache=none,readonly=on".into(),
+            "-device".into(),
+            "virtio-blk-pci,drive=backing,addr=0x4".into(),
+            "-kernel".into(),
+            "/build/Image".into(),
+            "-initrd".into(),
+            "/build/initramfs.cpio.gz".into(),
+            "-append".into(),
+            "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=daxfs".into(),
+            "-netdev".into(),
+            "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
+            "-device".into(),
+            "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            "-serial".into(),
+            "file:/state/vm/console.log".into(),
+            "-serial".into(),
+            "unix:/run/vm/gate.sock,server=on,wait=off".into(),
+            "-qmp".into(),
+            "unix:/run/vm/qmp.sock,server=on,wait=off".into(),
+            "-display".into(),
+            "none".into(),
+            "-monitor".into(),
+            "none".into(),
+            "-no-reboot".into(),
+            "-incoming".into(),
+            "defer".into(),
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn builds_expected_daxfs_backing_pmem_command_line() {
+        let meta = TemplateMeta {
+            backing_pmem: true,
+            daxfs_backing_size: 2 * crate::template::PMEM_ALIGN,
+            ..daxfs_meta()
+        };
+        let args = qemu_args(
+            &config(),
+            &meta,
+            &VmPaths {
+                state_dir: Path::new("/state/vm"),
+                runtime_dir: Path::new("/run/vm"),
+            },
+            20_000,
+            &Root::Daxfs {
+                region: "/dev/ublkb5".into(),
+                backing: "/dev/ublkb6".into(),
+            },
+            Path::new("/state/memory.raw"),
+            true,
+        );
+
+        // Two virtio-pmem devices backed by ublk: per-sandbox COW region on
+        // ublkb5, shared read-only base data on ublkb6.
+        let expected: Vec<String> = vec![
+            "-M".into(),
+            "virt".into(),
+            "-accel".into(),
+            "tcg".into(),
+            "-cpu".into(),
+            "max".into(),
+            "-smp".into(),
+            "2".into(),
+            "-m".into(),
+            "128M,slots=4,maxmem=512M".into(),
+            "-object".into(),
+            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=off,readonly=on,rom=off,discard-data=off".into(),
+            "-machine".into(),
+            "memory-backend=mem".into(),
+            "-object".into(),
+            "memory-backend-file,id=pmem,size=134217728,mem-path=/dev/ublkb5,share=on,readonly=off,discard-data=off".into(),
+            "-device".into(),
+            "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
+            "-object".into(),
+            "memory-backend-file,id=daxdata,size=268435456,mem-path=/dev/ublkb6,share=on,readonly=on,discard-data=off".into(),
+            "-device".into(),
+            "virtio-pmem-pci,memdev=daxdata,addr=0x4".into(),
+            "-kernel".into(),
+            "/build/Image".into(),
+            "-initrd".into(),
+            "/build/initramfs.cpio.gz".into(),
+            "-append".into(),
+            "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=daxfs aenv_daxfs_backing=pmem".into(),
             "-netdev".into(),
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),

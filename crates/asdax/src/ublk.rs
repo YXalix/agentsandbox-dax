@@ -96,6 +96,7 @@ impl Device {
 struct PoolKey {
     backing: PathBuf,
     direct_io: bool,
+    read_only: bool,
 }
 
 struct PoolEntry {
@@ -147,7 +148,17 @@ impl DevicePool {
         cfg: &Config,
         backing: &Path,
     ) -> Result<SharedDevice> {
-        self.acquire(cfg, backing, false).await
+        self.acquire(cfg, backing, false, true).await
+    }
+
+    /// Read-only direct-I/O loop (daxfs split backing): guest reads bypass
+    /// the host page cache, matching the split-image smoke setup.
+    pub async fn acquire_loop_direct(
+        self: &Arc<Self>,
+        cfg: &Config,
+        backing: &Path,
+    ) -> Result<SharedDevice> {
+        self.acquire(cfg, backing, true, true).await
     }
 
     async fn acquire(
@@ -155,16 +166,18 @@ impl DevicePool {
         cfg: &Config,
         backing: &Path,
         direct_io: bool,
+        read_only: bool,
     ) -> Result<SharedDevice> {
         let key = PoolKey {
             backing: backing.canonicalize()?,
             direct_io,
+            read_only,
         };
         let mut entries = self.entries.lock().await;
         let id = match entries.get_mut(&key) {
             Some(entry) => entry.acquire(),
             None => {
-                let device = add_loop_with_io(cfg, &key.backing, direct_io, true).await?;
+                let device = add_loop_with_io(cfg, &key.backing, direct_io, read_only).await?;
                 let mut entry = PoolEntry::new(device);
                 let id = entry.acquire();
                 entries.insert(key.clone(), entry);
@@ -221,6 +234,12 @@ pub async fn create_upper(cfg: &Config, dir: &Path, size: u64) -> Result<(PathBu
     let device = add_loop_with_io(cfg, &backing, true, false).await?;
     std::fs::write(dir.join("upper-ublk.id"), format!("{}\n", device.id))?;
     Ok((device.path(), device))
+}
+
+/// Read-only direct-I/O loop over an existing image: the daxfs split backing
+/// the guest reads through /dev/vda.
+pub async fn create_readonly_loop(cfg: &Config, backing: &Path) -> Result<Device> {
+    add_loop_with_io(cfg, backing, true, true).await
 }
 
 /// A sandbox's single-layer rootfs: a COW ublk device over the shared
@@ -292,6 +311,19 @@ pub async fn make_ext4(backing: &Path, rootfs: Option<&Path>) -> Result<()> {
     }
     args.push(backing.as_os_str());
     util::run(Path::new("mke2fs"), &args).await
+}
+
+/// Per-sandbox daxfs region on a COW ublk device over the template's
+/// pristine region.raw.  The daemon opens the template read-only, so both
+/// guest overlay writes and pcache fills stay private to this sandbox even
+/// if the guest writes directly to the pmem device, bypassing daxfs.
+pub async fn create_region_cow(cfg: &Config, dir: &Path, origin: &Path) -> Result<Device> {
+    let size = std::fs::metadata(origin)
+        .with_context(|| format!("stat region origin {}", origin.display()))?
+        .len();
+    let cow = dir.join("region-cow.raw");
+    std::fs::File::create(&cow)?.set_len(size)?;
+    add_cow_with_id(cfg, dir, origin, &cow, "region-ublk.id").await
 }
 
 pub async fn add_cow(cfg: &Config, dir: &Path, origin: &Path, cow: &Path) -> Result<Device> {

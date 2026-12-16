@@ -1,0 +1,36 @@
+From ee384256152a31ed58ad27a7cf6477a913ce3874 Mon Sep 17 00:00:00 2001
+From: asdax <asdax@local>
+Date: Wed, 16 Dec 2026 12:53:56 +0800
+Subject: [PATCH] daxfs: accept a block device as the path= mount source
+
+A daxfs region backed by a ublk loop device (e.g. a per-sandbox COW
+virtio-pmem region) is a block device on the host.  Pin and vmap its
+bd_inode page-cache pages the same way as a regular file so the host
+workspace mount aliases the exact pages QEMU maps into the guest.
+
+diff --git a/daxfs/dax_mem.c b/daxfs/dax_mem.c
+index bae3d07..387ae88 100644
+--- a/daxfs/dax_mem.c
++++ b/daxfs/dax_mem.c
+@@ -143,12 +143,15 @@ int daxfs_mem_init_path(struct daxfs_info *info, const char *path)
+ 	if (IS_ERR(file))
+ 		return PTR_ERR(file);
+ 
+-	inode = file_inode(file);
+-	if (!S_ISREG(inode->i_mode)) {
+-		pr_err("daxfs: '%s' is not a regular file\n", path);
++	if (!S_ISREG(file_inode(file)->i_mode) &&
++	    !S_ISBLK(file_inode(file)->i_mode)) {
++		pr_err("daxfs: '%s' is neither a regular file nor a block device\n",
++		       path);
+ 		fput(file);
+ 		return -EINVAL;
+ 	}
++	/* For block devices f_mapping->host is the bdev inode, not the devtmpfs node. */
++	inode = file->f_mapping->host;
+ 
+ 	size = round_up(i_size_read(inode), PAGE_SIZE);
+ 	if (!size) {
+-- 
+2.43.0
+

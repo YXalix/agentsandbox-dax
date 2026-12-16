@@ -6,6 +6,8 @@
 //!   `rootfs/`           unpacked image tree (when built with `--image`)
 //!   `rootfs.ext4`       shared ext4 lower of ublk and virtiofs templates
 //!   `rootfs.erofs`      shared EROFS lower, selected with `--lower erofs`
+//!   `region.raw`        daxfs templates: metadata+overlay+pcache pmem region
+//!   `backing.img`       daxfs templates: shared read-only file-data backing
 //!   `memory.raw`        template RAM; ublk/pmem map it through the server pool
 
 use std::collections::BTreeMap;
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
+use tokio::process::Command;
 use tracing::{error, info, warn};
 
 use crate::config::{Config, parse_size, validate_name};
@@ -55,10 +58,25 @@ pub struct TemplateMeta {
     #[serde(default)]
     pub lower_fs: LowerFs,
     /// Size of the backing image in bytes.  Pmem mode maps exactly this much
-    /// of the image as the pmem device; it is recorded at build time (padded
-    /// up to 2 MiB) so every sandbox maps the same amount.  Zero elsewhere.
+    /// of the image as the pmem device; daxfs mode maps the region.  It is
+    /// recorded at build time (padded up to 2 MiB) so every sandbox maps the
+    /// same amount.  Zero elsewhere.
     #[serde(default)]
     pub backing_size: u64,
+    /// daxfs templates: the split image's file-data backing, shared read-only
+    /// by every sandbox through a pooled ublk loop, or as a second
+    /// virtio-pmem device when `backing_pmem` is set.
+    #[serde(default)]
+    pub daxfs_backing: Option<PathBuf>,
+    /// daxfs templates: map `daxfs_backing` as a shared read-only second
+    /// virtio-pmem device and mount it with `backing_phys=` in the guest, so
+    /// base-file reads never allocate guest page cache.
+    #[serde(default)]
+    pub backing_pmem: bool,
+    /// Size of the padded `daxfs_backing` image in bytes (daxfs
+    /// `backing_pmem` only).
+    #[serde(default)]
+    pub daxfs_backing_size: u64,
     /// Legacy template-owned direct-I/O ext4 device; new builds leave this
     /// empty and the server pool creates devices from `backing` on demand.
     #[serde(default)]
@@ -217,6 +235,12 @@ pub struct BuildArgs {
     #[arg(long)]
     pub upper_pmem: bool,
 
+    /// Map the daxfs split backing image as a shared read-only second
+    /// virtio-pmem device instead of a ublk-backed virtio-blk disk; the guest
+    /// mounts it with `backing_phys=`, bypassing guest page cache (daxfs only)
+    #[arg(long)]
+    pub backing_pmem: bool,
+
     /// Replace an existing template with the same name
     #[arg(long)]
     pub force: bool,
@@ -244,12 +268,20 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
         "pmem requires --lower erofs: the image itself becomes the pmem device"
     );
     anyhow::ensure!(
+        args.mode != Mode::Daxfs || args.image.is_none(),
+        "daxfs builds the split image from --rootfs; OCI images are not supported yet"
+    );
+    anyhow::ensure!(
         args.mode != Mode::Ublk || args.lower == LowerFs::Ext4,
         "ublk mounts the single-layer rootfs read-write; it needs --lower ext4"
     );
     anyhow::ensure!(
         !args.upper_pmem || args.mode == Mode::Pmem,
         "--upper-pmem requires --mode pmem"
+    );
+    anyhow::ensure!(
+        !args.backing_pmem || args.mode == Mode::Daxfs,
+        "--backing-pmem requires --mode daxfs"
     );
     if args.accel == Accel::Kvm {
         anyhow::ensure!(Path::new("/dev/kvm").exists(), "--accel kvm needs /dev/kvm");
@@ -265,6 +297,8 @@ fn template_meta(
     args: &BuildArgs,
     backing: PathBuf,
     backing_size: u64,
+    daxfs_backing: Option<PathBuf>,
+    daxfs_backing_size: u64,
     image: ImageSettings,
 ) -> Result<TemplateMeta> {
     Ok(TemplateMeta {
@@ -286,10 +320,13 @@ fn template_meta(
         backing,
         lower_fs: args.lower,
         backing_size,
+        daxfs_backing,
         rootfs_device: None,
         memory_device: None,
         disk: args.disk,
         upper_pmem: args.upper_pmem,
+        backing_pmem: args.backing_pmem,
+        daxfs_backing_size,
         image,
     })
 }
@@ -311,7 +348,14 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     std::fs::create_dir_all(&scratch)?;
 
     let started = Instant::now();
-    let backing = dir.join(args.lower.backing_name());
+    // The daxfs "lower" is the split image: the pmem region is what QEMU
+    // maps, so it takes the backing slot in the template metadata.
+    let backing = if args.mode == Mode::Daxfs {
+        dir.join("region.raw")
+    } else {
+        dir.join(args.lower.backing_name())
+    };
+    let daxfs_backing = (args.mode == Mode::Daxfs).then(|| dir.join("backing.img"));
     // The single-layer ublk rootfs has no separate upper disk: its writable
     // `--disk` capacity is baked into the ext4 image.  Scope the OCI lower
     // cache by mode (and, for ublk, by disk size) so a lower built for one
@@ -369,7 +413,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
 
     // The OCI path already built and linked the lower; a `--rootfs` input is
     // formatted here, uncached.
-    if args.image.is_none() {
+    if args.image.is_none() && args.mode != Mode::Daxfs {
         oci::format_lower(
             cfg,
             args.lower,
@@ -380,15 +424,29 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         .await?;
     }
     // The pmem backend maps the image as device RAM: pad it to PMEM_ALIGN and
-    // record the exact size so every sandbox maps the same amount.
-    let backing_size = if args.mode == Mode::Pmem {
-        pad_for_pmem(&backing)?
+    // record the exact size so every sandbox maps the same amount.  The daxfs
+    // region is sized for PMEM_ALIGN at mkfs time.
+    let backing_size = match args.mode {
+        Mode::Pmem => pad_for_pmem(&backing)?,
+        Mode::Daxfs => {
+            format_daxfs_split(
+                cfg,
+                rootfs.as_deref().unwrap(),
+                &backing,
+                daxfs_backing.as_ref().unwrap(),
+            )
+            .await?
+        }
+        _ => 0,
+    };
+    let daxfs_backing_size = if args.mode == Mode::Daxfs && args.backing_pmem {
+        pad_for_pmem(daxfs_backing.as_ref().unwrap())?
     } else {
         0
     };
-    // A pmem lower is never mounted on the host: QEMU maps the image file
-    // itself, and the cached OCI lower stays a plain file.
-    if !args.mode.uses_ublk() && args.mode != Mode::Pmem {
+    // A pmem lower or daxfs region is never mounted on the host: QEMU maps
+    // the image file itself, and the cached OCI lower stays a plain file.
+    if !args.mode.uses_ublk() && args.mode != Mode::Pmem && args.mode != Mode::Daxfs {
         let lower = dir.join("lower");
         std::fs::create_dir_all(&lower)?;
         mount_lower(&backing, &lower, args.lower).await?;
@@ -400,7 +458,14 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         args.lower.name()
     );
 
-    let meta = template_meta(args, backing, backing_size, image)?;
+    let meta = template_meta(
+        args,
+        backing,
+        backing_size,
+        daxfs_backing,
+        daxfs_backing_size,
+        image,
+    )?;
     let snapshot = dir.join(SNAPSHOT);
     let memory = dir.join(MEMORY);
     std::fs::File::create(&memory)?.set_len(args.memory)?;
@@ -430,6 +495,28 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                 Root::Pmem {
                     lower: dir.join(args.lower.backing_name()),
                     upper,
+                }
+            }
+            Mode::Daxfs => {
+                // The template VM maps the pristine files directly: the gate
+                // snapshot is taken before the guest mounts the rootfs, so no
+                // ublk device is needed here.  Sandboxes attach the shared
+                // regions through the ublk pool and get a COW overlay.
+                let backing = meta
+                    .daxfs_backing
+                    .as_ref()
+                    .expect("daxfs meta has a backing");
+                let path = if meta.backing_pmem {
+                    backing.clone()
+                } else {
+                    let device = ublk::create_readonly_loop(cfg, backing).await?;
+                    let path = device.path();
+                    devices.push(device);
+                    path
+                };
+                Root::Daxfs {
+                    region: meta.backing.clone(),
+                    backing: path,
                 }
             }
             _ => {
@@ -515,6 +602,73 @@ async fn mount_lower(image: &Path, lower: &Path, filesystem: LowerFs) -> Result<
         ],
     )
     .await
+}
+
+/// Build a daxfs split image from a rootfs tree: superblock, base metadata,
+/// overlay and pcache land in `region` (the writable virtio-pmem device),
+/// file data in `backing` (the shared read-only disk).  The region is sized
+/// for the metadata plus overlay headroom and aligned to PMEM_ALIGN so the
+/// guest can register shared FS-DAX vmemmap metadata; returns its size.
+async fn format_daxfs_split(
+    cfg: &Config,
+    rootfs: &Path,
+    region: &Path,
+    backing: &Path,
+) -> Result<u64> {
+    anyhow::ensure!(
+        cfg.mkdaxfs.is_file(),
+        "mkdaxfs not found at {} (run dev/host-daxfs-module.sh tools)",
+        cfg.mkdaxfs.display()
+    );
+    let output = Command::new("du")
+        .args(["-sk", "--apparent-size"])
+        .arg(rootfs)
+        .output()
+        .await
+        .context("measure rootfs with du")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "du {} failed: {}",
+        rootfs.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let used_kib: u64 = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .context("parse du output")?
+        .parse()
+        .context("parse rootfs size")?;
+    let used = used_kib.saturating_mul(1024);
+    // Metadata scales with the file count and lives next to the overlay pool
+    // (default 64M) and the pcache; double the payload plus 128M of headroom
+    // has been comfortable for the smoke images.  256M minimum.
+    let size = (used
+        .saturating_mul(2)
+        .saturating_add(128 << 20)
+        .max(256 << 20))
+    .div_ceil(PMEM_ALIGN)
+        * PMEM_ALIGN;
+    std::fs::File::create(region)?.set_len(size)?;
+    util::run(
+        &cfg.mkdaxfs,
+        &[
+            OsStr::new("-d"),
+            rootfs.as_os_str(),
+            OsStr::new("-D"),
+            region.as_os_str(),
+            OsStr::new("-s"),
+            OsStr::new(&size.to_string()),
+            OsStr::new("-o"),
+            backing.as_os_str(),
+        ],
+    )
+    .await?;
+    anyhow::ensure!(
+        backing.is_file() && backing.metadata()?.len() > 0,
+        "mkdaxfs produced no backing file at {}",
+        backing.display()
+    );
+    Ok(size)
 }
 
 /// Pad the lower image up to the next [`PMEM_ALIGN`] boundary and return its
@@ -653,7 +807,9 @@ async fn remove(cfg: &Config, name: &str) -> Result<()> {
         }
     };
     let runtime_devices = match meta.as_ref() {
-        Some(meta) if meta.mode == Mode::Ublk => runtime_device_ids(cfg, &dir, meta).await?,
+        Some(meta) if meta.mode == Mode::Ublk || meta.backing_pmem => {
+            runtime_device_ids(cfg, &dir, meta).await?
+        }
         _ => Vec::new(),
     };
     if let Some(meta) = &meta {
@@ -683,10 +839,18 @@ async fn runtime_device_ids(cfg: &Config, dir: &Path, meta: &TemplateMeta) -> Re
     let backing = meta.backing.canonicalize().unwrap_or(meta.backing.clone());
     let memory = dir.join(MEMORY);
     let memory = memory.canonicalize().unwrap_or(memory);
+    let daxfs_backing = meta
+        .daxfs_backing
+        .as_ref()
+        .and_then(|path| path.canonicalize().ok());
     Ok(ublk::loop_devices(cfg)
         .await?
         .into_iter()
-        .filter(|device| device.backing == backing || device.backing == memory)
+        .filter(|device| {
+            device.backing == backing
+                || device.backing == memory
+                || daxfs_backing.as_ref() == Some(&device.backing)
+        })
         .map(|device| device.id)
         .collect())
 }
@@ -715,9 +879,15 @@ fn users_with_devices(
         .collect();
     // A pmem sandbox's QEMU names the shared image as the mem-path of its
     // pmem backend. Ublk sandboxes are found through the pool's device paths;
-    // dax/nodax sandboxes only see the mounted lower.
+    // dax/nodax sandboxes only see the mounted lower.  A daxfs template with
+    // --backing-pmem has its backing image mapped by every sandbox QEMU.
     if meta.mode == Mode::Pmem {
         devices.push(meta.backing.clone());
+    }
+    if meta.backing_pmem
+        && let Some(daxfs_backing) = &meta.daxfs_backing
+    {
+        devices.push(daxfs_backing.clone());
     }
     let mut users = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -903,6 +1073,9 @@ mod tests {
             memory_device: None,
             disk: 20 << 30,
             upper_pmem: false,
+            backing_pmem: false,
+            daxfs_backing: None,
+            daxfs_backing_size: 0,
             image: ImageSettings::default(),
         }
     }

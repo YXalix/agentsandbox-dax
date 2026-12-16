@@ -14,11 +14,15 @@
 #
 # Kernel command line:
 #   aenv_gate=1             wait on /dev/ttyAMA1 before mounting the root
-#   aenv_root=virtiofs|ublk|pmem  (default virtiofs)
+#   aenv_root=virtiofs|ublk|pmem|daxfs  (default virtiofs)
 #   aenv_dax=0              mount virtiofs without DAX (default: dax=always)
 #   aenv_lower=erofs        filesystem type of the ublk lower (default ext4)
 #   aenv_upper=pmem         pmem mode only: the upper is the second virtio-pmem
 #                           device (/dev/pmem1), mounted with `dax=always`
+#   daxfs mode: the root is a daxfs split image — super+base metadata+overlay+
+#                           pcache in the first virtio-pmem device (per-sandbox
+#                           COW when backed by ublk), file data on virtio-blk
+#                           or the second virtio-pmem device (aenv_daxfs_backing=pmem)
 
 BB=/agentenv/bin/busybox
 die() { echo "INIT FATAL: $*" >&2; exec $BB sh; }
@@ -38,6 +42,7 @@ DAX=1
 GATE=0
 LOWER_FS=ext4
 UPPER=ublk
+DAXFS_BACKING=blk
 for arg in $($BB cat /proc/cmdline); do
     case "$arg" in
         aenv_root=*) ROOT="${arg#aenv_root=}" ;;
@@ -45,6 +50,7 @@ for arg in $($BB cat /proc/cmdline); do
         aenv_gate=*) GATE="${arg#aenv_gate=}" ;;
         aenv_lower=*) LOWER_FS="${arg#aenv_lower=}" ;;
         aenv_upper=*) UPPER="${arg#aenv_upper=}" ;;
+        aenv_daxfs_backing=*) DAXFS_BACKING="${arg#aenv_daxfs_backing=}" ;;
     esac
 done
 
@@ -55,9 +61,34 @@ if [ "$GATE" = 1 ]; then
 fi
 
 case "$ROOT" in
-    virtiofs|ublk|pmem)
+    virtiofs|ublk|pmem|daxfs)
         $BB mkdir -p /mnt/lower /mnt/upper /mnt/user
-        if [ "$ROOT" = virtiofs ]; then
+        if [ "$ROOT" = daxfs ]; then
+            # The daxfs split root: metadata, overlay and pcache live in the
+            # first virtio-pmem region (per-sandbox COW ublk with
+            # --backing-pmem, so direct guest writes cannot poison the
+            # template or other sandboxes); base file data comes from
+            # /dev/vda or the second virtio-pmem region (backing_phys=, zero
+            # guest page cache).  The host mounts the same regions.
+            NS_LIST=$($BB ls /sys/bus/nd/devices/ 2>/dev/null | $BB grep '^namespace' | $BB sort)
+            NS=$($BB echo "$NS_LIST" | $BB head -1)
+            BASE=$($BB cat /sys/bus/nd/devices/$NS/resource 2>/dev/null)
+            RSIZE=$($BB cat /sys/bus/nd/devices/$NS/size 2>/dev/null)
+            [ -n "$BASE" ] || die "no pmem namespace for the daxfs root"
+            if [ "$DAXFS_BACKING" = pmem ]; then
+                DNS=$($BB echo "$NS_LIST" | $BB sed -n 2p)
+                DBASE=$($BB cat /sys/bus/nd/devices/$DNS/resource 2>/dev/null)
+                DSIZE=$($BB cat /sys/bus/nd/devices/$DNS/size 2>/dev/null)
+                [ -n "$DBASE" ] && [ "$DNS" != "$NS" ] \
+                    || die "no second pmem namespace for the daxfs backing"
+                $BB mount -n -t daxfs \
+                    -o "phys=$BASE,size=$RSIZE,backing_phys=$DBASE,backing_size=$DSIZE" \
+                    none /mnt/user || die "mount daxfs root (pmem backing)"
+            else
+                $BB mount -n -t daxfs -o "phys=$BASE,size=$RSIZE,backing=/dev/vda" none /mnt/user \
+                    || die "mount daxfs root"
+            fi
+        elif [ "$ROOT" = virtiofs ]; then
             UPPER_DEV=/dev/vda
             if [ "$DAX" = 1 ]; then
                 $BB mount -n -t virtiofs -o ro,dax=always rootfs /mnt/lower \
@@ -86,7 +117,7 @@ case "$ROOT" in
             $BB mount -n -t "$LOWER_FS" -o rw /dev/vda /mnt/user \
                 || die "mount ublk $LOWER_FS rootfs"
         fi
-        if [ "$ROOT" != ublk ]; then
+        if [ "$ROOT" != ublk ] && [ "$ROOT" != daxfs ]; then
             $BB mount -n -t ext4 -o "$UPPER_OPTS" "$UPPER_DEV" /mnt/upper \
                 || die "mount ext4 upper on $UPPER_DEV"
             $BB mkdir -p /mnt/upper/upper /mnt/upper/work

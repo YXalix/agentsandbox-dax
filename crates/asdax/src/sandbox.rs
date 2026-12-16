@@ -2,7 +2,7 @@
 //! then destroy.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use crate::proxy::{self, HttpClient};
 use crate::qemu::{Mode, Root, Vm, VmOptions, diagnose, remove_stale_runtime_dir};
 use crate::template::{self, TemplateMeta};
 use crate::ublk;
+use crate::util;
 
 /// envd shipped in the guest initramfs (tools-image/mkinitramfs.sh).
 pub const ENVD_VERSION: &str = "0.6.1";
@@ -62,6 +63,9 @@ struct Sandbox {
     /// Host port forwarded to the guest's envd.
     port: u16,
     vm: Vm,
+    /// Host mount of the sandbox's daxfs root filesystem; `Some` only for
+    /// daxfs-split sandboxes, where classified-pure SDK commands run here.
+    workspace: Option<PathBuf>,
 }
 
 pub struct NewSandbox<'a> {
@@ -98,6 +102,17 @@ impl App {
             .await
             .get(id)
             .map(|sandbox| sandbox.port)
+    }
+
+    /// Host mount of the sandbox's workspace, for host execution of
+    /// classified-pure SDK commands.  `None` for sandbox kinds whose
+    /// root filesystem the host does not mount.
+    pub async fn workspace(&self, id: &str) -> Option<PathBuf> {
+        self.sandboxes
+            .lock()
+            .await
+            .get(id)
+            .and_then(|sandbox| sandbox.workspace.clone())
     }
 
     pub async fn list(&self) -> Vec<SandboxInfo> {
@@ -137,13 +152,14 @@ impl App {
                 )
             })
             .and_then(|result| result);
-        let vm = match vm {
+        let (vm, workspace) = match vm {
             Ok(started) => started,
             Err(error) => {
                 error!(
                     "sandbox {id} failed to start: {error:#}\n{}",
                     diagnose(&dir)
                 );
+                let _ = overlay::umount(&dir.join("mnt"));
                 teardown(&self.cfg, &dir).await;
                 self.release_port(port);
                 // The wording lets the benchmark clean up after a failed create.
@@ -177,6 +193,7 @@ impl App {
                 info: info.clone(),
                 port,
                 vm,
+                workspace,
             },
         );
         Ok(info)
@@ -191,7 +208,14 @@ impl App {
         self.release_port(sandbox.port);
         let cfg = self.cfg.clone();
         let dir = self.cfg.sandbox(id);
+        let workspace = sandbox.workspace.clone();
         tokio::spawn(async move {
+            // Unmount the host workspace first: host daxfs pins and flushes
+            // the ublk backing devices on umount, and STOP_DEV blocks while
+            // the block devices are still mounted.
+            if let Some(mnt) = &workspace {
+                let _ = overlay::umount(mnt);
+            }
             sandbox.vm.shutdown(&cfg).await;
             teardown(&cfg, &dir).await;
         })
@@ -233,13 +257,14 @@ impl App {
     }
 
     /// Boot the VM, load the snapshot and wait until envd is ready to be used.
+    /// Returns the VM and, for daxfs sandboxes, the host workspace mount.
     async fn start(
         &self,
         meta: &TemplateMeta,
         port: u16,
         dir: &Path,
         envs: &BTreeMap<String, String>,
-    ) -> Result<Vm> {
+    ) -> Result<(Vm, Option<PathBuf>)> {
         std::fs::create_dir_all(dir)?;
         anyhow::ensure!(
             meta.backing.is_file(),
@@ -279,6 +304,52 @@ impl App {
                     Root::Pmem {
                         lower: meta.backing.clone(),
                         upper,
+                    }
+                }
+                Mode::Daxfs => {
+                    let backing = meta.daxfs_backing.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "daxfs template '{}' does not record a backing file; rebuild it",
+                            meta.name
+                        )
+                    })?;
+                    if meta.backing_pmem {
+                        // Per-sandbox COW ublk region (template origin opened
+                        // read-only by the daemon) + shared read-only base
+                        // data loop.  Direct guest writes to pmem0 only touch
+                        // this sandbox's COW file, never other sandboxes or
+                        // the template.
+                        let region_dev =
+                            ublk::create_region_cow(&self.cfg, dir, &meta.backing).await?;
+                        let region = region_dev.path();
+                        devices.push(region_dev);
+
+                        let backing_dev = self
+                            .device_pool
+                            .acquire_loop_direct(&self.cfg, backing)
+                            .await?;
+                        let backing = backing_dev.path();
+                        shared_devices.push(backing_dev);
+
+                        Root::Daxfs { region, backing }
+                    } else {
+                        // Legacy layout: private copy of the whole region
+                        // (overlay + pcache) plus a shared read-only loop on
+                        // /dev/vda.
+                        let region = dir.join("region.raw");
+                        std::fs::copy(&meta.backing, &region).with_context(|| {
+                            format!("copy template region {}", meta.backing.display())
+                        })?;
+                        let device = self
+                            .device_pool
+                            .acquire_loop_direct(&self.cfg, backing)
+                            .await?;
+                        let path = device.path();
+                        shared_devices.push(device);
+                        Root::Daxfs {
+                            region,
+                            backing: path,
+                        }
                     }
                 }
                 _ => {
@@ -331,8 +402,22 @@ impl App {
                 return Err(error);
             }
         };
+        // daxfs: the host mounts the sandbox's root filesystem (its COW
+        // region + shared backing) so classified-pure SDK commands can run
+        // here instead of in the guest.
+        let workspace = if let Root::Daxfs { region, backing } = &root {
+            let mnt = dir.join("mnt");
+            std::fs::create_dir_all(&mnt)?;
+            let options = format!("path={},backing={}", region.display(), backing.display());
+            mount_daxfs(&options, &mnt)
+                .await
+                .with_context(|| format!("mount daxfs workspace {}", mnt.display()))?;
+            Some(mnt)
+        } else {
+            None
+        };
         debug!("devices ready for {}", dir.display());
-        let mut vm = Vm::start(
+        let mut vm = match Vm::start(
             &self.cfg,
             meta,
             dir,
@@ -345,7 +430,16 @@ impl App {
                 incoming: true,
             },
         )
-        .await?;
+        .await
+        {
+            Ok(vm) => vm,
+            Err(error) => {
+                if let Some(mnt) = &workspace {
+                    let _ = overlay::umount(mnt);
+                }
+                return Err(error);
+            }
+        };
         debug!("VM ready for {}", dir.display());
         let ready = async {
             vm.restore(&self.cfg.template(&meta.name).join(template::SNAPSHOT))
@@ -357,10 +451,13 @@ impl App {
         }
         .await;
         if let Err(error) = ready {
+            if let Some(mnt) = &workspace {
+                let _ = overlay::umount(mnt);
+            }
             vm.shutdown(&self.cfg).await;
             return Err(error);
         }
-        Ok(vm)
+        Ok((vm, workspace))
     }
 
     /// Do what the E2B orchestrator does right after a sandbox is up: tell
@@ -441,8 +538,32 @@ async fn teardown(cfg: &Config, dir: &Path) {
     }
 }
 
+/// Host-side mount of a sandbox's daxfs split image.  Requires the
+/// out-of-tree daxfs host module (`dev/host-daxfs-module.sh load`); the guest
+/// and the host then see one coherent root filesystem (open-to-open, via
+/// d_revalidate).
+async fn mount_daxfs(options: &str, mnt: &Path) -> Result<()> {
+    util::run(
+        Path::new("mount"),
+        &[
+            std::ffi::OsStr::new("-t"),
+            std::ffi::OsStr::new("daxfs"),
+            std::ffi::OsStr::new("-o"),
+            std::ffi::OsStr::new(options),
+            std::ffi::OsStr::new("none"),
+            mnt.as_os_str(),
+        ],
+    )
+    .await
+}
+
 async fn delete_stale_devices(cfg: &Config, dir: &Path) {
-    for name in ["memory-ublk.id", "rootfs-ublk.id", "upper-ublk.id"] {
+    for name in [
+        "memory-ublk.id",
+        "rootfs-ublk.id",
+        "upper-ublk.id",
+        "region-ublk.id",
+    ] {
         let Ok(id) = std::fs::read_to_string(dir.join(name)) else {
             continue;
         };
@@ -480,8 +601,9 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
     for dir in entries {
         remove_stale_runtime_dir(cfg, &dir);
         delete_stale_devices(cfg, &dir).await;
+        let _ = overlay::umount(&dir.join("mnt"));
         let _ = overlay::umount(&dir.join("merged"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
     Ok(())
 }

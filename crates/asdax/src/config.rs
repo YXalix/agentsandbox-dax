@@ -43,6 +43,9 @@ pub struct Artefacts {
     #[arg(long, global = true, env = "ASDAX_MKFS_EROFS",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/mkfs.erofs"))]
     pub mkfs_erofs: PathBuf,
+    #[arg(long, global = true, env = "ASDAX_MKDAXFS",
+          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/host-daxfs-module/tools/mkdaxfs"))]
+    pub mkdaxfs: PathBuf,
     #[arg(long, global = true, env = "ASDAX_STATE_DIR",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/state"))]
     pub state_dir: PathBuf,
@@ -64,6 +67,7 @@ pub struct Config {
     pub ublk_daemon: PathBuf,
     pub regctl: PathBuf,
     pub mkfs_erofs: PathBuf,
+    pub mkdaxfs: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
     /// Range of host ports for the per-sandbox envd forwards.
@@ -80,6 +84,7 @@ impl Config {
             ublk_daemon: normalize(artefacts.ublk_daemon.clone()),
             regctl: normalize(artefacts.regctl.clone()),
             mkfs_erofs: normalize(artefacts.mkfs_erofs.clone()),
+            mkdaxfs: normalize(artefacts.mkdaxfs.clone()),
             state_dir: normalize(artefacts.state_dir.clone()),
             runtime_dir: normalize(artefacts.runtime_dir.clone()),
             ports: (20000, 40000),
@@ -187,6 +192,7 @@ pub(crate) fn test_config(state_dir: &str) -> Config {
         ublk_daemon: "/build/asdax-ublk-daemon".into(),
         regctl: "/build/regctl".into(),
         mkfs_erofs: "/build/mkfs.erofs".into(),
+        mkdaxfs: "/build/mkdaxfs".into(),
         state_dir: state_dir.into(),
         runtime_dir: "/run".into(),
         ports: (20_000, 40_000),

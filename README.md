@@ -14,12 +14,38 @@
 | `dax` | 宿主机可写挂载 ext4，经 virtiofs DAX 暴露给 guest 的只读 lower | 每沙箱 direct-I/O ublk COW，QEMU 共享映射 | 验证宿主机文件 page cache 跨 guest 共享 |
 | `nodax` | 与 `dax` 相同，但不启用 DAX | 与 `dax` 相同 | virtiofs 无 DAX 对照组；仅支持 KVM |
 | `pmem` | 同模板共享的 `rootfs.erofs` 文件，经 virtio-pmem 暴露给 guest（`dax=always` 挂载） | 与 `ublk` 相同：server 共享 buffered ublk，各 QEMU 使用 `MAP_PRIVATE` | 不经 FUSE/virtiofsd 的宿主机 page cache 跨 guest 共享 |
+| `daxfs` | daxfs split 镜像作完整 rootfs。默认：每沙箱拷贝 region（super+base 元数据+overlay+pcache），`backing.img` 经共享只读 ublk loop → 只读 virtio-blk。`--backing-pmem`：双 virtio-pmem 均走 ublk——pmem0 **每沙箱 COW**（元数据+overlay+**私有 pcache**，模板 origin 只读）、pmem1 **共享只读 loop**（base 数据） | 与 `ublk` 相同 | guest rootfs 与宿主机同图挂载（`path=`+`backing=`），支持 host/guest 协作执行 |
 
 除 `ublk` 外的模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后 upper 被删除。`ublk` 模式是单层 rootfs（AgentENV 风格）：COW 在宿主机块设备层完成，guest 直接读写挂载唯一的一块 virtio-blk。`dax/nodax` 的宿主机 ext4 lower 使用 `rw,noatime` 挂载，仅用于让 DAX `setupmapping` 能以 `O_RDWR` 打开文件并建立可写共享 memslot；guest 中的 lower 仍为只读。这个权限模型面向可信沙箱验证，不适用于需要防止 guest 或 virtiofsd 篡改共享 lower 的不可信租户。
 
 `pmem` 模式必须 `--lower erofs`：`mkfs.erofs` 使用 `-Enoinline_data` 关闭尾块内联（`FLAT_INLINE` inode 在 guest 内没有 `S_DAX`，会让大文件退回 guest page cache），模板的 `rootfs.erofs` 在构建时补齐到 128 MiB 边界并记录大小（`backing_size`，同时满足 QEMU pmem 2 MiB 映射与 guest 共享 FS-DAX vmemmap 的 `MIN_MEMORY_BLOCK_SIZE` 对齐要求），每台沙箱的 QEMU 以 `memory-backend-file share=on,readonly=on` 直接映射同一个镜像文件作为 virtio-pmem 设备；guest 把 `/dev/pmem0` 以 `erofs -o ro,dax=always` 挂到 overlayfs 下面。FS-DAX 读取直接落在 QEMU 映射的宿主机 page cache 页上，因此同一模板的 N 台沙箱只付一份文件页，也不需要 virtiofsd。`dev/pmem-shared-smoke.sh [名字]` 用两台沙箱验证这一点：fincore 显示镜像只驻留一份、两台 QEMU 的 pagemap 在 pmem 后端 VMA 上解析出相同 PFN、guest `Cached` 读取前后保持不变。
 
 `pmem` 模式加 `--upper-pmem` 时，每台沙箱的可写 upper 也放进自己的第二块 virtio-pmem（`share=on,readonly=off` 的私有文件，尺寸按 128 MiB 对齐 `--disk`）：guest 把 `/dev/pmem1` 以 `ext4 -o rw,dax=always` 挂为 overlay upper，overlay 写入同样直接落在文件页上，全程没有 virtio-blk。恢复后的 virtio-pmem flush 依赖 `patches/qemu/0005`（上游 virtio-pmem 没有注册 vmstate，快照恢复后第一次 flush 会因 vring 序号失配而 EIO）。
+
+### daxfs 模式与 host/guest 协作执行
+
+完整架构图（E2B SDK → hostexec → Host/Guest 双路由 → 每沙箱 COW pmem0 + 共享只读 pmem1）：[docs/design/daxfs-backing-pmem-architecture.png](docs/design/daxfs-backing-pmem-architecture.png)（[SVG](docs/design/daxfs-backing-pmem-architecture.svg)）。
+
+`--mode daxfs` 把 daxfs split 镜像直接作为 guest 的完整 rootfs（`--rootfs` 本地目录，OCI 镜像路径暂不支持）：`mkdaxfs -d <rootfs> -D <region> -s <size> -o <backing>` 产出 region（super+base 元数据+overlay+pcache，构建时按 128 MiB 对齐，记作 `backing_size`）和共享只读的 `backing.img`（文件数据）。每台沙箱创建时拷贝模板 region（写操作各自落在自己的 overlay），backing 则由 server 的 ublk 设备池以 direct-I/O 只读 loop 全沙箱共享（guest 经只读 virtio-blk `/dev/vda` 读取，`tools-image/init` 的 `aenv_root=daxfs` 以 `phys=...,size=...,backing=/dev/vda` 挂载）。guest 引导与快照流程与其他模式一致（gate 在挂载 rootfs 前停下快照，恢复后照常启动 envd）。
+
+加 `--backing-pmem` 时，运行期使用两块以 ublk 为后端的 virtio-pmem：
+
+- **pmem0（`addr=0x2`，每沙箱私有 COW ublk over `region.raw`）**：存 superblock、base 元数据、overlay 和 **本沙箱私有 pcache**。daemon 以只读打开模板 `region.raw`，所有写操作（overlay 写入与 pcache 填充）按需落入本沙箱稀疏 `region-cow.raw`——既免去了整份 region 拷贝，又保证**即使 guest root 绕过 daxfs 直接 `dd` 写 `/dev/pmem0`，也只能篡改自己的 COW 副本，无法投毒其他沙箱或模板**。共享物理页对 guest 可写与跨沙箱可信不可兼得，因此可写区绝不跨沙箱共享。
+- **pmem1（`addr=0x4`，池化共享只读 direct-I/O ublk loop over `backing.img`）**：存 base 文件原始数据，guest 通过 `backing_phys=` 挂载（`patches/kernel/0009`）。`patches/kernel/0010` 让 base 文件读**跳过 pcache 槽位、直接从共享 `backing_mem` 拷到用户态**（base 数据不可变，无需槽位固定），`MAP_SHARED` 读缺页对页对齐数据直接插入 pmem1 的 PFN（同时把 `daxfs_file_mmap` 的判断从 `VM_SHARED` 修正为 `VM_MAYSHARE`：只读 `O_RDONLY + PROT_READ` 的 `MAP_SHARED` 会被内核清除 `VM_SHARED` 只留 `VM_MAYSHARE`，上游判断导致只读共享映射一直走私有拷贝）——既省掉一次 4 KiB 拷贝，又让纯读操作**完全不写 `region-cow.raw`（零 COW 写放大）**，guest 内 `Cached`/`Buffers` 零增长、16 MiB `MAP_SHARED` 读缺页 `MemFree` 仅降约 0.3 MiB（修复前约 16 MiB）（若只把 `backing=` 指到 `/dev/pmemN` 走 buffered 块读，仍会产生 guest 块设备缓存，计入 `/proc/meminfo` 的 `Buffers`）。
+
+**为什么 pcache 不做跨沙箱共享**：在 `--backing-pmem` 下，base 文件数据本身已经在全沙箱共享只读的 `backing.img` 里，daxfs pcache 只是它的二级副本——共享 pcache 只能省下「每沙箱一次 4 KiB 内存拷贝 + 本地缓存命中」，并不能减少底层数据副本（`backing.img` 本来就只有一份），却要引入「guest 可写共享元数据」的投毒面。只有 backing 是慢速块设备或远端懒加载存储时，pcache 才有明显的去重收益。
+
+host 侧 workspace 以 `path=/dev/ublkbR,backing=/dev/ublkbB` 挂载（host 模块 `patches/host-daxfs/0003` 支持块设备 `path=`），COW/loop 设备以 `O_DIRECT` 读写镜像文件，避免文件 page cache 与块设备 page cache 双份驻留。销毁沙箱时**先卸载 host workspace 再关闭 QEMU、删除 ublk 设备**（否则挂载持有的块设备句柄会让 `STOP_DEV` 阻塞超时）。
+
+验证：
+- `dev/daxfs-backing-pmem-smoke.sh`：单 guest 双 pmem 直读（读 80 MiB 后 `Buffers` 增量 0，`Cached` 仅 +40 KiB，全树 md5 双侧一致）。
+- `dev/daxfs-cow-isolation-smoke.sh`：双沙箱安全回归——沙箱 A 直接 `pwrite` 篡改 `/dev/pmem0`（超级块+base inode+4 MiB pcache/overlay）后，沙箱 B 与新建沙箱 C 读取 md5 完全正常、模板 `region.raw` sha256 不变；overlay 写隔离；销毁零 ublk 超时。
+
+因为同一 region+backing 宿主机也能挂（`path=,backing=`，out-of-tree host 模块 + `d_revalidate` 提供 open-to-open 跨侧一致性），asdax 在沙箱创建时把 rootfs 挂到 `build/state/sandboxes/<id>/mnt` 作为 workspace，并在 envd 反向代理里拦下 E2B SDK 的 `Process.Start`（Connect JSON）请求：用 tree-sitter-bash 对 shell 命令做 AST 分类（移植自 AgentENV `host_file_exec`），只允许白名单 coreutils、拒绝变量/命令替换、拒绝 `..` 逃逸、拒绝 guest 虚拟文件系统（/proc /sys /dev /run /agentenv）的命令判为 **Pure**，在宿主机的一个 mount namespace 里直接执行——workspace bind 覆盖 `/` 后 chroot 重定根（guest 绝对路径原样可用，镜像内的绝对符号链接也正确解析），再叠 devtmpfs/proc/sysfs 与宿主机的 /usr /bin /sbin /lib /lib64（`/proc/self/fd` 继承 fd 绑定，见 `crates/asdax/src/hostexec.rs`）；结果按 envd 的 `start/data/end` 事件流（protojson + Connect envelope）合成返回给 SDK。非 Pure 或带 pty/stdin 的请求原样转发给 guest envd。写入类 Pure 命令（`cat > f <<EOF`、`sed -i`、`mkdir`/`rm` 等）同样走 host：写进共享 overlay 后 guest 经 d_revalidate 看到。
+
+demo：`dev/daxfs-hostexec-demo.sh [suite 目录] [replay.json]`——用 `agent-workload-benchmark-suite` 的 SWE-bench 轨迹（默认 `triggermesh__aws-event-sources-152`，31 条可执行命令）跑通全流程：伪造 `/testbed` Go 工作区的 rootfs → 建 `swe-daxfs-demo` 模板 → 起 serve → suite runner 经 E2B SDK 回放 → 按 serve 日志逐步报告 host/guest 分流与退出码。实测该轨迹 18 条 host 执行（find/grep/cat/sed/ls/heredoc 写）、13 条 guest 执行（go build/git diff/chmod 等不在白名单），回放 `succeeded=true`；host 写的文件 guest 立即可读、反之亦然（daxfs 跨侧一致性）。`BACKING_PMEM=1` 使用 `--backing-pmem` 双 virtio-pmem（每沙箱 COW pmem0 + 共享只读 pmem1）模板，并在回放后自动新建沙箱测量 guest 内读取 `/testbed` 前后的 `Cached`/`Buffers` 增量。
+
+踩过的坑（都写进了代码注释）：把 workspace bind 到 `/` 后，继承的进程 root 不会跟随新挂载，必须 fchdir+chroot(".") 重定根；bind 源用宿主持有的 fd 会 EINVAL（跨 mount namespace 的 fd 不能作 bind 源），host 目录必须由子进程在 unshare 后自开；guest busybox 与 GNU coreutils 在 demo rootfs 里共存，白名单命令以宿主机 coreutils 语义为准；daxfs overlay 对「baked 符号链接被替换」会丢条目（demo 用真目录 /testbed 规避）。
 
 `ublk` 和 `pmem` 都通过 server 的共享内存设备池共享模板 RAM 的宿主 page cache：各 QEMU 以 `MAP_PRIVATE` 映射同一个 buffered loop 块设备，写入后才产生各 VM 的私有匿名页。内存设备按 backing 文件和 I/O 模式复用，最后一个沙箱退出时回收；模板本身不再持久占用 ublk。`pmem` 相对 `ublk` 的内存差异因此可归到 rootfs 通道，不会再混入不同的 RAM COW 后端。`dax` 的主要增量收益是 rootfs 文件页共享，不能把两种模式的全部内存差异都解释为 virtiofsd 的收益。
 
