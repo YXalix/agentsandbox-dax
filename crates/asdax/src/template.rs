@@ -651,7 +651,7 @@ async fn format_daxfs_split(
 ) -> Result<u64> {
     anyhow::ensure!(
         cfg.mkdaxfs.is_file(),
-        "mkdaxfs not found at {} (run dev/host-daxfs-module.sh tools)",
+        "mkdaxfs not found at {} (run make daxfs or dev/host-daxfs-module.sh tools)",
         cfg.mkdaxfs.display()
     );
     std::fs::File::create(region)?;

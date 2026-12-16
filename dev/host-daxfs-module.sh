@@ -90,7 +90,11 @@ build_tools() {
 }
 
 build() {
-    [ -d "$KDIR" ] || { echo "host kernel headers missing: $KDIR" >&2; exit 1; }
+    [ -d "$KDIR" ] || {
+        echo "host kernel headers missing: $KDIR" >&2
+        echo "install headers for $(uname -r) (linux-headers-$(uname -r) / kernel-devel-$(uname -r)) or set KDIR=<kernel-build-dir>" >&2
+        exit 1
+    }
     ensure_worktree
     make -C "$WORK/daxfs" KDIR="$KDIR" >/dev/null
     build_tools

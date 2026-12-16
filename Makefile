@@ -11,7 +11,7 @@ export CARGO_BUILD_JOBS = $(JOBS)
 export JOBS
 
 .PHONY: check check-workspace test test-workspace fmt fmt-check build release
-.PHONY: virtiofsd qemu kernel busybox initramfs ublk-daemon regctl erofs artifacts pmem-smoke
+.PHONY: virtiofsd qemu kernel busybox initramfs ublk-daemon regctl erofs daxfs artifacts pmem-smoke
 
 check:
 	cd "$(ROOT)" && $(CARGO) check --locked
@@ -54,6 +54,10 @@ busybox:
 erofs:
 	cd "$(ROOT)" && scripts/build-erofs.sh
 
+# Host-side daxfs.ko (needs /lib/modules/$(uname -r)/build) and patched mkdaxfs.
+daxfs:
+	cd "$(ROOT)" && ./dev/host-daxfs-module.sh build
+
 initramfs:
 	cd "$(ROOT)" && $(MAKE) -C tools-image
 
@@ -65,7 +69,7 @@ ublk-daemon:
 regctl:
 	cd "$(ROOT)" && scripts/fetch-regctl.sh
 
-artifacts: qemu virtiofsd kernel initramfs ublk-daemon regctl erofs
+artifacts: qemu virtiofsd kernel initramfs ublk-daemon regctl erofs daxfs
 
 # A/B-verify the FS-DAX shared vmemmap patches: run against the canonical
 # Image here, and against the baseline from `dev/kernel-ab.sh 0006` to

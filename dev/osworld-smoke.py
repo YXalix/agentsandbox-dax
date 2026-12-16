@@ -11,8 +11,8 @@ OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
 * 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip、zstd、gcc；
   首次全量构建还需要内核/QEMU 的常规编译依赖。
 * daxfs 模式额外需要宿主内核头文件（/lib/modules/$(uname -r)/build）：
-  build 阶段会自动运行 dev/host-daxfs-module.sh tools 构建 mkdaxfs，
-  mock/replay/bench 前若未加载 host daxfs 模块会自动执行 load（用于挂载
+  make artifacts（含 daxfs 目标）会构建 host daxfs.ko 与 patched mkdaxfs，
+  mock/replay/bench 前若未加载或模块过期会自动执行 load（用于挂载
   host workspace 并拦截 hostexec 纯文件命令）。
 * 私有 registry 凭据沿用 Docker 配置。report 阶段只读已有结果，不需要 root、
   模板、服务或网络。
@@ -86,7 +86,7 @@ run-config.json 会校验跨阶段参数一致（轨迹与并发参数除外）�
 
 各阶段职责：
 * check：检查宿主权限/架构、suite 完整性、外部命令与磁盘余量；不编译、不拉镜像、不起服务。
-* build：make artifacts release（daxfs 额外构建 mkdaxfs），按 --mode 强制重建模板，
+* build：make artifacts release（含 daxfs host 模块与 mkdaxfs），按 --mode 强制重建模板，
   安装 Python 依赖，并选择当前架构轨迹池中步骤最少的一条轨迹。默认通过 --customize
   执行 dev/osworld-customize-rootfs.sh（去掉镜像自带 4.4 GiB /swapfile 避免 overlayfs
   copy-up 堵死启动，放宽桌面 unit / prepare.sh 等待到 300 s；OSWORLD_CUSTOMIZE='' 关闭）。
@@ -2146,10 +2146,6 @@ class Smoke:
 
     def build_stage(self) -> None:
         self.run_command("build", ["make", "-C", str(ROOT), "artifacts", "release"])
-        if self.mode == "daxfs":
-            self.run_command(
-                "daxfs-tools", [str(ROOT / "dev/host-daxfs-module.sh"), "tools"]
-            )
         command = [
             str(ASDAX),
             "template",

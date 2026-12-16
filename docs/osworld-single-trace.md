@@ -197,11 +197,11 @@ ls /dev/kvm 2>/dev/null && echo KVM || echo TCG   # 决定模板的 --accel
 ## 步骤 1：编译（dax）
 
 ```bash
-make artifacts    # qemu virtiofsd kernel initramfs ublk-daemon regctl erofs；首次含内核+QEMU 全量编译
+make artifacts    # qemu virtiofsd kernel initramfs ublk-daemon regctl erofs daxfs；首次含内核+QEMU 全量编译
 make release      # target/release/asdax
 ```
 
-预期：`ls target/release/asdax build/bin/{qemu-system-aarch64,virtiofsd,envd,asdax-ublk-daemon,mkfs.erofs,regctl} build/kernel/Image build/initramfs.cpio.gz` 全部存在。
+预期：`ls target/release/asdax build/bin/{qemu-system-aarch64,virtiofsd,envd,asdax-ublk-daemon,mkfs.erofs,regctl} build/kernel/Image build/initramfs.cpio.gz build/host-daxfs-module/tools/mkdaxfs build/host-daxfs-module/daxfs/daxfs.ko` 全部存在（`daxfs` 目标需要宿主内核头文件 `/lib/modules/$(uname -r)/build`）。
 
 ## 步骤 2：制作模板（dax）
 
@@ -496,8 +496,9 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
 
 ## B2 编译说明
 
-- `make artifacts` 覆盖 `qemu virtiofsd kernel initramfs ublk-daemon regctl erofs` 七个
-  产物，`make release` 出 `target/release/asdax`；首次构建含内核 + QEMU 全量编译。
+- `make artifacts` 覆盖 `qemu virtiofsd kernel initramfs ublk-daemon regctl erofs daxfs`
+  八个产物（`daxfs` 为 host `daxfs.ko` + patched `mkdaxfs`，需宿主内核头文件），
+  `make release` 出 `target/release/asdax`；首次构建含内核 + QEMU 全量编译。
 - 快速自检：`make check-workspace && make test-workspace`。
 - `dev/mk-testroot.sh` 的 BusyBox 根只在做最小冒烟时才需要，OSWorld 流程用不到。
 - 用 `make -C <agentsandbox-dax 根目录> <target>` 从任意目录调用；在子目录裸跑

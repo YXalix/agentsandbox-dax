@@ -80,6 +80,7 @@ demo：`dev/daxfs-hostexec-demo.sh [suite 目录] [replay.json]`——用 `agent
 - 宿主机加载 `ublk_drv` 并支持 ext4 挂载。asdax 使用仓库内置的集中式 `asdax-ublk-daemon` 管理 loop/COW 设备，不再依赖每设备一个外部 ublksrv daemon。
 - 模板构建需要系统 `mke2fs`、`du`、`tar`、`gzip` 与 `zstd`，以及仓库内的 `build/bin/mkfs.erofs`（`make erofs`）和 `build/bin/regctl`（`make regctl`）；构建 QEMU、内核和 initramfs 需要相应的基础编译工具。
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
+- `make artifacts`（含 `daxfs` 目标）需要当前宿主内核的头文件（`/lib/modules/$(uname -r)/build`，如 `linux-headers-$(uname -r)` 或 `kernel-devel-$(uname -r)`，也可用 `KDIR=<目录>` 指定），用于构建 host 侧 `daxfs.ko` 与 `mkdaxfs`。
 - 使用 `--image` 构建模板不需要 Docker：`regctl` 直接从 registry 拉取 OCI blob（认证沿用 docker 的凭据配置）；使用 `--rootfs` 时不需要网络。
 - Rust 构建所需的源码均在本仓库内，不依赖相邻目录。`crates/storage-util` 和 `crates/uvm-ublk` 内置自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`，仅保留 COW 所需模块；MIT 许可证随各 crate 附带。
 
@@ -100,7 +101,11 @@ build/bin/virtiofsd
 build/bin/envd
 build/kernel/Image
 build/initramfs.cpio.gz
+build/host-daxfs-module/tools/mkdaxfs
+build/host-daxfs-module/daxfs/daxfs.ko
 ```
+
+其中 `daxfs` 产物由 `make daxfs`（`dev/host-daxfs-module.sh build`）生成；宿主内核升级后重跑 `make daxfs` 即可按新 `uname -r` 重编。
 
 QEMU 和内核构建脚本还会为 clangd 生成编译数据库，并复制到各自的源码根目录：
 
