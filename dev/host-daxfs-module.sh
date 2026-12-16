@@ -1,10 +1,11 @@
 #!/bin/bash
 # Build / load the HOST-side daxfs kernel module and patched mkdaxfs tools.
 #
-# build/dl/daxfs is a clone of upstream https://github.com/multikernel/daxfs
-# pinned to DAXFS_COMMIT (tagged `pristine`).  build/host-daxfs-module is a
-# git worktree of that clone kept at pristine + patches/host-daxfs/*.patch
-# by scripts/apply-patches.sh — the same mechanism as the guest kernel and
+# build/dl/daxfs is a clone of upstream (DAXFS_REPO, default
+# https://github.com/multikernel/daxfs) auto-fetched at DAXFS_COMMIT and
+# tagged `pristine`.  build/host-daxfs-module is a git worktree of that
+# clone kept at pristine + patches/host-daxfs/*.patch by
+# scripts/apply-patches.sh — the same mechanism as the guest kernel and
 # QEMU trees, so a stale or broken patch aborts loudly instead of silently
 # skipping hunks inside an untracked repo subdirectory.
 #
@@ -30,12 +31,28 @@ SRC="$P/build/dl/daxfs"
 WORK="$P/build/host-daxfs-module"
 KDIR="${KDIR:-/lib/modules/$(uname -r)/build}"
 KO="$WORK/daxfs/daxfs.ko"
+DAXFS_REPO="${DAXFS_REPO:-https://github.com/multikernel/daxfs}"
 DAXFS_COMMIT="${DAXFS_COMMIT:-4831cfded6767eb692e1dddddde75f482bdba66e}"
 
-ensure_worktree() {
-    [ -d "$SRC/.git" ] || {
-        echo "daxfs upstream clone missing: $SRC" >&2
-        echo "clone it first: git clone https://github.com/multikernel/daxfs $SRC" >&2
+ensure_upstream() {
+    if [ ! -d "$SRC/.git" ]; then
+        rm -rf "$SRC"
+        mkdir -p "$SRC"
+        git -C "$SRC" init -q -b main
+        git -C "$SRC" remote add origin "$DAXFS_REPO"
+    elif ! git -C "$SRC" remote get-url origin >/dev/null 2>&1; then
+        git -C "$SRC" remote add origin "$DAXFS_REPO"
+    fi
+    if ! git -C "$SRC" cat-file -e "$DAXFS_COMMIT^{commit}" 2>/dev/null; then
+        echo "### fetching daxfs $DAXFS_COMMIT from $(git -C "$SRC" remote get-url origin)"
+        # Shallow-fetch the pinned commit; fall back to a full fetch for
+        # remotes that disallow want-by-sha.
+        git -C "$SRC" fetch -q --depth=1 origin "$DAXFS_COMMIT" ||
+            git -C "$SRC" fetch -q origin
+    fi
+    git -C "$SRC" cat-file -e "$DAXFS_COMMIT^{commit}" 2>/dev/null || {
+        echo "failed to fetch daxfs $DAXFS_COMMIT from $(git -C "$SRC" remote get-url origin)" >&2
+        echo "set DAXFS_REPO=<mirror-url> or configure git http.proxy / https_proxy" >&2
         exit 1
     }
     if git -C "$SRC" rev-parse -q --verify refs/tags/pristine >/dev/null; then
@@ -46,12 +63,12 @@ ensure_worktree() {
             exit 1
         }
     else
-        git -C "$SRC" cat-file -e "$DAXFS_COMMIT^{commit}" 2>/dev/null || {
-            echo "commit $DAXFS_COMMIT missing in $SRC; fetch upstream first" >&2
-            exit 1
-        }
         git -C "$SRC" tag pristine "$DAXFS_COMMIT"
     fi
+}
+
+ensure_worktree() {
+    ensure_upstream
 
     # Replace a stale plain-directory copy or a broken worktree pointer.
     if [ -e "$WORK/.git" ] && ! git -C "$WORK" rev-parse --git-dir >/dev/null 2>&1; then
@@ -103,6 +120,11 @@ load() {
     fi
     insmod "$KO"
 }
+
+# Serialize worktree creation, patch replay and make across concurrent callers.
+mkdir -p "$P/build"
+exec 9>"$P/build/.host-daxfs-module.lock"
+flock 9
 
 case "${1:-build}" in
 build)

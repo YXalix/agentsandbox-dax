@@ -41,7 +41,7 @@ host 侧 workspace 以 `path=/dev/ublkbR,backing=/dev/ublkbB` 挂载（host 模�
 
 面向 OSWorld 这类大型桌面 rootfs（约 36 万 inode、18 GiB 数据），`patches/kernel/0012` 与 `patches/host-daxfs/0005`+`0007` 解除了 split 模式的 4 GiB 上限并优化了构建扩展性：pcache tag 从 `(ino << 20) | pgoff20` 扩为 `(ino << 32) | pgoff32`（backing 上限 4 GiB → 16 TiB，ino 支持 64M-1，槽位磁盘布局不变；overlay 单文件 DATA key 仍用 per-file pgoff），host `filp_open` 补 `O_LARGEFILE`；`mkdaxfs` 修复 `ALIGN` 32 位掩码截断 ≥4 GiB 文件的问题，用路径/硬链接哈希索引和按 inode 子项链表替换 O(N²) 链表扫描，backing 写出改为 `ftruncate` + 1 MiB 分块 `pread/pwrite`（不再对 18 GiB `MAP_SHARED` 做 `memset` 制造双倍脏页写回）。
 
-host 侧模块与 `mkdaxfs` 由 `dev/host-daxfs-module.sh` 统一构建：`build/dl/daxfs` 固定上游 commit `4831cfde` 为 `pristine` tag，`build/host-daxfs-module` 是它的 git worktree，经 `scripts/apply-patches.sh` 叠加 `patches/host-daxfs/0001..0007`（0001–0005 为 host 模块补丁，0006–0007 为 `mkdaxfs` 补丁，与内核/QEMU 共用同一套 stamp 校验与 reset+重放机制，模块与工具始终共用同一份 `include/daxfs_format.h`）。`load` 会比较 `srcversion` 自动重载过期模块。
+host 侧模块与 `mkdaxfs` 由 `dev/host-daxfs-module.sh` 统一构建：`build/dl/daxfs` 缺失时自动从 GitHub 浅拉取固定 commit `4831cfde`（可用 `DAXFS_REPO=<镜像地址>` 覆盖，走标准 `https_proxy` / git 代理配置）并打 `pristine` tag，`build/host-daxfs-module` 是它的 git worktree，经 `scripts/apply-patches.sh` 叠加 `patches/host-daxfs/0001..0007`（0001–0005 为 host 模块补丁，0006–0007 为 `mkdaxfs` 补丁，与内核/QEMU 共用同一套 stamp 校验与 reset+重放机制，模块与工具始终共用同一份 `include/daxfs_format.h`）。`load` 会比较 `srcversion` 自动重载过期模块。
 
 验证：
 - `dev/daxfs-backing-pmem-smoke.sh`：单 guest 双 pmem 直读（读 80 MiB 后 `Cached`/`Buffers`/`nr_file_pages` 增量均为 0，全树 md5 双侧一致），并回归 base 目录叠挂 tmpfs 跨 epoch 存活（`G-MOUNTPOINT-OK`）与 base 文件 `MAP_PRIVATE` 可写映射的写时复制隔离（`PRIVATE-COW-OK`）。
