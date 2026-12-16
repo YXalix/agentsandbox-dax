@@ -1,0 +1,365 @@
+From: nashzhou <nashzhou@local>
+Subject: [PATCH] mkdaxfs: scale split builds past 4 GiB and 100k inodes
+
+Three fixes needed for desktop-sized split rootfs images:
+
+- calculate_offsets checked the cumulative backing page offset against
+  the overlay's per-file 20-bit DAXFS_OVL_MAX_PGOFF; check the pcache's
+  32-bit DAXFS_PCACHE_MAX_PGOFF instead (matches kernel 0012).
+- ALIGN() used uint32_t block_size in ~((a) - 1), truncating file sizes
+  >= 4 GiB to 32 bits; cast the mask to uint64_t.
+- Replace the O(N^2) linked-list scans in build_tree (find_by_path),
+  add_file/calculate_offsets (find_hardlink) and write_base_image
+  (per-directory child scan) with open-addressed path/hardlink indexes
+  and per-inode child lists, and write backing.img via 1 MiB
+  pread/pwrite chunks over ftruncate'd sparse space instead of memset
+  over a multi-GiB MAP_SHARED mapping.  Read/write errors now fail the
+  build instead of silently leaving a truncated backing file.
+---
+ tools/mkdaxfs.c |  216 ++++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 172 insertions(+), 44 deletions(-)
+
+--- a/tools/mkdaxfs.c
++++ b/tools/mkdaxfs.c
+@@ -71,7 +71,7 @@
+ #define LAZY_CMA_IOCTL_ALLOC	_IOWR(LAZY_CMA_IOC_MAGIC, 0x0, \
+ 				      struct lazy_cma_allocation_data)
+ 
+-#define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
++#define ALIGN(x, a) (((uint64_t)(x) + (a) - 1) & ~((uint64_t)(a) - 1))
+ 
+ struct file_entry {
+ 	char path[PATH_MAX];
+@@ -83,6 +83,7 @@
+ 	uint32_t child_count;
+ 	bool is_hardlink;
+ 	struct file_entry *next;
++	struct file_entry *sibling_next;
+ };
+ 
+ struct hardlink_entry {
+@@ -100,24 +101,122 @@
+ static struct hardlink_entry *hardlink_map;
+ static uint64_t backing_file_size;
+ 
++/* Open-addressing indexes keep large rootfs trees (100k+ inodes) O(N). */
++static struct file_entry **path_index;
++static size_t path_index_size;
++static size_t path_index_used;
++static struct hardlink_entry **hardlink_index;
++static size_t hardlink_index_size;
++static size_t hardlink_index_used;
++static struct file_entry **child_heads;
++
++static uint64_t hash_bytes(const void *data, size_t len)
++{
++	const unsigned char *p = data;
++	uint64_t h = 1469598103934665603ULL;
++
++	while (len--)
++		h = (h ^ *p++) * 1099511628211ULL;
++	return h;
++}
++
++static void index_file(struct file_entry *e)
++{
++	size_t mask, slot;
++
++	if (!path_index_size || (path_index_used + 1) * 10 >= path_index_size * 7) {
++		size_t new_size = path_index_size ? path_index_size * 2 : 4096;
++		struct file_entry **new_index = calloc(new_size, sizeof(*new_index));
++		struct file_entry *it;
++
++		if (!new_index)
++			return;
++		for (it = files_head; it; it = it->next) {
++			size_t i = hash_bytes(it->path, strlen(it->path)) & (new_size - 1);
++
++			while (new_index[i])
++				i = (i + 1) & (new_size - 1);
++			new_index[i] = it;
++		}
++		free(path_index);
++		path_index = new_index;
++		path_index_size = new_size;
++	}
++	mask = path_index_size - 1;
++	slot = hash_bytes(e->path, strlen(e->path)) & mask;
++	while (path_index[slot])
++		slot = (slot + 1) & mask;
++	path_index[slot] = e;
++	path_index_used++;
++}
++
++static void index_hardlink(struct hardlink_entry *e)
++{
++	size_t mask, slot;
++
++	if (!hardlink_index_size ||
++	    (hardlink_index_used + 1) * 10 >= hardlink_index_size * 7) {
++		size_t new_size = hardlink_index_size ? hardlink_index_size * 2 : 4096;
++		struct hardlink_entry **new_index = calloc(new_size, sizeof(*new_index));
++		struct hardlink_entry *it;
++
++		if (!new_index)
++			return;
++		for (it = hardlink_map; it; it = it->next) {
++			uint64_t key[2] = { (uint64_t)it->dev, (uint64_t)it->src_ino };
++			size_t i = hash_bytes(key, sizeof(key)) & (new_size - 1);
++
++			while (new_index[i])
++				i = (i + 1) & (new_size - 1);
++			new_index[i] = it;
++		}
++		free(hardlink_index);
++		hardlink_index = new_index;
++		hardlink_index_size = new_size;
++	}
++	mask = hardlink_index_size - 1;
++	{
++		uint64_t key[2] = { (uint64_t)e->dev, (uint64_t)e->src_ino };
++
++		slot = hash_bytes(key, sizeof(key)) & mask;
++	}
++	while (hardlink_index[slot])
++		slot = (slot + 1) & mask;
++	hardlink_index[slot] = e;
++	hardlink_index_used++;
++}
++
+ static struct file_entry *find_by_path(const char *path)
+ {
+-	struct file_entry *e;
++	size_t mask, slot;
+ 
+-	for (e = files_head; e; e = e->next) {
+-		if (strcmp(e->path, path) == 0)
+-			return e;
++	if (!path_index_size)
++		return NULL;
++	mask = path_index_size - 1;
++	slot = hash_bytes(path, strlen(path)) & mask;
++	while (path_index[slot]) {
++		if (strcmp(path_index[slot]->path, path) == 0)
++			return path_index[slot];
++		slot = (slot + 1) & mask;
+ 	}
+ 	return NULL;
+ }
+ 
+ static struct hardlink_entry *find_hardlink(dev_t dev, ino_t ino)
+ {
+-	struct hardlink_entry *e;
++	uint64_t key[2] = { (uint64_t)dev, (uint64_t)ino };
++	size_t mask, slot;
++
++	if (!hardlink_index_size)
++		return NULL;
++	mask = hardlink_index_size - 1;
++	slot = hash_bytes(key, sizeof(key)) & mask;
++	while (hardlink_index[slot]) {
++		struct hardlink_entry *e = hardlink_index[slot];
+ 
+-	for (e = hardlink_map; e; e = e->next) {
+ 		if (e->dev == dev && e->src_ino == ino)
+ 			return e;
++		slot = (slot + 1) & mask;
+ 	}
+ 	return NULL;
+ }
+@@ -133,6 +232,7 @@
+ 	e->daxfs_ino = daxfs_ino;
+ 	e->next = hardlink_map;
+ 	hardlink_map = e;
++	index_hardlink(e);
+ }
+ 
+ static struct file_entry *add_file(const char *path, struct stat *st)
+@@ -186,6 +286,7 @@
+ 		files_tail->next = e;
+ 		files_tail = e;
+ 	}
++	index_file(e);
+ 	file_count++;
+ 
+ 	return e;
+@@ -256,6 +357,7 @@
+ 	char parent_path[PATH_MAX];
+ 	char *slash;
+ 
++	child_heads = calloc(next_ino, sizeof(*child_heads));
+ 	for (e = files_head; e; e = e->next) {
+ 		if (e->path[0] == '\0') {
+ 			e->parent_ino = 0;
+@@ -273,6 +375,10 @@
+ 		if (parent) {
+ 			e->parent_ino = parent->ino;
+ 			parent->child_count++;
++			if (child_heads) {
++				e->sibling_next = child_heads[parent->ino];
++				child_heads[parent->ino] = e;
++			}
+ 		}
+ 	}
+ }
+@@ -315,13 +421,13 @@
+ 
+ 			/*
+ 			 * Split/export mode addresses file data through the
+-			 * pcache, whose tag packs the page offset into 20 bits
+-			 * (DAXFS_OVL_MAX_PGOFF). The last page of this file is
+-			 * at (data_offset + size - 1) / block_size: in export
+-			 * mode data_offset is 0 so this is the per-file offset;
+-			 * in split mode it is the cumulative backing offset.
+-			 * A larger page offset would alias an earlier page and
+-			 * corrupt reads, so refuse to build the image.
++			 * pcache, whose tag packs the backing page offset into
++			 * 32 bits (DAXFS_PCACHE_MAX_PGOFF). The last page of
++			 * this file is at (data_offset + size - 1) / block_size:
++			 * in export mode data_offset is 0 so this is the
++			 * per-file offset; in split mode it is the cumulative
++			 * backing offset. A larger page offset would alias an
++			 * earlier page and corrupt reads, so refuse to build.
+ 			 */
+ 			if (split && e->st.st_size > 0) {
+ 				uint64_t last_pgoff =
+@@ -329,14 +435,14 @@
+ 					 (uint64_t)e->st.st_size - 1) /
+ 					block_size;
+ 
+-				if (last_pgoff > DAXFS_OVL_MAX_PGOFF) {
++				if (last_pgoff > DAXFS_PCACHE_MAX_PGOFF) {
+ 					fprintf(stderr,
+ 						"Error: '%s' exceeds the split-mode addressable limit "
+ 						"(page offset %llu > max %llu, ~%llu bytes)\n",
+ 						e->path,
+ 						(unsigned long long)last_pgoff,
+-						(unsigned long long)DAXFS_OVL_MAX_PGOFF,
+-						(unsigned long long)((DAXFS_OVL_MAX_PGOFF + 1) *
++						(unsigned long long)DAXFS_PCACHE_MAX_PGOFF,
++						(unsigned long long)((DAXFS_PCACHE_MAX_PGOFF + 1) *
+ 								     (uint64_t)block_size));
+ 					return -1;
+ 				}
+@@ -527,16 +633,15 @@
+ 			if (e->child_count > 0) {
+ 				dirents = mem + e->data_offset;
+ 
+-				for (child = files_head; child; child = child->next) {
+-					if (child->parent_ino == e->ino) {
+-						struct daxfs_dirent *de = &dirents[dirent_idx++];
+-						size_t name_len = strlen(child->name);
+-
+-						de->ino = htole32(child->ino);
+-						de->mode = htole32(child->st.st_mode);
+-						de->name_len = htole16(name_len);
+-						memcpy(de->name, child->name, name_len);
+-					}
++				for (child = child_heads ? child_heads[e->ino] : NULL;
++				     child; child = child->sibling_next) {
++					struct daxfs_dirent *de = &dirents[dirent_idx++];
++					size_t name_len = strlen(child->name);
++
++					de->ino = htole32(child->ino);
++					de->mode = htole32(child->st.st_mode);
++					de->name_len = htole16(name_len);
++					memcpy(de->name, child->name, name_len);
+ 				}
+ 			}
+ 		}
+@@ -548,8 +653,8 @@
+ static int write_backing_file(const char *backing_path, const char *src_dir)
+ {
+ 	struct file_entry *e;
+-	int fd;
+-	void *mem;
++	char *buf;
++	int fd, ret = 0;
+ 
+ 	if (backing_file_size == 0) {
+ 		printf("No regular file data to write to backing file\n");
+@@ -562,44 +667,67 @@
+ 		return -1;
+ 	}
+ 
++	/* ftruncate already provides zero-filled sparse extents; pwrite only
++	 * the populated ranges instead of dirtying a multi-GiB MAP_SHARED
++	 * mapping with memset + read. */
+ 	if (ftruncate(fd, backing_file_size) < 0) {
+ 		perror("ftruncate backing file");
+ 		close(fd);
+ 		return -1;
+ 	}
+ 
+-	mem = mmap(NULL, backing_file_size, PROT_READ | PROT_WRITE,
+-		   MAP_SHARED, fd, 0);
+-	close(fd);
+-
+-	if (mem == MAP_FAILED) {
+-		perror("mmap backing file");
++	buf = malloc(1024 * 1024);
++	if (!buf) {
++		close(fd);
+ 		return -1;
+ 	}
+ 
+-	memset(mem, 0, backing_file_size);
+-
+ 	for (e = files_head; e; e = e->next) {
+ 		if (S_ISREG(e->st.st_mode) && !e->is_hardlink && e->st.st_size > 0) {
+ 			char fullpath[PATH_MAX * 2];
++			uint64_t off = 0;
+ 			int src_fd;
+-			ssize_t n;
+ 
+ 			snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
+ 			src_fd = open(fullpath, O_RDONLY);
+ 			if (src_fd < 0) {
+ 				perror(fullpath);
+-				continue;
++				ret = -1;
++				break;
++			}
++			while (off < (uint64_t)e->st.st_size) {
++				size_t chunk = (uint64_t)e->st.st_size - off;
++				ssize_t n;
++
++				if (chunk > 1024 * 1024)
++					chunk = 1024 * 1024;
++				n = read(src_fd, buf, chunk);
++				if (n <= 0) {
++					if (n < 0)
++						perror(fullpath);
++					else
++						fprintf(stderr, "Unexpected EOF on %s\n", fullpath);
++					ret = -1;
++					break;
++				}
++				if (pwrite(fd, buf, n, e->data_offset + off) != n) {
++					perror("pwrite backing file");
++					ret = -1;
++					break;
++				}
++				off += n;
+ 			}
+-			n = read(src_fd, (char *)mem + e->data_offset, e->st.st_size);
+-			if (n < 0)
+-				perror(fullpath);
+ 			close(src_fd);
++			if (ret < 0)
++				break;
+ 		}
+ 	}
+ 
+-	munmap(mem, backing_file_size);
+-	return 0;
++	free(buf);
++	if (ret < 0)
++		ftruncate(fd, 0);
++	close(fd);
++	return ret;
+ }
+ 
+ /*
+-- 
+2.43.0

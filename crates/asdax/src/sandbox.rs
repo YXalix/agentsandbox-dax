@@ -600,9 +600,11 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
     std::thread::sleep(Duration::from_millis(200));
     for dir in entries {
         remove_stale_runtime_dir(cfg, &dir);
-        delete_stale_devices(cfg, &dir).await;
+        // Unmount the host workspace before deleting ublk devices: STOP_DEV
+        // blocks while the block devices are still mounted.
         let _ = overlay::umount(&dir.join("mnt"));
         let _ = overlay::umount(&dir.join("merged"));
+        delete_stale_devices(cfg, &dir).await;
         let _ = std::fs::remove_dir_all(dir);
     }
     Ok(())

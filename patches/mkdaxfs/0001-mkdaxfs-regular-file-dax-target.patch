@@ -10,22 +10,22 @@ at file offset 0.  The old target chain had no place for that: a sysfs
 lookup failed for a file, -p 0 is falsy so the pre-existing-phys branch
 was skipped, and the fallthrough tried a lazy_cma ioctl on the file.
 
-Add a regular-file branch before the allocator branch: require -s (the
-layout cannot be auto-sized before it is computed), ftruncate the file
-to that size, and mmap it at offset 0.  Device targets are unchanged.
+Add a regular-file branch before the allocator branch: ftruncate the
+file to max_size (already defaulted to the computed total_size when -s
+is omitted, so the region holds exactly metadata + overlay + pcache)
+and mmap it at offset 0.  Device targets are unchanged.
 ---
- tools/mkdaxfs.c | 37 +++++++++++++++++++++++++++++++++++++
- 1 file changed, 37 insertions(+)
+ tools/mkdaxfs.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
 
 diff --git a/tools/mkdaxfs.c b/tools/mkdaxfs.c
 index 24d346c..c18a6d5 100644
 --- a/tools/mkdaxfs.c
 +++ b/tools/mkdaxfs.c
-@@ -1079,6 +1079,18 @@ static int mount_daxfs_phys(unsigned long long phys_addr, size_t size,
- 	return 0;
+@@ -1080,6 +1080,18 @@ static int mount_daxfs_phys(unsigned long long phys_addr, size_t size,
  }
  
-+/*
+ /*
 + * Is the -D/--dax target a regular file?  Loop-file setups use one: the
 + * file backs a virtio-pmem region (guest mounts it by phys=) and is
 + * mounted on the host with path=, so the image must land at file offset 0.
@@ -37,23 +37,18 @@ index 24d346c..c18a6d5 100644
 +	return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 +}
 +
- /*
++/*
   * Read physical address and size of a Device-DAX device from sysfs.
   * For /dev/daxX.Y, reads /sys/bus/dax/devices/daxX.Y/resource and size.
-@@ -1653,6 +1665,31 @@ int main(int argc, char *argv[])
+  * Returns 0 on success, -1 if not a DAX device (no sysfs entry).
+@@ -1653,6 +1665,25 @@ int main(int argc, char *argv[])
  			mem = mmap(NULL, max_size, PROT_READ | PROT_WRITE,
  				   MAP_SHARED, fd, dax_phys);
  			close(fd);
 +		} else if (dax_path_is_regular_file(dax_path)) {
-+			/* Regular file as the DAX storage: size it and map it
-+			 * at offset 0.  Without -s the image size is unknown
-+			 * before the layout pass, so require it here. */
-+			if (!max_size) {
-+				fprintf(stderr,
-+					"Error: -s/--size is required with regular-file DAX target %s\n",
-+					dax_path);
-+				return 1;
-+			}
++			/* Regular file as the DAX storage: max_size already
++			 * holds total_size when -s was omitted; size the file
++			 * and map it at offset 0. */
 +			fd = open(dax_path, O_RDWR);
 +			if (fd < 0) {
 +				perror(dax_path);
@@ -74,4 +69,3 @@ index 24d346c..c18a6d5 100644
  			struct lazy_cma_allocation_data alloc = { 0 };
 -- 
 2.43.0
-

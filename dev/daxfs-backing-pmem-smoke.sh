@@ -84,10 +84,37 @@ int main(int argc, char **argv)
 EOF
 gcc -static -O2 -o "$R/faultfile" "$D/faultfile.c"
 
+cat > "$D/privcow.c" <<'EOF'
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(void)
+{
+    char before[64] = {0}, after[64] = {0};
+    int fd = open("/etc/marker", O_RDONLY);
+    if (fd < 0) { perror("open"); return 1; }
+    if (read(fd, before, sizeof(before) - 1) <= 0) { perror("read"); return 1; }
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) { perror("mmap"); return 1; }
+    if (memcmp(p, before, strlen(before)) != 0) { fprintf(stderr, "initial mismatch\n"); return 1; }
+    p[0] = 'X';
+    if (lseek(fd, 0, SEEK_SET) < 0 || read(fd, after, sizeof(after) - 1) <= 0) { perror("reread"); return 1; }
+    if (memcmp(before, after, strlen(before)) != 0) { fprintf(stderr, "private COW leaked into file\n"); return 1; }
+    if (p[0] != 'X') { fprintf(stderr, "private write lost\n"); return 1; }
+    printf("PRIVATE-COW-OK\n");
+    return 0;
+}
+EOF
+gcc -static -O2 -o "$R/privcow" "$D/privcow.c"
+
 cat > "$R/init2" <<'EOF'
 #!/bin/sh
 export PATH=/bin
 echo "### INIT2-OK $(cat /etc/marker)"
+/privcow || { echo "### PRIV-COW-FAIL"; poweroff -f; exit 0; }
 
 # Cross-side write/read handshake with the host
 waitf() {
@@ -109,6 +136,16 @@ echo "### G-PARTIAL-COW $(dd if=/data/f00.bin bs=1 skip=100 count=21 2>/dev/null
 rm -f /host_del.bin
 touch /.g1
 waitf /.h2
+# A tmpfs stacked on a base-image directory (/etc) must survive subsequent
+# overlay writes bumping mut_epoch (regression: d_revalidate dropping base
+# dentries used to cover the mount and break umount with EINVAL).
+mount -t tmpfs tmpfs /etc || { echo "### G-MOUNTPOINT-FAIL mount"; poweroff -f; exit 0; }
+echo in-tmpfs > /etc/mntprobe
+touch /.epoch_bump
+grep -q ' /etc tmpfs ' /proc/mounts || { echo "### G-MOUNTPOINT-FAIL covered"; poweroff -f; exit 0; }
+[ "$(cat /etc/mntprobe)" = "in-tmpfs" ] || { echo "### G-MOUNTPOINT-FAIL lost"; poweroff -f; exit 0; }
+umount /etc || { echo "### G-MOUNTPOINT-FAIL umount"; poweroff -f; exit 0; }
+echo "### G-MOUNTPOINT-OK"
 mkdir -p /nested.d
 head -c 262144 /.rand > /nested.d/nested.bin
 echo "### G-NESTED $(md5sum /nested.d/nested.bin | cut -d' ' -f1)"
@@ -229,6 +266,8 @@ wait_log 'G-HOSTW' 300 || fail "guest never read host_w.bin"
 touch "$HOSTMNT/.h2"
 wait_log 'BACKING-PMEM-SMOKE-END' 300 || fail "guest never finished"
 sleep 2
+grep -q '### G-MOUNTPOINT-OK' "$G/console.log" || fail "tmpfs on base dir /etc was covered or lost across epoch bump"
+grep -q 'PRIVATE-COW-OK' "$G/console.log" || fail "MAP_PRIVATE writable COW on base file failed or leaked into shared file"
 
 # ---- data integrity ---------------------------------------------------------
 # Compare only the baked base files (data/* and etc/marker)

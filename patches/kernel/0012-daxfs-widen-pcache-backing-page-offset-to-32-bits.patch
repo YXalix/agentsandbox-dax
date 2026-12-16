@@ -1,0 +1,101 @@
+From a52abe13e51c5527be8b2b4402132d6fb521454b Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzzhou@gmail.com>
+Date: Wed, 16 Dec 2026 14:27:41 +0800
+Subject: [PATCH] daxfs: widen pcache backing page offset to 32 bits
+
+Split-mode pcache tags encoded the cumulative backing-store page offset
+in 20 bits (tag = ino << 20 | pgoff), capping split backing images at
+4 GiB.  Desktop and distribution rootfs images routinely exceed that.
+
+state_tag already reserves 58 bits for the tag, so shift ino to bit 32
+and give pgoff 32 bits (16 TiB backing, 64M-1 inodes) without changing
+struct daxfs_pcache_slot's on-media layout.  Overlay DATA keys keep
+their per-file 20-bit pgoff unchanged.
+
+diff --git a/fs/daxfs/daxfs_format.h b/fs/daxfs/daxfs_format.h
+index 62ea7e0e1..83d844382 100644
+--- a/fs/daxfs/daxfs_format.h
++++ b/fs/daxfs/daxfs_format.h
+@@ -305,10 +305,17 @@ struct daxfs_ovl_dirlist_entry {
+ #define PCACHE_REFCNT_INC	4	/* Add to state_tag to increment refcount */
+ #define PCACHE_REFCNT_MAX	15
+ 
+-/* Multi-file tag encoding: tag = (ino << 20) | (pgoff & 0xFFFFF) */
+-#define PCACHE_TAG_MAKE(ino, pgoff)	((((__u64)(ino)) << 20) | ((pgoff) & 0xFFFFF))
+-#define PCACHE_TAG_INO(tag)		((tag) >> 20)
+-#define PCACHE_TAG_PGOFF(tag)		((tag) & 0xFFFFF)
++/*
++ * Multi-file pcache tag encoding: tag = (ino << 32) | (pgoff & 0xFFFFFFFF).
++ * In split mode pgoff is the cumulative backing-store page offset, so 20
++ * bits capped backing images at 4 GiB; 32 bits allow up to 16 TiB while
++ * ino still addresses 64M-1 inodes within the 58-bit tag.
++ */
++#define DAXFS_PCACHE_MAX_PGOFF	0xFFFFFFFFULL
++#define DAXFS_PCACHE_MAX_INO	((1ULL << 26) - 1)
++#define PCACHE_TAG_MAKE(ino, pgoff)	((((__u64)(ino)) << 32) | ((__u64)(pgoff) & 0xFFFFFFFFULL))
++#define PCACHE_TAG_INO(tag)		((tag) >> 32)
++#define PCACHE_TAG_PGOFF(tag)		((tag) & 0xFFFFFFFFULL)
+ 
+ #define PCACHE_PROBE_LEN	8
+ #define PCACHE_SWEEP_BATCH	64
+diff --git a/fs/daxfs/pcache.c b/fs/daxfs/pcache.c
+index 5b6dcf6ee..da3f66067 100644
+--- a/fs/daxfs/pcache.c
++++ b/fs/daxfs/pcache.c
+@@ -300,13 +300,13 @@ void *daxfs_pcache_get_page(struct daxfs_info *info, u64 ino, u64 pgoff,
+ 		return ERR_PTR(-ENOENT);
+ 
+ 	/*
+-	 * PCACHE_TAG_MAKE packs pgoff into the low 20 bits. A pgoff past
+-	 * DAXFS_OVL_MAX_PGOFF would alias an earlier page's slot (identical
+-	 * tag) and, on fill, read the wrong backing offset, silently
+-	 * returning corrupt data. Reject it, mirroring daxfs_overlay_get_page().
+-	 * mkdaxfs refuses to build such images; this guards malformed ones.
++	 * PCACHE_TAG_MAKE packs pgoff into the low 32 bits and ino into the
++	 * remaining tag bits. Out-of-range values would alias another page's
++	 * slot (identical tag) and, on fill, read the wrong backing offset,
++	 * silently returning corrupt data. mkdaxfs refuses to build such
++	 * images; this guards malformed ones.
+ 	 */
+-	if (unlikely(pgoff > DAXFS_OVL_MAX_PGOFF))
++	if (unlikely(pgoff > DAXFS_PCACHE_MAX_PGOFF || ino > DAXFS_PCACHE_MAX_INO))
+ 		return ERR_PTR(-EFBIG);
+ 
+ 	slot_idx = pcache_hash(pc, desired_tag);
+diff --git a/fs/daxfs/validate.c b/fs/daxfs/validate.c
+index 17cd759eb..9ac530947 100644
+--- a/fs/daxfs/validate.c
++++ b/fs/daxfs/validate.c
+@@ -103,11 +103,11 @@ int daxfs_validate_base_image(struct daxfs_info *info)
+ 				 * the backing store and are read through the
+ 				 * pcache, not the base image, so base-image
+ 				 * bounds do not apply. The pcache tag packs the
+-				 * page offset into 20 bits (DAXFS_OVL_MAX_PGOFF),
+-				 * so the file's last page,
+-				 * (data_offset + size - 1) >> PAGE_SHIFT, must
+-				 * stay within range or reads alias an earlier
+-				 * page and silently return corrupt data
++				 * backing page offset into 32 bits
++				 * (DAXFS_PCACHE_MAX_PGOFF), so the file's last
++				 * page, (data_offset + size - 1) >> PAGE_SHIFT,
++				 * must stay within range or reads alias an
++				 * earlier page and silently return corrupt data
+ 				 * (data_offset is 0 in export mode, the
+ 				 * cumulative backing offset in split mode).
+ 				 */
+@@ -122,10 +122,10 @@ int daxfs_validate_base_image(struct daxfs_info *info)
+ 				}
+ 
+ 				last_pgoff = last_byte >> PAGE_SHIFT;
+-				if (last_pgoff > DAXFS_OVL_MAX_PGOFF) {
++				if (last_pgoff > DAXFS_PCACHE_MAX_PGOFF) {
+ 					pr_err("daxfs: inode %u page offset %llu exceeds split-mode max %llu\n",
+ 					       i + 1, last_pgoff,
+-					       (u64)DAXFS_OVL_MAX_PGOFF);
++					       (u64)DAXFS_PCACHE_MAX_PGOFF);
+ 					return -EINVAL;
+ 				}
+ 			} else if (!daxfs_valid_base_offset(info,
+-- 
+2.43.0
+

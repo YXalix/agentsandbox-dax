@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tracing::{error, info, warn};
 
 use crate::config::{Config, parse_size, validate_name};
@@ -268,10 +267,6 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
         "pmem requires --lower erofs: the image itself becomes the pmem device"
     );
     anyhow::ensure!(
-        args.mode != Mode::Daxfs || args.image.is_none(),
-        "daxfs builds the split image from --rootfs; OCI images are not supported yet"
-    );
-    anyhow::ensure!(
         args.mode != Mode::Ublk || args.lower == LowerFs::Ext4,
         "ublk mounts the single-layer rootfs read-write; it needs --lower ext4"
     );
@@ -360,27 +355,43 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     // `--disk` capacity is baked into the ext4 image.  Scope the OCI lower
     // cache by mode (and, for ublk, by disk size) so a lower built for one
     // mode is never reused where its size would be wrong.
-    let (lower_extra, cache_scope) = if args.mode == Mode::Ublk {
-        (args.disk, format!("{}-{}", args.mode.name(), args.disk))
-    } else {
-        (
+    let (lower_extra, cache_scope) = match args.mode {
+        Mode::Ublk => (args.disk, format!("{}-{}", args.mode.name(), args.disk)),
+        // daxfs consumes the same uncompressed EROFS tree as pmem; sharing
+        // its cache scope avoids storing a second multi-GiB copy of the
+        // rootfs next to the split backing.
+        Mode::Daxfs => (
+            0,
+            format!("{}{}", Mode::Pmem.name(), LowerFs::Erofs.cache_suffix()),
+        ),
+        _ => (
             0,
             format!("{}{}", args.mode.name(), args.lower.cache_suffix()),
-        )
+        ),
     };
+    // daxfs --image builds (or reuses) an uncompressed EROFS lower and feeds
+    // mkdaxfs from a read-only loop mount of it, so a multi-GiB rootfs is
+    // never unpacked a second time alongside the split backing it produces.
+    let daxfs_erofs =
+        (args.mode == Mode::Daxfs && args.image.is_some()).then(|| scratch.join("lower.erofs"));
+    let lower_dest = daxfs_erofs.as_deref().unwrap_or(&backing);
     let (rootfs, mut image) = match (&args.image, &args.rootfs) {
         (Some(image), _) => {
             // regctl pulls the image; oci.rs applies the layers, formats the
-            // lower (cached by manifest digest) and links it into `backing`.
+            // lower (cached by manifest digest) and links it into `lower_dest`.
             // The unpacked tree stays in the scratch, unless the cached lower
             // made the extraction unnecessary.
             let source = oci::convert_image_to_lower(
                 cfg,
                 image,
                 &scratch,
-                &backing,
+                lower_dest,
                 oci::LowerOptions {
-                    format: args.lower,
+                    format: if daxfs_erofs.is_some() {
+                        LowerFs::Erofs
+                    } else {
+                        args.lower
+                    },
                     extra: lower_extra,
                     cache_scope: &cache_scope,
                     customize: args.customize.as_deref(),
@@ -429,13 +440,32 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     let backing_size = match args.mode {
         Mode::Pmem => pad_for_pmem(&backing)?,
         Mode::Daxfs => {
-            format_daxfs_split(
-                cfg,
-                rootfs.as_deref().unwrap(),
-                &backing,
-                daxfs_backing.as_ref().unwrap(),
-            )
-            .await?
+            let target = daxfs_backing.as_ref().unwrap();
+            if let Some(erofs) = &daxfs_erofs {
+                // The customized tree is already packed in `erofs`; drop the
+                // staging extraction before mkdaxfs writes the split backing.
+                if let Some(staging) = &rootfs {
+                    std::fs::remove_dir_all(staging)?;
+                }
+                let mnt = scratch.join("lower");
+                std::fs::create_dir_all(&mnt)?;
+                mount_lower(erofs, &mnt, LowerFs::Erofs).await?;
+                let result =
+                    format_daxfs_split(cfg, &mnt, &backing, target, args.backing_pmem).await;
+                let unmounted = overlay::umount(&mnt);
+                result?;
+                unmounted?;
+            } else {
+                format_daxfs_split(
+                    cfg,
+                    rootfs.as_deref().unwrap(),
+                    &backing,
+                    target,
+                    args.backing_pmem,
+                )
+                .await?;
+            }
+            pad_for_pmem(&backing)?
         }
         _ => 0,
     };
@@ -606,69 +636,42 @@ async fn mount_lower(image: &Path, lower: &Path, filesystem: LowerFs) -> Result<
 
 /// Build a daxfs split image from a rootfs tree: superblock, base metadata,
 /// overlay and pcache land in `region` (the writable virtio-pmem device),
-/// file data in `backing` (the shared read-only disk).  The region is sized
-/// for the metadata plus overlay headroom and aligned to PMEM_ALIGN so the
-/// guest can register shared FS-DAX vmemmap metadata; returns its size.
+/// file data in `backing` (the shared read-only disk).  Without `-s`,
+/// mkdaxfs sizes `region` to the exact metadata + overlay + pcache layout;
+/// with `backing_pmem`, guest base reads bypass the pcache entirely, so a
+/// modest 64 MiB pcache (for the host mount) avoids multi-GiB auto-sized
+/// slot arrays on large rootfs trees.  `region` is then padded to
+/// PMEM_ALIGN for shared FS-DAX vmemmap; returns its padded size.
 async fn format_daxfs_split(
     cfg: &Config,
     rootfs: &Path,
     region: &Path,
     backing: &Path,
+    backing_pmem: bool,
 ) -> Result<u64> {
     anyhow::ensure!(
         cfg.mkdaxfs.is_file(),
         "mkdaxfs not found at {} (run dev/host-daxfs-module.sh tools)",
         cfg.mkdaxfs.display()
     );
-    let output = Command::new("du")
-        .args(["-sk", "--apparent-size"])
-        .arg(rootfs)
-        .output()
-        .await
-        .context("measure rootfs with du")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "du {} failed: {}",
-        rootfs.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    let used_kib: u64 = String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .context("parse du output")?
-        .parse()
-        .context("parse rootfs size")?;
-    let used = used_kib.saturating_mul(1024);
-    // Metadata scales with the file count and lives next to the overlay pool
-    // (default 64M) and the pcache; double the payload plus 128M of headroom
-    // has been comfortable for the smoke images.  256M minimum.
-    let size = (used
-        .saturating_mul(2)
-        .saturating_add(128 << 20)
-        .max(256 << 20))
-    .div_ceil(PMEM_ALIGN)
-        * PMEM_ALIGN;
-    std::fs::File::create(region)?.set_len(size)?;
-    util::run(
-        &cfg.mkdaxfs,
-        &[
-            OsStr::new("-d"),
-            rootfs.as_os_str(),
-            OsStr::new("-D"),
-            region.as_os_str(),
-            OsStr::new("-s"),
-            OsStr::new(&size.to_string()),
-            OsStr::new("-o"),
-            backing.as_os_str(),
-        ],
-    )
-    .await?;
+    std::fs::File::create(region)?;
+    let mut args = vec![
+        OsStr::new("-d"),
+        rootfs.as_os_str(),
+        OsStr::new("-D"),
+        region.as_os_str(),
+    ];
+    if backing_pmem {
+        args.extend([OsStr::new("-C"), OsStr::new("16384")]);
+    }
+    args.extend([OsStr::new("-o"), backing.as_os_str()]);
+    util::run(&cfg.mkdaxfs, &args).await?;
     anyhow::ensure!(
         backing.is_file() && backing.metadata()?.len() > 0,
         "mkdaxfs produced no backing file at {}",
         backing.display()
     );
-    Ok(size)
+    pad_for_pmem(region)
 }
 
 /// Pad the lower image up to the next [`PMEM_ALIGN`] boundary and return its
@@ -710,6 +713,9 @@ async fn release_shared(cfg: &Config, dir: &Path, meta: Option<&TemplateMeta>) -
         ublk::delete(cfg, id).await?;
     }
     overlay::umount(&dir.join("lower"))?;
+    // An interrupted daxfs --image build may still hold its read-only
+    // scratch loop mount; release it so --force can remove the directory.
+    overlay::umount(&dir.join("build/lower"))?;
     Ok(())
 }
 
@@ -998,6 +1004,28 @@ mod tests {
     fn scopes_erofs_lower_cache_apart_from_ext4() {
         assert_eq!(LowerFs::Ext4.cache_suffix(), "");
         assert_ne!(LowerFs::Erofs.cache_suffix(), "");
+    }
+
+    #[test]
+    fn daxfs_accepts_oci_image_with_backing_pmem() {
+        let args = BuildArgs {
+            name: "osworld-daxfs".into(),
+            image: Some("registry.example/osworld:latest".into()),
+            rootfs: None,
+            customize: None,
+            lower: LowerFs::Ext4,
+            mode: Mode::Daxfs,
+            window: 2 << 20,
+            memory: 4 << 30,
+            smp: 2,
+            accel: Accel::Tcg,
+            env: Vec::new(),
+            disk: 8 << 30,
+            upper_pmem: false,
+            backing_pmem: true,
+            force: false,
+        };
+        validate_build(&args).unwrap();
     }
 
     /// Templates built before `lower_fs` existed keep loading as ext4.

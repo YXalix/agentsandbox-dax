@@ -51,7 +51,9 @@ tools() {
     [ -f "$WORK/tools/mkdaxfs" ] && { echo "### tools $WORK/tools"; return 0; }
     [ -f "$KO" ] || build
     rm -rf "$WORK/tools"
-    \cp -rf "$SRC/tools" "$SRC/include" "$WORK/"
+    # Reuse the patched include/ from build(); overwriting it with pristine
+    # upstream headers would drop mut_epoch from daxfs_format.h.
+    \cp -rf "$SRC/tools" "$WORK/"
     # Upstream ships prebuilt binaries next to the sources; drop them so
     # make cannot satisfy the target from the unpatched binary (git apply
     # keeps mtimes identical, so "mkdaxfs: mkdaxfs.c" looks up to date).
