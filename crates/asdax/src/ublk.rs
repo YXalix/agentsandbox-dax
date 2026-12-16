@@ -18,6 +18,9 @@ use crate::util;
 const UBLK_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Waiting for a daemon from another build to stop its devices and unlink the
+/// socket; longer than a normal shutdown because stop_all_devices runs.
+const DAEMON_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 const DAEMON_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 pub use asdax_ublk::LoopDeviceInfo;
@@ -32,10 +35,34 @@ impl Daemon {
         std::fs::create_dir_all(&cfg.state_dir)?;
         let client = client(cfg);
         if client.ping().await.is_ok() {
-            return Ok(Self {
-                child: None,
-                client,
-            });
+            match running_daemon_exe(cfg) {
+                // Same build serving our socket: keep it (template builds and
+                // serves share one daemon by design).
+                Some(exe) if exe == current_daemon_exe(cfg)? => {
+                    return Ok(Self {
+                        child: None,
+                        client,
+                    });
+                }
+                Some(exe) => {
+                    // A daemon left over from an older build answers on our
+                    // socket; restart it so protocol and device handling
+                    // match this binary instead of failing in confusing ways.
+                    tracing::info!(
+                        exe = %exe.display(),
+                        wanted = %cfg.ublk_daemon.display(),
+                        "restarting ublk daemon from a different build"
+                    );
+                    stop_running_daemon(&client, cfg).await?;
+                }
+                // Pid unknown (daemon started by hand): reuse it as before.
+                None => {
+                    return Ok(Self {
+                        child: None,
+                        client,
+                    });
+                }
+            }
         }
 
         let socket = cfg.ublk_daemon_socket();
@@ -72,6 +99,33 @@ impl Daemon {
             let _ = child.kill().await;
         }
     }
+}
+
+/// The executable of the process recorded in `ublk-daemon.pid`, if it is alive.
+fn running_daemon_exe(cfg: &Config) -> Option<PathBuf> {
+    let pid = std::fs::read_to_string(cfg.state_dir.join("ublk-daemon.pid")).ok()?;
+    std::fs::read_link(format!("/proc/{}/exe", pid.trim())).ok()
+}
+
+fn current_daemon_exe(cfg: &Config) -> Result<PathBuf> {
+    cfg.ublk_daemon
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", cfg.ublk_daemon.display()))
+}
+
+/// Ask the running daemon to exit and wait until it unlinked its socket, so a
+/// new daemon can bind the path without the old one deleting the socket under
+/// it on its way out.
+async fn stop_running_daemon(client: &UblkDaemonClient, cfg: &Config) -> Result<()> {
+    client.shutdown().await?;
+    let deadline = Instant::now() + DAEMON_RESTART_TIMEOUT;
+    while cfg.ublk_daemon_socket().exists() && client.ping().await.is_ok() {
+        if Instant::now() >= deadline {
+            bail!("old ublk daemon did not exit after a shutdown request");
+        }
+        sleep(DAEMON_RETRY_INTERVAL).await;
+    }
+    Ok(())
 }
 
 fn client(cfg: &Config) -> UblkDaemonClient {
@@ -178,6 +232,7 @@ impl DevicePool {
             Some(entry) => entry.acquire(),
             None => {
                 let device = add_loop_with_io(cfg, &key.backing, direct_io, read_only).await?;
+                record_pool_device(cfg, &device, &key)?;
                 let mut entry = PoolEntry::new(device);
                 let id = entry.acquire();
                 entries.insert(key.clone(), entry);
@@ -204,10 +259,38 @@ impl DevicePool {
             }
         };
         if let Some(device) = device {
+            let id = device.id;
             device.remove(cfg).await?;
+            // Only drop the on-disk record once the device is really gone, so
+            // a failed delete is retried by cleanup_stale instead of leaking.
+            let _ = std::fs::remove_file(pool_record(cfg, id));
         }
         Ok(())
     }
+}
+
+/// On-disk record of a shared pool device: a server that dies before the last
+/// release leaves these files behind, and `cleanup_stale` deletes the devices
+/// they name.  Content is informational (key the device was built from).
+fn record_pool_device(cfg: &Config, device: &Device, key: &PoolKey) -> Result<()> {
+    let path = pool_record(cfg, device.id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(
+        path,
+        format!(
+            "{} direct_io={} read_only={}\n",
+            key.backing.display(),
+            key.direct_io,
+            key.read_only
+        ),
+    )?;
+    Ok(())
+}
+
+fn pool_record(cfg: &Config, id: u32) -> PathBuf {
+    cfg.state_dir.join("ublk-pool").join(id.to_string())
 }
 
 pub fn device_path(id: u32) -> PathBuf {

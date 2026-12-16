@@ -116,6 +116,11 @@ load() {
         if [ -n "$built_src" ] && [ "$built_src" = "$loaded_src" ]; then
             return 0
         fi
+        # A force-killed serve leaves host daxfs workspaces mounted and
+        # rmmod cannot succeed while any of them pins the module.  Unmount
+        # the sandbox workspaces this repo owns (only sandbox workspaces live
+        # under sandboxes/*/mnt; a live serve tears its own down in order).
+        unmount_stale_workspaces
         echo "### reloading daxfs ($loaded_src -> $built_src)"
         rmmod daxfs || {
             echo "daxfs is still in use; unmount host daxfs workspaces first" >&2
@@ -123,6 +128,20 @@ load() {
         }
     fi
     insmod "$KO"
+}
+
+# Leftover `sandboxes/*/mnt` daxfs mounts of a crashed serve.  Best-effort:
+# plain umount first, lazy umount if something still holds a reference.
+unmount_stale_workspaces() {
+    command -v findmnt >/dev/null || return 0
+    local target
+    while read -r target; do
+        case "$target" in
+            "$P"/build/state/sandboxes/*/mnt)
+                echo "### unmounting leftover workspace $target"
+                umount "$target" 2>/dev/null || umount -l "$target" ;;
+        esac
+    done < <(findmnt -rn -t daxfs -o TARGET)
 }
 
 # Serialize worktree creation, patch replay and make across concurrent callers.

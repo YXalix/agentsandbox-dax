@@ -94,7 +94,13 @@ impl UblkDaemonServer {
         }
 
         self.stop_all_devices().await;
-        let _ = std::fs::remove_file(&self.socket_path);
+        // Remove the socket only when nobody (e.g. a freshly started daemon)
+        // has bound it in the meantime — an unconditional remove_file could
+        // delete the new daemon's socket, the same race the startup check
+        // above guards against.
+        if UnixStream::connect(&self.socket_path).await.is_err() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
         tracing::info!("ublk daemon stopped");
         Ok(())
     }

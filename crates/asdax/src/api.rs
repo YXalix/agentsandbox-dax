@@ -35,8 +35,29 @@ pub async fn serve(cfg: Config, listen: SocketAddr) -> Result<()> {
     let app = Arc::new(App::new(cfg));
     tokio::spawn(App::reap(app.clone()));
     info!("asdax listening on http://{listen}");
-    axum::serve(listener, router(app)).await?;
+    axum::serve(listener, router(app.clone()))
+        .with_graceful_shutdown(shutdown_signal(app))
+        .await?;
     Ok(())
+}
+
+/// SIGINT/SIGTERM destroy every sandbox in the usual order (workspace umount
+/// before ublk delete) before the process exits, so `kill <serve>` cannot
+/// strand host daxfs mounts, ublk devices and the ublk daemon the way an
+/// abrupt death does.  SIGKILL still falls back to `cleanup_stale` at the
+/// next start.
+async fn shutdown_signal(app: Arc<App>) {
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .expect("install SIGINT handler");
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    tokio::select! {
+        _ = sigint.recv() => {}
+        _ = sigterm.recv() => {}
+    }
+    info!("shutdown signal received; destroying all sandboxes");
+    app.kill_all().await;
+    info!("all sandboxes destroyed");
 }
 
 pub(crate) fn router(app: Arc<App>) -> Router {

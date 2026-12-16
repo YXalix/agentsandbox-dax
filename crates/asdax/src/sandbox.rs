@@ -224,6 +224,19 @@ impl App {
         Ok(())
     }
 
+    /// Destroy every live sandbox; the signal-triggered graceful shutdown
+    /// uses this so an interrupted test cannot leave QEMU, host daxfs
+    /// workspaces or ublk devices behind.
+    pub async fn kill_all(&self) {
+        let ids: Vec<String> = self.sandboxes.lock().await.keys().cloned().collect();
+        for id in ids {
+            info!("sandbox {id} destroyed by service shutdown");
+            if let Err(error) = self.kill(&id).await {
+                error!("killing sandbox {id} during shutdown: {error:#}");
+            }
+        }
+    }
+
     pub async fn set_timeout(&self, id: &str, duration: Duration) -> Result<()> {
         let mut sandboxes = self.sandboxes.lock().await;
         let sandbox = sandboxes
@@ -584,7 +597,7 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
             .flatten()
             .map(|entry| entry.path())
             .collect::<Vec<_>>(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).with_context(|| format!("read {}", root.display())),
     };
     if !entries.is_empty() {
@@ -607,7 +620,34 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
         delete_stale_devices(cfg, &dir).await;
         let _ = std::fs::remove_dir_all(dir);
     }
+    delete_stale_pool_devices(cfg).await;
     Ok(())
+}
+
+/// Delete shared pool loop devices a killed server never released; their ids
+/// sit in `state/ublk-pool/` until the last pool release removes the record.
+async fn delete_stale_pool_devices(cfg: &Config) {
+    let dir = cfg.state_dir.join("ublk-pool");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        info!("deleting stale shared ublk device {id}");
+        // Keep the record when the delete fails so a later cleanup_stale run
+        // retries; the record is the only on-disk trace of this device.
+        if ublk::delete(cfg, id).await.is_ok() {
+            let _ = std::fs::remove_file(entry.path());
+        } else {
+            error!("deleting stale shared ublk device {id}: delete failed; record kept");
+        }
+    }
 }
 
 /// SIGKILL `pid` only if it is still a helper that was started for `dir`.
@@ -650,6 +690,25 @@ mod tests {
         cleanup_stale(&cfg).await.unwrap();
 
         assert!(!stale.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_cleanup_removes_shared_pool_records() {
+        let root = std::env::temp_dir().join(format!("asdax-pool-test-{}", Uuid::new_v4()));
+        let pool = root.join("ublk-pool");
+        std::fs::create_dir_all(&pool).unwrap();
+        // Ids that do not exist in sysfs: delete must short-circuit without
+        // contacting the daemon (whose path here must not run).
+        std::fs::write(pool.join("999999"), "/backing.img direct_io=true read_only=true\n")
+            .unwrap();
+        std::fs::create_dir_all(root.join("templates")).unwrap();
+        let mut cfg = crate::config::test_config(root.to_str().unwrap());
+        cfg.ublk_daemon = root.join("ublk-daemon-must-not-run");
+
+        cleanup_stale(&cfg).await.unwrap();
+
+        assert!(std::fs::read_dir(&pool).unwrap().next().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
