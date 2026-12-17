@@ -4,13 +4,15 @@
 set -euo pipefail
 
 VERSION="${REGCTL_VERSION:-v0.11.5}"
-SHA256="${REGCTL_SHA256:-c4cf231e74cda685f1599f3d866b02b03c572e54b79ec8b062f32070b0ba4587}"
+SHA256_AMD64="${REGCTL_SHA256_AMD64:-c93aa7638749f5aaac1a8e01787321889c78f0101809bb2880343478d0ba0467}"
+SHA256_ARM64="${REGCTL_SHA256_ARM64:-c4cf231e74cda685f1599f3d866b02b03c572e54b79ec8b062f32070b0ba4587}"
 
 case "$(uname -m)" in
-    x86_64) ARCH=amd64 ;;
-    aarch64 | arm64) ARCH=arm64 ;;
+    x86_64) ARCH=amd64; DEFAULT_SHA256="$SHA256_AMD64" ;;
+    aarch64 | arm64) ARCH=arm64; DEFAULT_SHA256="$SHA256_ARM64" ;;
     *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
+SHA256="${REGCTL_SHA256:-$DEFAULT_SHA256}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build/bin/regctl"

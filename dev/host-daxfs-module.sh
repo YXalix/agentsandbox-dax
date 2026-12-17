@@ -18,6 +18,7 @@
 #   0005 widen pcache backing page offset to 32 bits + O_LARGEFILE
 #   0006 mkdaxfs: accept a regular file as the -D/--dax target
 #   0007 mkdaxfs: scale split builds past 4 GiB / 100k inodes
+#   0008 support Linux 6.14 through 7.3 host dcache and VFS APIs
 #
 #   dev/host-daxfs-module.sh build    # sync worktree + make module & tools
 #   dev/host-daxfs-module.sh tools    # sync worktree + make tools only
@@ -89,12 +90,16 @@ build_tools() {
     make -C "$WORK/tools" >/dev/null
 }
 
-build() {
+ensure_kdir() {
     [ -d "$KDIR" ] || {
         echo "host kernel headers missing: $KDIR" >&2
         echo "install headers for $(uname -r) (linux-headers-$(uname -r) / kernel-devel-$(uname -r)) or set KDIR=<kernel-build-dir>" >&2
         exit 1
     }
+}
+
+build() {
+    ensure_kdir
     ensure_worktree
     make -C "$WORK/daxfs" KDIR="$KDIR" >/dev/null
     build_tools
