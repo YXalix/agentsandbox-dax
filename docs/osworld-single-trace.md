@@ -197,11 +197,11 @@ ls /dev/kvm 2>/dev/null && echo KVM || echo TCG   # 决定模板的 --accel
 ## 步骤 1：编译（dax）
 
 ```bash
-make artifacts    # qemu virtiofsd kernel initramfs ublk-daemon regctl erofs daxfs；首次含内核+QEMU 全量编译
+make artifacts    # qemu kernel initramfs ublk-daemon regctl erofs daxfs；首次含内核+QEMU 全量编译
 make release      # target/release/asdax
 ```
 
-预期：`ls target/release/asdax build/bin/{qemu-system-aarch64,virtiofsd,envd,asdax-ublk-daemon,mkfs.erofs,regctl} build/kernel/Image build/initramfs.cpio.gz build/host-daxfs-module/tools/mkdaxfs build/host-daxfs-module/daxfs/daxfs.ko` 全部存在（`daxfs` 目标需要宿主内核头文件 `/lib/modules/$(uname -r)/build`）。
+预期：`ls target/release/asdax build/bin/{qemu-system-aarch64,envd,asdax-ublk-daemon,mkfs.erofs,regctl} build/kernel/Image build/initramfs.cpio.gz build/host-daxfs-module/tools/mkdaxfs build/host-daxfs-module/daxfs/daxfs.ko` 全部存在（`daxfs` 目标需要宿主内核头文件 `/lib/modules/$(uname -r)/build`）。
 
 ## 步骤 2：制作模板（dax）
 
@@ -496,8 +496,8 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
 
 ## B2 编译说明
 
-- `make artifacts` 覆盖 `qemu virtiofsd kernel initramfs ublk-daemon regctl erofs daxfs`
-  八个产物（`daxfs` 为 host `daxfs.ko` + patched `mkdaxfs`，需宿主内核头文件），
+- `make artifacts` 覆盖 `qemu kernel initramfs ublk-daemon regctl erofs daxfs`
+  七个目标（`daxfs` 为 host `daxfs.ko` + patched `mkdaxfs`，需宿主内核头文件），
   `make release` 出 `target/release/asdax`；首次构建含内核 + QEMU 全量编译。
 - 快速自检：`make check-workspace && make test-workspace`。
 - `dev/mk-testroot.sh` 的 BusyBox 根只在做最小冒烟时才需要，OSWorld 流程用不到。
@@ -690,11 +690,11 @@ asdax 侧的并发约束：
   的两次 `Cached` 读数）。
 - **定量内存读数前先压噪声**：`MemFree` 净值会被回写/回收抵消，读数前在 guest 内
   `sync; echo 3 > /proc/sys/vm/drop_caches`，定量结论改用 dmesg 计数。
-- **vmemmap 物化计数**（内核 `patches/kernel/0003–0006`，pmem 共享 vmemmap）：
+- **vmemmap 物化计数**（内核 `patches/kernel/0002–0005`，pmem 共享 vmemmap）：
   `dmesg | grep -c materialized`——共享模式下 DAX 缺页按 256 KiB/次物化私有
   struct page 元数据；「缺页字节数 ÷ 256 KiB」应与计数一致，经典内核恒为 0。
-- 对照基线的 A/B 生成用 `dev/kernel-ab.sh 0006`（基线 Image 存
-  `build/ab/0006-*/Image`，跑完自动还原规范内核）；TCG 即可做功能级 A/B，数字上
+- 对照基线的 A/B 生成用 `dev/kernel-ab.sh 0005`（基线 Image 存
+  `build/ab/0005-*/Image`，跑完自动还原规范内核）；TCG 即可做功能级 A/B，数字上
   KVM 机器复测。
 
 ## B8 常见坑
@@ -706,7 +706,7 @@ asdax 侧的并发约束：
 | 基线 bench 跑到了 pmem 模板（或反之） | `bench` 没有 `--template`，绑定全靠 `--image-map`；基线组必须用换成 `osworld-ublk` 的 image-map 副本，输出目录分开 |
 | 两组对比数字不可比 | 模板资源参数（`--accel/--memory/--smp/--disk`）与 runner flags（`--skip-delays`、`--drop-caches-every`）逐字一致；宿主侧先 fadvise 驱逐 lower 文件；步耗时结论只能在 KVM 上出 |
 | bench 中途失败留下残留沙箱 | `asdax sandbox list` 逐个 `delete`；模板被占用时 `template delete` 会拒绝，先清沙箱 |
-| 创建沙箱超 180 s 报错 | 服务端有硬超时并清理资源；`RUST_LOG=debug asdax serve` 看卡在 devices/virtiofsd/QMP/snapshot/envd 哪一段 |
+| 创建沙箱超 180 s 报错 | 服务端有硬超时并清理资源；`RUST_LOG=debug asdax serve` 看卡在 devices/QMP/snapshot/envd 哪一段 |
 | `bench` 报模板不存在 | `--image-map` 绑定的模板名必须恰好是 `osworld`；单条 `run` 不受限 |
 | runner 报本机架构无轨迹池 | 池按 `platform.machine()` 选，`replays-arm` 需 aarch64 宿主机 |
 | 换了内核/QEMU 后沙箱起不来或行为怪 | 快照绑定内核与 QEMU 参数，模板 `--force` 重建；TCG/KVM 快照互不通用 |

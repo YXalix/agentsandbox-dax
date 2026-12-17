@@ -3,7 +3,7 @@
 # daxfs region, in the writable EMPTY mode (super + overlay, no base image):
 #
 #   - guest: virtio-pmem exposes the region as guest memory; the in-tree
-#     DAXFS (patches/kernel/0007) mounts it by guest-physical address.
+#     DAXFS (patches/kernel/0006) mounts it by guest-physical address.
 #   - host:  dev/host-daxfs-module.sh builds the out-of-tree module with the
 #     path= mount source (patches/host-daxfs/0001), which vmaps the same
 #     backing file's page-cache pages, so the host kernel aliases the very
@@ -127,7 +127,7 @@ echo "### MOUNT_OK $(grep ' /mnt/lower ' /proc/mounts | cut -d' ' -f1,3)"
 echo "### mode $(grep ' /mnt/lower ' /proc/mounts | cut -d' ' -f6)"
 
 # No remount tricks here on purpose: cross-side visibility must come from
-# daxfs_d_revalidate (patches/kernel/0008) revalidating the private dcache
+# daxfs_d_revalidate (patches/kernel/0007) revalidating the private dcache
 # against the shared overlay on every hit.  This waitf is the regression.
 cd /mnt/lower
 

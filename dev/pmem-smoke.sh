@@ -8,7 +8,7 @@
 # Requires the host compiler (for the mmap-fault helper) and the repo's
 # QEMU build; the guest arch/accel follow dev/guest-boot.sh (KVM on x86_64
 # hosts, TCG on aarch64).  Compare against a kernel built without
-# patches/kernel/0006 to see the classic-vmemmap baseline.
+# patches/kernel/0005 to see the classic-vmemmap baseline.
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$P/build/kernel/Image}"

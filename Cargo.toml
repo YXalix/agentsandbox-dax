@@ -4,7 +4,6 @@ members = [
     "crates/asdax-ublk",
     "crates/storage-util",
     "crates/uvm-ublk",
-    "crates/virtiofsd",
 ]
 default-members = ["crates/asdax"]
 resolver = "3"

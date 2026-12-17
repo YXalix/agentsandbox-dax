@@ -2,7 +2,7 @@
 name = "agentsandbox-dax"
 version = "0.1.0"
 edition = "2024"
-description = "Minimal QEMU + virtiofs DAX sandbox service speaking the E2B API"
+description = "Minimal QEMU sandbox service speaking the E2B API"
 publish = false
 
 [[bin]]

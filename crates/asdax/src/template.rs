@@ -4,7 +4,7 @@
 //!   `meta.json`         what the sandbox VMs need to look like the template VM
 //!   `snapshot.vmstate`  guest state with PID 1 waiting on the gate
 //!   `rootfs/`           unpacked image tree (when built with `--image`)
-//!   `rootfs.ext4`       shared ext4 lower of ublk and virtiofs templates
+//!   `rootfs.ext4`       shared ext4 lower of ublk templates
 //!   `rootfs.erofs`      shared EROFS lower, selected with `--lower erofs`
 //!   `region.raw`        daxfs templates: metadata+overlay+pcache pmem region
 //!   `backing.img`       daxfs templates: shared read-only file-data backing
@@ -45,8 +45,6 @@ pub(crate) const PMEM_ALIGN: u64 = 128 << 20;
 pub struct TemplateMeta {
     pub name: String,
     pub mode: Mode,
-    /// DAX window size in bytes; zero unless the mode is dax.
-    pub window: u64,
     pub memory_mib: u32,
     pub smp: u32,
     pub accel: Accel,
@@ -128,9 +126,9 @@ impl ImageSettings {
     }
 }
 
-/// Format of the template's read-only lower: `ext4` is what the DAX writable
-/// mappings rely on, `erofs` is the smaller read-only image (the guest mounts
-/// either read-only below its overlayfs).
+/// Format of the template's read-only lower: `ext4` is the single-layer ublk
+/// rootfs, `erofs` is the smaller read-only image the pmem mode maps as its
+/// virtio-pmem device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum LowerFs {
     #[default]
@@ -207,12 +205,8 @@ pub struct BuildArgs {
     #[arg(long, value_enum, default_value_t = LowerFs::Ext4)]
     pub lower: LowerFs,
 
-    #[arg(long, value_enum, default_value_t = Mode::Dax)]
+    #[arg(long, value_enum, default_value_t = Mode::Pmem)]
     pub mode: Mode,
-
-    /// DAX window size, a multiple of 2M (dax mode only)
-    #[arg(long, default_value = "2G", value_parser = parse_size)]
-    pub window: u64,
 
     /// Guest memory, a whole number of MiB
     #[arg(long, default_value = "1G", value_parser = parse_size)]
@@ -265,10 +259,6 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
         "--memory must be a whole number of MiB, at least 64M"
     );
     anyhow::ensure!(
-        args.mode != Mode::Dax || args.window.is_multiple_of(2 * MIB),
-        "--window must be a multiple of 2M"
-    );
-    anyhow::ensure!(
         args.mode != Mode::Pmem || args.lower == LowerFs::Erofs,
         "pmem requires --lower erofs: the image itself becomes the pmem device"
     );
@@ -287,10 +277,6 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     if args.accel == Accel::Kvm {
         anyhow::ensure!(Path::new("/dev/kvm").exists(), "--accel kvm needs /dev/kvm");
     }
-    anyhow::ensure!(
-        args.mode != Mode::Nodax || args.accel != Accel::Tcg,
-        "nodax is not supported with TCG; use --accel kvm for nodax"
-    );
     // x86_64 guests are KVM-only: the x86 kernel/QEMU pair is built for KVM
     // hardware, and TCG would only make sense for the aarch64 cross builds.
     anyhow::ensure!(
@@ -311,11 +297,6 @@ fn template_meta(
     Ok(TemplateMeta {
         name: args.name.clone(),
         mode: args.mode,
-        window: if args.mode == Mode::Dax {
-            args.window
-        } else {
-            0
-        },
         memory_mib: u32::try_from(args.memory >> 20)?,
         smp: args.smp,
         accel: args.accel,
@@ -377,7 +358,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
             0,
             format!("{}{}", Mode::Pmem.name(), LowerFs::Erofs.cache_suffix()),
         ),
-        _ => (
+        Mode::Pmem => (
             0,
             format!("{}{}", args.mode.name(), args.lower.cache_suffix()),
         ),
@@ -462,7 +443,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                 }
                 let mnt = scratch.join("lower");
                 std::fs::create_dir_all(&mnt)?;
-                mount_lower(erofs, &mnt, LowerFs::Erofs).await?;
+                mount_lower(erofs, &mnt).await?;
                 let result =
                     format_daxfs_split(cfg, &mnt, &backing, target, args.backing_pmem).await;
                 let unmounted = overlay::umount(&mnt);
@@ -487,13 +468,6 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     } else {
         0
     };
-    // A pmem lower or daxfs region is never mounted on the host: QEMU maps
-    // the image file itself, and the cached OCI lower stays a plain file.
-    if !args.mode.uses_ublk() && args.mode != Mode::Pmem && args.mode != Mode::Daxfs {
-        let lower = dir.join("lower");
-        std::fs::create_dir_all(&lower)?;
-        mount_lower(&backing, &lower, args.lower).await?;
-    }
     info!(
         "rootfs ready in {:.1}s ({} mode, {} lower)",
         started.elapsed().as_secs_f64(),
@@ -562,16 +536,6 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                     backing: path,
                 }
             }
-            _ => {
-                let empty = scratch.join("empty");
-                std::fs::create_dir_all(&empty)?;
-                let (upper, device) = ublk::create_upper(cfg, &scratch, meta.disk).await?;
-                devices.push(device);
-                Root::VirtioFs {
-                    shared: empty,
-                    upper,
-                }
-            }
         };
         let mut vm = Vm::start(
             cfg,
@@ -624,22 +588,16 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     Ok(())
 }
 
-async fn mount_lower(image: &Path, lower: &Path, filesystem: LowerFs) -> Result<()> {
-    let options = match filesystem {
-        // Writable, so DAX `setupmapping` can always open its files O_RDWR and
-        // QEMU keeps a writable shared memslot.
-        LowerFs::Ext4 => "loop,rw,noatime",
-        // EROFS DAX mappings are read-only, which the QEMU dcache-clean patch
-        // covers under KVM.
-        LowerFs::Erofs => "loop,ro",
-    };
+/// Read-only loop mount of the uncompressed EROFS lower a daxfs `--image`
+/// build feeds to mkdaxfs; the image itself is never mounted for pmem.
+async fn mount_lower(image: &Path, lower: &Path) -> Result<()> {
     util::run(
         Path::new("mount"),
         &[
             OsStr::new("-t"),
-            OsStr::new(filesystem.name()),
+            OsStr::new("erofs"),
             OsStr::new("-o"),
-            OsStr::new(options),
+            OsStr::new("loop,ro"),
             image.as_os_str(),
             lower.as_os_str(),
         ],
@@ -771,10 +729,9 @@ pub fn list(cfg: &Config) -> Result<()> {
             }
         };
         println!(
-            "{:<24} {:<6} window {:>5} MiB  mem {:>5} MiB  smp {}  {:<3}  snapshot {:>6} MiB",
+            "{:<24} {:<6} mem {:>5} MiB  smp {}  {:<3}  snapshot {:>6} MiB",
             name,
             meta.mode.name(),
-            meta.window >> 20,
             meta.memory_mib,
             meta.smp,
             meta.accel.name(),
@@ -898,7 +855,7 @@ fn users_with_devices(
         .collect();
     // A pmem sandbox's QEMU names the shared image as the mem-path of its
     // pmem backend. Ublk sandboxes are found through the pool's device paths;
-    // dax/nodax sandboxes only see the mounted lower.  A daxfs template with
+    // daxfs sandboxes only see their region copy.  A daxfs template with
     // --backing-pmem has its backing image mapped by every sandbox QEMU.
     if meta.mode == Mode::Pmem {
         devices.push(meta.backing.clone());
@@ -937,14 +894,13 @@ fn program(cmdline: &[u8]) -> String {
 }
 
 /// Whether the process in `/proc/<pid>` names the template on its command
-/// line: a sandbox's QEMU opens the devices a ublk template shares, while its
-/// virtiofsd serves the ext4 lower and the central ublk daemon reads
-/// `memory.raw`, both from the template directory.
+/// line: a sandbox's QEMU opens the devices a ublk template shares, while the
+/// central ublk daemon reads `memory.raw` from the template directory.
 fn uses(cmdline: &[u8], proc: &Path, dir: &Path, devices: &[PathBuf]) -> bool {
     let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
     args.iter().enumerate().any(|(i, arg)| {
         devices.iter().any(|device| opens(arg, device))
-            || matches!(*arg, b"--shared-dir" | b"--origin")
+            || *arg == b"--origin"
                 && args[i + 1..]
                     .first()
                     .and_then(|path| argument(proc, path))
@@ -1028,7 +984,6 @@ mod tests {
             customize: None,
             lower: LowerFs::Ext4,
             mode: Mode::Daxfs,
-            window: 2 << 20,
             memory: 4 << 30,
             smp: 2,
             // x86_64 guests are KVM-only, so the accel must follow the host.
@@ -1060,7 +1015,6 @@ mod tests {
             customize: None,
             lower: LowerFs::Ext4,
             mode: Mode::Ublk,
-            window: 2 << 20,
             memory: 1 << 30,
             smp: 2,
             accel: Accel::Tcg,
@@ -1134,8 +1088,7 @@ mod tests {
     fn meta() -> TemplateMeta {
         TemplateMeta {
             name: "base".into(),
-            mode: Mode::Dax,
-            window: 2 << 30,
+            mode: Mode::Pmem,
             memory_mib: 1024,
             smp: 2,
             accel: Accel::Tcg,
@@ -1195,7 +1148,7 @@ mod tests {
     #[test]
     fn matches_template_users_on_their_command_lines() {
         let root = temp_root("users").canonicalize().unwrap();
-        for name in ["base/lower", "base-v1/lower"] {
+        for name in ["base", "base-v1"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
         std::fs::write(root.join("base").join(MEMORY), b"").unwrap();
@@ -1204,13 +1157,7 @@ mod tests {
         let here = Path::new("/proc/self");
         let no_devices = [];
 
-        // The virtiofsd serving the lower and the ublk daemon reading the memory.
-        assert!(uses(
-            &cmdline(&["virtiofsd", "--shared-dir", &path(&dir.join("lower"))]),
-            here,
-            &dir,
-            &no_devices
-        ));
+        // The ublk daemon reading the template's memory.
         assert!(uses(
             &cmdline(&["asdax-ublk-daemon", "--origin", &path(&dir.join(MEMORY))]),
             here,
@@ -1220,9 +1167,9 @@ mod tests {
         // Another template whose name extends this one's, and another flag.
         assert!(!uses(
             &cmdline(&[
-                "virtiofsd",
-                "--shared-dir",
-                &path(&root.join("base-v1/lower"))
+                "asdax-ublk-daemon",
+                "--origin",
+                &path(&root.join("base-v1").join(MEMORY))
             ]),
             here,
             &dir,
@@ -1273,12 +1220,14 @@ mod tests {
     #[test]
     fn finds_the_processes_of_a_template() {
         let root = temp_root("proc");
-        std::fs::create_dir_all(root.join("base/lower")).unwrap();
-        std::fs::create_dir_all(root.join("other/lower")).unwrap();
+        std::fs::create_dir_all(root.join("base")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("base").join(MEMORY), b"").unwrap();
+        std::fs::write(root.join("other").join(MEMORY), b"").unwrap();
         let dir = root.join("base");
 
-        let user = Running::spawn("--shared-dir", dir.join("lower"));
-        let _other = Running::spawn("--shared-dir", root.join("other/lower"));
+        let user = Running::spawn("--origin", dir.join(MEMORY));
+        let _other = Running::spawn("--origin", root.join("other").join(MEMORY));
         assert_eq!(users(&dir, &meta()), vec![(user.0.id(), "sh".into())]);
 
         drop((user, _other));
@@ -1290,10 +1239,11 @@ mod tests {
         let root = temp_root("delete");
         let cfg = crate::config::test_config(root.to_str().unwrap());
         let dir = cfg.template("base");
-        std::fs::create_dir_all(dir.join("lower")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MEMORY), b"").unwrap();
         std::fs::write(dir.join(META), serde_json::to_vec(&meta()).unwrap()).unwrap();
 
-        let user = Running::spawn("--shared-dir", dir.join("lower"));
+        let user = Running::spawn("--origin", dir.join(MEMORY));
         let error = remove(&cfg, "base").await.unwrap_err().to_string();
         assert_eq!(
             error,

@@ -4,7 +4,7 @@
 #   pmem0 -> region.raw  (super + base metadata + overlay + pcache, rw, per-VM)
 #   pmem1 -> backing.img (flat base file data, ro, shared with the host)
 #
-# The guest mounts with phys=<pmem0>,backing_phys=<pmem1> (patches/kernel/0009)
+# The guest mounts with phys=<pmem0>,backing_phys=<pmem1> (patches/kernel/0008)
 # and the host mounts path=region.raw,backing=backing.img.  Every base-file
 # read on a pcache miss memcpy()s straight out of the second pmem mapping, so
 # guest page cache (Cached / nr_file_pages) stays flat even after reading tens

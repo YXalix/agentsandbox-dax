@@ -1,14 +1,13 @@
 #!/bin/bash
-# Run the DAX smoke test under KVM on a host without /dev/kvm.  An outer VM
+# Run a KVM-accelerated guest boot on a host without /dev/kvm.  An outer VM
 # boots with TCG and virtualization=on, which gives it its own /dev/kvm, and
 # the guest is started inside it with --accel kvm.  The outer VM runs the
 # host's kernel (KVM must be built in) and chroots into read-only 9p exports of
 # the host's /usr and /etc and of this checkout.
-#   dev/nested-kvm.sh [dax|nodax] [window size, default 2G]
-# TEST_CMD replaces the smoke test with a shell command.
+#   dev/nested-kvm.sh
+# TEST_CMD replaces the smoke test with a shell command; IMG overrides the
+# inner guest kernel (must match the outer VM's arch, aarch64).
 set -euo pipefail
-MODE="${1:-dax}"
-WINDOW="${2:-2G}"
 P="$(cd "$(dirname "$0")/.." && pwd)"
 W="$P/build/nested"
 RELEASE="${RELEASE:-$(uname -r)}"
@@ -34,21 +33,39 @@ mapfile -t MODULES < <(
 )
 cp --parents "${MODULES[@]}" "$R"
 
+# The inner guest boot smoke: a tiny aarch64 initramfs built up front (the
+# outer VM runs a foreign-arch kernel, so anything it executes must match it),
+# placed on the writable state disk for the inner dev/guest-boot.sh run.  No
+# applet symlinks: init calls /bin/busybox by absolute path only.
+B="$W/inner-initfs"; rm -rf "$B"
+mkdir -p "$B/bin" "$B/dev"
+cp "$P/build/dl/busybox/busybox-arm64" "$B/bin/busybox"
+mknod -m 600 "$B/dev/console" c 5 1
+cat >"$B/init" <<'EOF'
+#!/bin/sh
+/bin/busybox echo "NESTED-KVM-BOOT-OK"
+/bin/busybox poweroff -f
+EOF
+chmod 755 "$B/init"
+(cd "$B" && find . | cpio -o -H newc --quiet | gzip -1) >"$W/inner-initramfs.cpio.gz"
+cp "$W/inner-initramfs.cpio.gz" "$R/boot-inner.cpio.gz"
+
 cat >"$R/nested-test.sh" <<EOF
 #!/bin/bash
 # Runs inside the outer VM's chroot.
 set -u
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
-export ACCEL=kvm SMOKE_DIR=/mnt/state TIMEOUT=$TIMEOUT
-export VFSD=$P/build/bin/virtiofsd
+export ACCEL=kvm TIMEOUT=$TIMEOUT
 cd $P
 if [ -n $(printf '%q' "${TEST_CMD:-}") ]; then
     bash -c $(printf '%q' "${TEST_CMD:-}")
 else
-dev/dax-smoke.sh $MODE $WINDOW; rc=\$?
-smoke=\$(ls -dt /mnt/state/smoke.* | head -1)
-echo "NESTED: guest console tail from \$smoke"
-tail -n 120 "\$smoke/console.log"
+rm -rf /mnt/state/kvm-boot; mkdir -p /mnt/state/kvm-boot
+IMG="\${IMG:-$P/build/kernel/Image}"
+dev/guest-boot.sh /mnt/state/kvm-boot "\$IMG" /mnt/state/boot-inner.cpio.gz \\
+    "console=ttyAMA0 reboot=k panic=-1" "$TIMEOUT" "NESTED-KVM-BOOT-OK"; rc=\$?
+echo "NESTED: guest console tail from /mnt/state/kvm-boot"
+tail -n 40 /mnt/state/kvm-boot/console.log
 exit \$rc
 fi
 EOF
@@ -76,7 +93,7 @@ for d in usr etc proc sys dev run tmp var/tmp var/lib var/log root home opt medi
     root/github/agentsandbox-dax mnt/state; do
     mkdir -p "\$R/\$d"
 done
-# virtiofsd changes the propagation of "/", so the chroot root must be a mount.
+# The chroot root must be a mount (bind over "/" changes its propagation).
 mount --bind "\$R" "\$R"
 mount --bind /mnt/state "\$R/mnt/state"
 mount --bind /mnt/sysusr "\$R/usr"; mount -o remount,ro,bind "\$R/usr"
@@ -92,6 +109,7 @@ mount --bind /dev/shm "\$R/dev/shm"
 mount -t proc proc "\$R/proc"
 mount --bind /sys "\$R/sys"
 cp /nested-test.sh "\$R/nested-test.sh"
+cp /boot-inner.cpio.gz /mnt/state/boot-inner.cpio.gz
 echo "NESTED: /dev/kvm: \$(ls -l /dev/kvm 2>&1)"
 chroot "\$R" /bin/bash /nested-test.sh
 echo "NESTED: test exit=\$?"

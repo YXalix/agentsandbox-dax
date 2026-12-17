@@ -11,7 +11,7 @@ export CARGO_BUILD_JOBS = $(JOBS)
 export JOBS
 
 .PHONY: check check-workspace test test-workspace fmt fmt-check build release
-.PHONY: virtiofsd qemu kernel busybox initramfs ublk-daemon regctl erofs daxfs artifacts pmem-smoke
+.PHONY: qemu kernel busybox initramfs ublk-daemon regctl erofs daxfs artifacts pmem-smoke
 
 check:
 	cd "$(ROOT)" && $(CARGO) check --locked
@@ -37,9 +37,6 @@ build:
 release:
 	cd "$(ROOT)" && $(CARGO) build --release --locked -p agentsandbox-dax -p asdax-ublk
 	cd "$(ROOT)" && mkdir -p build/bin && cp target/release/asdax-ublk-daemon build/bin/asdax-ublk-daemon
-
-virtiofsd:
-	cd "$(ROOT)" && scripts/build-virtiofsd.sh
 
 qemu:
 	cd "$(ROOT)" && scripts/build-qemu.sh
@@ -69,10 +66,10 @@ ublk-daemon:
 regctl:
 	cd "$(ROOT)" && scripts/fetch-regctl.sh
 
-artifacts: qemu virtiofsd kernel initramfs ublk-daemon regctl erofs daxfs
+artifacts: qemu kernel initramfs ublk-daemon regctl erofs daxfs
 
 # A/B-verify the FS-DAX shared vmemmap patches: run against the canonical
-# Image here, and against the baseline from `dev/kernel-ab.sh 0006` to
+# Image here, and against the baseline from `dev/kernel-ab.sh 0005` to
 # compare.  See dev/pmem-smoke.sh for what it measures.
 pmem-smoke:
 	cd "$(ROOT)" && ./dev/pmem-smoke.sh

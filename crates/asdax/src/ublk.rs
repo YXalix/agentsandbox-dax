@@ -409,10 +409,6 @@ pub async fn create_region_cow(cfg: &Config, dir: &Path, origin: &Path) -> Resul
     add_cow_with_id(cfg, dir, origin, &cow, "region-ublk.id").await
 }
 
-pub async fn add_cow(cfg: &Config, dir: &Path, origin: &Path, cow: &Path) -> Result<Device> {
-    add_cow_with_id(cfg, dir, origin, cow, "memory-ublk.id").await
-}
-
 async fn add_cow_with_id(
     cfg: &Config,
     dir: &Path,

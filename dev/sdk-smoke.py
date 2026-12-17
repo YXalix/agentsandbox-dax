@@ -37,16 +37,14 @@ def assert_no_residue():
             cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ")
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
-        if str(state).encode() in cmdline and (
-            b"qemu-system-aarch64" in cmdline or b"virtiofsd" in cmdline
-        ):
+        if str(state).encode() in cmdline and b"qemu-system" in cmdline:
             processes.append((entry.name, cmdline.decode(errors="replace")))
     assert not processes, f"sandbox processes left: {processes}"
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("template", nargs="?", default="test-dax")
+    parser.add_argument("template", nargs="?", default="test-pmem")
     args = parser.parse_args()
     token = uuid.uuid4().hex
     sandboxes = []

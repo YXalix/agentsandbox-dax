@@ -17,7 +17,7 @@ never saw the corruption.
 The device keeps no state beyond the generic virtio one, so a vmsd with
 just VMSTATE_VIRTIO_DEVICE (same shape as virtio-rng) is enough.
 
-Written against QEMU v11.1.4 (with 0003's aarch64 virtio-pmem support).
+Written against QEMU v11.1.4 (with 0001's aarch64 virtio-pmem support).
 ---
  hw/virtio/virtio-pmem.c | 16 ++++++++++++++++
  1 file changed, 16 insertions(+)

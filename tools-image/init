@@ -2,12 +2,13 @@
 # asdax guest init (PID 1), runs from the initramfs.
 #
 # Adapted from AgentENV tools-image/init. Three differences:
-#   - virtiofs and pmem roots are guest overlayfs over a read-only ext4 or
-#     EROFS lower and an ext4 upper; the ublk root is single-layer, one
-#     writable COW block device mounted directly (AgentENV-style);
+#   - the pmem root is a guest overlayfs over a read-only EROFS lower in the
+#     shared virtio-pmem device and an ext4 upper; the ublk root is
+#     single-layer, one writable COW block device mounted directly
+#     (AgentENV-style);
 #   - in a template VM, PID 1 stops before touching the root filesystem and
 #     waits for one line on the second serial port.  The snapshot is taken
-#     there, so it holds no FUSE connection and no DAX mapping.
+#     there, so it holds no rootfs mount and no DAX mapping.
 #
 # No "set -e". PID 1 should fail into a shell instead of exiting and
 # panicking the guest on recoverable bootstrap errors.
@@ -15,8 +16,7 @@
 # Kernel command line:
 #   aenv_gate=1             wait on the second serial port (/agentenv/gate-tty,
 #                           ttyS1 on pc / ttyAMA1 on arm virt) before mounting
-#   aenv_root=virtiofs|ublk|pmem|daxfs  (default virtiofs)
-#   aenv_dax=0              mount virtiofs without DAX (default: dax=always)
+#   aenv_root=ublk|pmem|daxfs           (default pmem)
 #   aenv_lower=erofs        filesystem type of the ublk lower (default ext4)
 #   aenv_upper=pmem         pmem mode only: the upper is the second virtio-pmem
 #                           device (/dev/pmem1), mounted with `dax=always`
@@ -38,16 +38,16 @@ if $BB mount -n -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null; then
     done
 fi
 
-ROOT=virtiofs
-DAX=1
+ROOT=pmem
 GATE=0
 LOWER_FS=ext4
 UPPER=ublk
+UPPER_OPTS=rw
+UPPER_DEV=/dev/vda
 DAXFS_BACKING=blk
 for arg in $($BB cat /proc/cmdline); do
     case "$arg" in
         aenv_root=*) ROOT="${arg#aenv_root=}" ;;
-        aenv_dax=*) DAX="${arg#aenv_dax=}" ;;
         aenv_gate=*) GATE="${arg#aenv_gate=}" ;;
         aenv_lower=*) LOWER_FS="${arg#aenv_lower=}" ;;
         aenv_upper=*) UPPER="${arg#aenv_upper=}" ;;
@@ -66,7 +66,7 @@ if [ "$GATE" = 1 ]; then
 fi
 
 case "$ROOT" in
-    virtiofs|ublk|pmem|daxfs)
+    ublk|pmem|daxfs)
         $BB mkdir -p /mnt/lower /mnt/upper /mnt/user
         if [ "$ROOT" = daxfs ]; then
             # The daxfs split root: metadata, overlay and pcache live in the
@@ -92,15 +92,6 @@ case "$ROOT" in
             else
                 $BB mount -n -t daxfs -o "phys=$BASE,size=$RSIZE,backing=/dev/vda" none /mnt/user \
                     || die "mount daxfs root"
-            fi
-        elif [ "$ROOT" = virtiofs ]; then
-            UPPER_DEV=/dev/vda
-            if [ "$DAX" = 1 ]; then
-                $BB mount -n -t virtiofs -o ro,dax=always rootfs /mnt/lower \
-                    || die "mount virtiofs lower with dax"
-            else
-                $BB mount -n -t virtiofs -o ro rootfs /mnt/lower \
-                    || die "mount virtiofs lower"
             fi
         elif [ "$ROOT" = pmem ]; then
             # The lower lives in the virtio-pmem device: reads go through

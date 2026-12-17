@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build a baseline kernel with one patch dropped, then restore the full set.
 #
-#   dev/kernel-ab.sh <patch name or number prefix, e.g. 0006> [--keep-baseline]
+#   dev/kernel-ab.sh <patch name or number prefix, e.g. 0005> [--keep-baseline]
 #
 # The baseline Image lands in build/ab/<slug>/Image.  Without
 # --keep-baseline the canonical (full patch set) kernel is rebuilt
@@ -12,7 +12,7 @@
 # patch's changes are really gone (including any files it added).
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
-DROP="${1:?usage: dev/kernel-ab.sh <patch, e.g. 0006> [--keep-baseline]}"
+DROP="${1:?usage: dev/kernel-ab.sh <patch, e.g. 0005> [--keep-baseline]}"
 KEEP="${2:-}"
 
 MATCH="$(compgen -G "$P/patches/kernel/${DROP}*.patch" | head -1 || true)"

@@ -1,4 +1,4 @@
-//! QEMU and virtiofsd command lines and process life cycle.
+//! QEMU command lines and process life cycle.
 
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
@@ -26,10 +26,6 @@ pub const ENVD_PORT: u16 = 49983;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// virtiofs with the DAX window: file pages are mapped from the host page cache.
-    Dax,
-    /// virtiofs without DAX: the guest keeps its own page cache.
-    Nodax,
     /// Single-layer rootfs: one per-sandbox COW ublk device, mounted
     /// read-write directly; no upper disk, no overlayfs.
     Ublk,
@@ -55,18 +51,8 @@ pub enum Accel {
 }
 
 impl Mode {
-    pub fn uses_ublk(self) -> bool {
-        matches!(self, Self::Ublk)
-    }
-
-    pub fn uses_private_memory(self) -> bool {
-        matches!(self, Self::Ublk | Self::Pmem | Self::Daxfs)
-    }
-
     pub fn name(self) -> &'static str {
         match self {
-            Self::Dax => "dax",
-            Self::Nodax => "nodax",
             Self::Ublk => "ublk",
             Self::Pmem => "pmem",
             Self::Daxfs => "daxfs",
@@ -148,8 +134,6 @@ impl GuestArch {
 
 #[derive(Clone, Debug)]
 pub enum Root {
-    /// Read-only ext4 share and a writable upper on /dev/vda.
-    VirtioFs { shared: PathBuf, upper: PathBuf },
     /// Writable ext4 on /dev/vda, a per-sandbox COW ublk device the guest
     /// mounts as its whole root filesystem.
     Ublk { device: PathBuf },
@@ -196,13 +180,14 @@ fn qemu_args(
     memory: &Path,
     incoming: bool,
 ) -> Vec<String> {
-    let private_memory = incoming && meta.mode.uses_private_memory();
-    let mut args = base_args(meta, memory, private_memory);
+    // Sandbox VMs map the template RAM through a private buffered loop, while
+    // the template VM keeps its shared writable memory file.
+    let mut args = base_args(meta, memory, incoming);
     let mut append = format!(
         "console={} reboot=k panic=-1 aenv_gate=1 ip=dhcp",
         meta.arch.console()
     );
-    extend_root_args(&mut args, &mut append, meta, paths.runtime_dir, root);
+    extend_root_args(&mut args, &mut append, meta, root);
     extend_common_args(
         &mut args,
         cfg,
@@ -272,44 +257,10 @@ fn base_args(meta: &TemplateMeta, memory: &Path, private_memory: bool) -> Vec<St
     ]
 }
 
-fn extend_root_args(
-    args: &mut Vec<String>,
-    append: &mut String,
-    meta: &TemplateMeta,
-    runtime_dir: &Path,
-    root: &Root,
-) {
+fn extend_root_args(args: &mut Vec<String>, append: &mut String, meta: &TemplateMeta, root: &Root) {
     let [net_slot, root_slot, upper_slot, backing_slot] = meta.arch.pci_slots();
     let _ = net_slot; // the net device is added by extend_common_args
     match root {
-        Root::VirtioFs { upper, .. } => {
-            append.push_str(" aenv_root=virtiofs");
-            if meta.mode == Mode::Nodax {
-                append.push_str(" aenv_dax=0");
-            }
-            args.extend([
-                "-chardev".into(),
-                format!(
-                    "socket,id=char0,path={}",
-                    runtime_dir.join("vfsd.sock").display()
-                ),
-                "-device".into(),
-                match meta.mode {
-                    Mode::Dax => format!(
-                        "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr={root_slot},cache-size={}",
-                        meta.window
-                    ),
-                    _ => format!("vhost-user-fs-pci,chardev=char0,tag=rootfs,addr={root_slot}"),
-                },
-                "-drive".into(),
-                format!(
-                    "file={},if=none,id=upper,format=raw,cache=none",
-                    upper.display()
-                ),
-                "-device".into(),
-                format!("virtio-blk-pci,drive=upper,addr={upper_slot}"),
-            ]);
-        }
         Root::Ublk { device } => {
             append.push_str(" aenv_root=ublk");
             args.extend([
@@ -502,10 +453,9 @@ pub fn remove_stale_runtime_dir(cfg: &Config, state_dir: &Path) {
     }
 }
 
-/// A running VM together with its virtiofsd, if any.
+/// A running VM.
 pub struct Vm {
     pub qemu: Child,
-    pub virtiofsd: Option<Child>,
     devices: Vec<ublk::Device>,
     shared_devices: Vec<ublk::SharedDevice>,
     runtime_dir: RuntimeDir,
@@ -531,31 +481,6 @@ impl Vm {
         std::fs::create_dir_all(dir)?;
         let runtime_dir = RuntimeDir::create(cfg, dir)?;
 
-        let vfsd_sock = runtime_dir.join("vfsd.sock");
-        let mut virtiofsd = None;
-        if let Root::VirtioFs { shared, .. } = root {
-            let _ = std::fs::remove_file(&vfsd_sock);
-            let mut command = Command::new(&cfg.virtiofsd);
-            command
-                .args(["--socket-path"])
-                .arg(&vfsd_sock)
-                .arg("--shared-dir")
-                .arg(shared);
-            if meta.mode == Mode::Dax {
-                command
-                    .arg("--dax-window-size")
-                    .arg(meta.window.to_string());
-            }
-            let mut child = util::spawn(command, &dir.join("vfsd.log"))?;
-            if let Err(error) = util::wait_file(&vfsd_sock, &mut child, "virtiofsd socket").await {
-                let _ = child.kill().await;
-                remove_devices(cfg, devices, shared_devices).await;
-                return Err(error);
-            }
-            tracing::debug!("virtiofsd socket ready at {}", vfsd_sock.display());
-            virtiofsd = Some(child);
-        }
-
         let mut command = Command::new(&cfg.qemu);
         command.args(qemu_args(
             cfg,
@@ -572,9 +497,6 @@ impl Vm {
         let mut qemu = match util::spawn(command, &dir.join("qemu.log")) {
             Ok(qemu) => qemu,
             Err(error) => {
-                if let Some(virtiofsd) = virtiofsd.as_mut() {
-                    let _ = virtiofsd.kill().await;
-                }
                 remove_devices(cfg, devices, shared_devices).await;
                 return Err(error);
             }
@@ -589,9 +511,6 @@ impl Vm {
             Ok(qmp) => qmp,
             Err(error) => {
                 let _ = qemu.kill().await;
-                if let Some(virtiofsd) = virtiofsd.as_mut() {
-                    let _ = virtiofsd.kill().await;
-                }
                 remove_devices(cfg, devices, shared_devices).await;
                 return Err(error);
             }
@@ -600,7 +519,6 @@ impl Vm {
 
         Ok(Self {
             qemu,
-            virtiofsd,
             devices,
             shared_devices,
             runtime_dir,
@@ -666,14 +584,11 @@ impl Vm {
         }
     }
 
-    /// Terminate the VM and its virtiofsd.  Like E2B's kill this is abrupt.
+    /// Terminate the VM.  Like E2B's kill this is abrupt.
     pub async fn shutdown(mut self, cfg: &Config) {
         let _ = self.qmp.execute("quit", json!({})).await;
         if !util::wait_exit(&mut self.qemu, Duration::from_secs(10)).await {
             let _ = self.qemu.kill().await;
-        }
-        if let Some(virtiofsd) = self.virtiofsd.as_mut() {
-            let _ = virtiofsd.kill().await;
         }
         remove_devices(cfg, self.devices, self.shared_devices).await;
     }
@@ -708,7 +623,7 @@ fn ensure_file(path: &Path) -> Result<()> {
 /// The last lines of a VM's logs, for error messages.
 pub fn diagnose(dir: &Path) -> String {
     let mut out = String::new();
-    for log in ["console.log", "qemu.log", "vfsd.log"] {
+    for log in ["console.log", "qemu.log"] {
         if let Ok(text) = std::fs::read_to_string(dir.join(log)) {
             if text.is_empty() {
                 continue;
@@ -733,11 +648,10 @@ mod tests {
         crate::config::test_config("/state")
     }
 
-    fn dax_meta() -> TemplateMeta {
+    fn base_meta() -> TemplateMeta {
         TemplateMeta {
             name: "base".into(),
-            mode: Mode::Dax,
-            window: 2 << 30,
+            mode: Mode::Ublk,
             memory_mib: 128,
             smp: 2,
             accel: Accel::Tcg,
@@ -765,7 +679,7 @@ mod tests {
             lower_fs: crate::template::LowerFs::Erofs,
             backing: "/state/templates/base/rootfs.erofs".into(),
             backing_size: crate::template::PMEM_ALIGN,
-            ..dax_meta()
+            ..base_meta()
         }
     }
 
@@ -781,7 +695,7 @@ mod tests {
             mode: Mode::Ublk,
             lower_fs: crate::template::LowerFs::Ext4,
             backing: "/state/templates/base/rootfs.ext4".into(),
-            ..dax_meta()
+            ..base_meta()
         }
     }
 
@@ -791,84 +705,8 @@ mod tests {
             backing: "/state/templates/base/region.raw".into(),
             backing_size: crate::template::PMEM_ALIGN,
             daxfs_backing: Some("/state/templates/base/backing.img".into()),
-            ..dax_meta()
+            ..base_meta()
         }
-    }
-
-    #[test]
-    fn uses_private_memory_without_vhost_user() {
-        assert!(Mode::Ublk.uses_private_memory());
-        assert!(Mode::Pmem.uses_private_memory());
-        assert!(!Mode::Dax.uses_private_memory());
-        assert!(!Mode::Nodax.uses_private_memory());
-    }
-
-    #[test]
-    fn builds_expected_dax_command_line() {
-        let args = qemu_args(
-            &config(),
-            &dax_meta(),
-            &VmPaths {
-                state_dir: Path::new("/state/vm"),
-                runtime_dir: Path::new("/run/vm"),
-            },
-            20_000,
-            &Root::VirtioFs {
-                shared: "/state/lower".into(),
-                upper: "/state/upper.ext4".into(),
-            },
-            Path::new("/state/memory.raw"),
-            true,
-        );
-
-        let expected: Vec<String> = vec![
-            "-M".into(),
-            "virt".into(),
-            "-accel".into(),
-            "tcg".into(),
-            "-cpu".into(),
-            "max".into(),
-            "-smp".into(),
-            "2".into(),
-            "-m".into(),
-            "128M".into(),
-            "-object".into(),
-            "memory-backend-file,id=mem,size=128M,mem-path=/state/memory.raw,share=on,readonly=off,rom=off,discard-data=off".into(),
-            "-machine".into(),
-            "memory-backend=mem".into(),
-            "-chardev".into(),
-            "socket,id=char0,path=/run/vm/vfsd.sock".into(),
-            "-device".into(),
-            "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr=0x2,cache-size=2147483648".into(),
-            "-drive".into(),
-            "file=/state/upper.ext4,if=none,id=upper,format=raw,cache=none".into(),
-            "-device".into(),
-            "virtio-blk-pci,drive=upper,addr=0x3".into(),
-            "-kernel".into(),
-            "/build/Image".into(),
-            "-initrd".into(),
-            "/build/initramfs.cpio.gz".into(),
-            "-append".into(),
-            "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=virtiofs".into(),
-            "-netdev".into(),
-            "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
-            "-device".into(),
-            "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
-            "-serial".into(),
-            "file:/state/vm/console.log".into(),
-            "-serial".into(),
-            "unix:/run/vm/gate.sock,server=on,wait=off".into(),
-            "-qmp".into(),
-            "unix:/run/vm/qmp.sock,server=on,wait=off".into(),
-            "-display".into(),
-            "none".into(),
-            "-monitor".into(),
-            "none".into(),
-            "-no-reboot".into(),
-            "-incoming".into(),
-            "defer".into(),
-        ];
-        assert_eq!(args, expected);
     }
 
     #[test]
@@ -1257,7 +1095,10 @@ mod tests {
             args.iter()
                 .any(|a| a == "virtio-net-pci,netdev=n0,addr=0x2,romfile=")
         );
-        assert!(args.iter().any(|a| a == "virtio-blk-pci,drive=root,addr=0x3"));
+        assert!(
+            args.iter()
+                .any(|a| a == "virtio-blk-pci,drive=root,addr=0x3")
+        );
         let append = args
             .iter()
             .position(|a| a == "-append")

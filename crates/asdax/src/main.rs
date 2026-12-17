@@ -1,5 +1,5 @@
 //! asdax: QEMU microVM sandboxes with centrally managed ublk memory and
-//! ext4/overlayfs root filesystems served by virtiofs DAX, ublk or virtio-pmem.
+//! ext4/overlayfs root filesystems served by ublk, virtio-pmem or daxfs.
 
 mod api;
 mod client;

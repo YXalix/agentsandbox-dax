@@ -365,41 +365,18 @@ impl App {
                         }
                     }
                 }
-                _ => {
-                    let lower = self.cfg.template(&meta.name).join("lower");
-                    anyhow::ensure!(
-                        overlay::is_mounted(&lower),
-                        "template ext4 lower {} is not mounted; rebuild the template",
-                        lower.display()
-                    );
-                    let (upper, device) = ublk::create_upper(&self.cfg, dir, meta.disk).await?;
-                    devices.push(device);
-                    Root::VirtioFs {
-                        shared: lower,
-                        upper,
-                    }
-                }
             };
-            let memory_path = if meta.mode.uses_private_memory() {
-                let memory = self
-                    .device_pool
-                    .acquire_loop_buffered(
-                        &self.cfg,
-                        &self.cfg.template(&meta.name).join(template::MEMORY),
-                    )
-                    .await?;
-                let path = memory.path();
-                shared_devices.push(memory);
-                path
-            } else {
-                let origin = self.cfg.template(&meta.name).join(template::MEMORY);
-                let cow = dir.join("memory-cow.raw");
-                std::fs::File::create(&cow)?.set_len(u64::from(meta.memory_mib) << 20)?;
-                let memory = ublk::add_cow(&self.cfg, dir, &origin, &cow).await?;
-                let path = memory.path();
-                devices.push(memory);
-                path
-            };
+            // Every sandbox maps the template RAM through its own private
+            // buffered loop device from the shared pool.
+            let memory = self
+                .device_pool
+                .acquire_loop_buffered(
+                    &self.cfg,
+                    &self.cfg.template(&meta.name).join(template::MEMORY),
+                )
+                .await?;
+            let memory_path = memory.path();
+            shared_devices.push(memory);
             Ok::<_, anyhow::Error>((root, memory_path))
         }
         .await;
@@ -604,7 +581,7 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
         info!("cleaning up {} stale sandbox directories", entries.len());
     }
     for dir in &entries {
-        for name in ["qemu.pid", "vfsd.pid"] {
+        for name in ["qemu.pid"] {
             if let Ok(pid) = std::fs::read_to_string(dir.join(name)) {
                 kill_stale(pid.trim(), dir);
             }
@@ -700,8 +677,11 @@ mod tests {
         std::fs::create_dir_all(&pool).unwrap();
         // Ids that do not exist in sysfs: delete must short-circuit without
         // contacting the daemon (whose path here must not run).
-        std::fs::write(pool.join("999999"), "/backing.img direct_io=true read_only=true\n")
-            .unwrap();
+        std::fs::write(
+            pool.join("999999"),
+            "/backing.img direct_io=true read_only=true\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(root.join("templates")).unwrap();
         let mut cfg = crate::config::test_config(root.to_str().unwrap());
         cfg.ublk_daemon = root.join("ublk-daemon-must-not-run");
