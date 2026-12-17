@@ -8,7 +8,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${1:-$ROOT/build/testroot}"
-BUSYBOX="$ROOT/build/dl/busybox/busybox"
+case "${ASDAX_GUEST_ARCH:-$(uname -m)}" in
+    x86_64) BUSYBOX="$ROOT/build/dl/busybox/busybox-amd64" ;;
+    aarch64 | arm64) BUSYBOX="$ROOT/build/dl/busybox/busybox-arm64" ;;
+    *) echo "unsupported guest arch" >&2; exit 1 ;;
+esac
 
 rm -rf "$TARGET"
 mkdir -p "$TARGET"/{bin,sbin,usr/bin,usr/sbin,etc,home/user,root,tmp,var/tmp,var/log/agentenv,proc,dev,sys,run}

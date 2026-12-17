@@ -24,7 +24,7 @@ use tracing::{error, info, warn};
 use crate::config::{Config, parse_size, validate_name};
 use crate::oci;
 use crate::overlay;
-use crate::qemu::{Accel, Mode, Root, Vm, VmOptions, diagnose};
+use crate::qemu::{Accel, GuestArch, Mode, Root, Vm, VmOptions, diagnose};
 use crate::ublk;
 use crate::util;
 
@@ -36,7 +36,9 @@ const GATE_READY: &str = "AENV_TEMPLATE_READY";
 const MIB: u64 = 1 << 20;
 /// Alignment for virtio-pmem lower and upper images.  Besides the 2 MiB pmem
 /// mapping alignment, the guest's shared FS-DAX vmemmap mode requires the
-/// whole range to be aligned to MIN_MEMORY_BLOCK_SIZE (128 MiB on arm64).
+/// whole range to be aligned to MIN_MEMORY_BLOCK_SIZE: 128 MiB on both
+/// supported arches (SECTION_SIZE_BITS=27; x86_64 only grows past that on
+/// huge-RAM hosts, which asdax VMs never are).
 pub(crate) const PMEM_ALIGN: u64 = 128 << 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +52,10 @@ pub struct TemplateMeta {
     pub accel: Accel,
     /// Guest CPU model; part of the snapshot's device state.
     pub cpu: String,
+    /// Guest CPU architecture; fixes the QEMU machine type of the template
+    /// and its sandboxes.  aarch64 for templates predating the field.
+    #[serde(default)]
+    pub arch: GuestArch,
     /// Shared ext4 lower; the guest mounts it read-only.
     pub backing: PathBuf,
     /// Format the lower was built as; `ext4` for templates predating the
@@ -285,6 +291,12 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
         args.mode != Mode::Nodax || args.accel != Accel::Tcg,
         "nodax is not supported with TCG; use --accel kvm for nodax"
     );
+    // x86_64 guests are KVM-only: the x86 kernel/QEMU pair is built for KVM
+    // hardware, and TCG would only make sense for the aarch64 cross builds.
+    anyhow::ensure!(
+        GuestArch::current() != GuestArch::X86_64 || args.accel == Accel::Kvm,
+        "x86_64 guests need --accel kvm"
+    );
     Ok(())
 }
 
@@ -312,6 +324,7 @@ fn template_meta(
             Accel::Kvm => "host",
         }
         .to_string(),
+        arch: GuestArch::current(),
         backing,
         lower_fs: args.lower,
         backing_size,
@@ -1018,7 +1031,12 @@ mod tests {
             window: 2 << 20,
             memory: 4 << 30,
             smp: 2,
-            accel: Accel::Tcg,
+            // x86_64 guests are KVM-only, so the accel must follow the host.
+            accel: if crate::qemu::GuestArch::current() == crate::qemu::GuestArch::X86_64 {
+                Accel::Kvm
+            } else {
+                Accel::Tcg
+            },
             env: Vec::new(),
             disk: 8 << 30,
             upper_pmem: false,
@@ -1026,6 +1044,34 @@ mod tests {
             force: false,
         };
         validate_build(&args).unwrap();
+    }
+
+    /// x86_64 guests refuse TCG: that combination is reserved for the
+    /// aarch64 cross-TCG flow.
+    #[test]
+    fn x86_64_guests_reject_tcg() {
+        if crate::qemu::GuestArch::current() != crate::qemu::GuestArch::X86_64 {
+            return;
+        }
+        let args = BuildArgs {
+            name: "no-tcg".into(),
+            image: None,
+            rootfs: Some("/tmp/rootfs".into()),
+            customize: None,
+            lower: LowerFs::Ext4,
+            mode: Mode::Ublk,
+            window: 2 << 20,
+            memory: 1 << 30,
+            smp: 2,
+            accel: Accel::Tcg,
+            env: Vec::new(),
+            disk: 8 << 30,
+            upper_pmem: false,
+            backing_pmem: false,
+            force: false,
+        };
+        let err = validate_build(&args).unwrap_err();
+        assert!(err.to_string().contains("--accel kvm"));
     }
 
     /// Templates built before `lower_fs` existed keep loading as ext4.
@@ -1094,6 +1140,7 @@ mod tests {
             smp: 2,
             accel: Accel::Tcg,
             cpu: "max".into(),
+            arch: GuestArch::Aarch64,
             backing: "/state/templates/base/rootfs.ext4".into(),
             lower_fs: LowerFs::Ext4,
             backing_size: 0,

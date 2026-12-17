@@ -19,11 +19,16 @@ fn normalize(path: PathBuf) -> PathBuf {
     normalized
 }
 
+fn guest_qemu_default() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../build/bin")
+        .join(crate::qemu::GuestArch::current().qemu_binary())
+}
+
 /// Overridable by option or by the `ASDAX_<NAME>` environment variable.
 #[derive(Args, Clone, Debug)]
 pub struct Artefacts {
-    #[arg(long, global = true, env = "ASDAX_QEMU",
-          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/qemu-system-aarch64"))]
+    #[arg(long, global = true, env = "ASDAX_QEMU", default_value_os_t = guest_qemu_default())]
     pub qemu: PathBuf,
     #[arg(long, global = true, env = "ASDAX_VIRTIOFSD",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/virtiofsd"))]
@@ -94,7 +99,7 @@ impl Config {
     /// Fail early when the artefacts have not been built.
     pub fn check(&self) -> Result<()> {
         for (what, path) in [
-            ("qemu-system-aarch64", &self.qemu),
+            (crate::qemu::GuestArch::current().qemu_binary(), &self.qemu),
             ("virtiofsd", &self.virtiofsd),
             ("guest kernel", &self.kernel),
             ("guest initramfs", &self.initrd),
@@ -185,7 +190,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 #[cfg(test)]
 pub(crate) fn test_config(state_dir: &str) -> Config {
     Config {
-        qemu: "/build/qemu-system-aarch64".into(),
+        qemu: "/build/qemu-system-x86_64".into(),
         virtiofsd: "/build/virtiofsd".into(),
         kernel: "/build/Image".into(),
         initrd: "/build/initramfs.cpio.gz".into(),

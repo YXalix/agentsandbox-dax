@@ -13,7 +13,8 @@
 # panicking the guest on recoverable bootstrap errors.
 #
 # Kernel command line:
-#   aenv_gate=1             wait on /dev/ttyAMA1 before mounting the root
+#   aenv_gate=1             wait on the second serial port (/agentenv/gate-tty,
+#                           ttyS1 on pc / ttyAMA1 on arm virt) before mounting
 #   aenv_root=virtiofs|ublk|pmem|daxfs  (default virtiofs)
 #   aenv_dax=0              mount virtiofs without DAX (default: dax=always)
 #   aenv_lower=erofs        filesystem type of the ublk lower (default ext4)
@@ -56,7 +57,11 @@ done
 
 if [ "$GATE" = 1 ]; then
     echo "AENV_TEMPLATE_READY"
-    IFS= read -r GO < /dev/ttyAMA1
+    # Second serial port; the device name is baked in per arch (pc: ttyS1,
+    # arm virt: ttyAMA1). Fall back for initramfs built before gate-tty.
+    GATE_TTY=$(cat /agentenv/gate-tty 2>/dev/null || true)
+    [ -n "$GATE_TTY" ] || GATE_TTY=/dev/ttyAMA1
+    IFS= read -r GO < "$GATE_TTY"
     echo "AENV_GATE_OPENED: $GO"
 fi
 

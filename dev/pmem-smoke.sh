@@ -6,16 +6,22 @@
 #   dev/pmem-smoke.sh [kernel Image, default build/kernel/Image]
 #
 # Requires the host compiler (for the mmap-fault helper) and the repo's
-# QEMU build; runs under TCG, no KVM needed.  Compare against a kernel
-# built without patches/kernel/0006 to see the classic-vmemmap baseline.
+# QEMU build; the guest arch/accel follow dev/guest-boot.sh (KVM on x86_64
+# hosts, TCG on aarch64).  Compare against a kernel built without
+# patches/kernel/0006 to see the classic-vmemmap baseline.
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$P/build/kernel/Image}"
 D="$(mktemp -d "${SMOKE_DIR:-$P/build}/pmem-smoke.XXXXXX")"
 INITRD="$D/initrd.cpio.gz"
 R="$D/initrd"
-cleanup() { rm -rf "$D"; }
+cleanup() { [ -n "${KEEP_SMOKE:-}" ] || rm -rf "$D"; }
 trap cleanup EXIT
+case "${ASDAX_GUEST_ARCH:-$(uname -m)}" in
+    x86_64) BUSYBOX="$P/build/dl/busybox/busybox-amd64"; CONSOLE=ttyS0 ;;
+    aarch64|arm64) BUSYBOX="$P/build/dl/busybox/busybox-arm64"; CONSOLE=ttyAMA0 ;;
+    *) echo "unsupported guest arch" >&2; exit 1 ;;
+esac
 
 # Small static helper: mmap a file and touch every page so the faults go
 # through the FS-DAX fault path (block IO would not materialize vmemmap).
@@ -49,7 +55,7 @@ gcc -static -O2 -o "$D/faultfile" "$D/faultfile.c"
 
 # Guest root: BusyBox plus a PID 1 that runs the measurement sequence.
 mkdir -p "$R"/{bin,dev,proc,sys,tmp,pm}
-cp "$P/build/dl/busybox/busybox" "$R/bin/"
+cp "$BUSYBOX" "$R/bin/busybox"
 for applet in sh mount mke2fs mkdir grep cat ls head tail dd cp cmp \
                md5sum sync poweroff dmesg uname seq sleep free cut; do
     ln -sf busybox "$R/bin/$applet"
@@ -97,7 +103,7 @@ chmod 755 "$R/init"
 truncate -s 2G "$D/pmem.raw"
 set +e
 SHOW_RE='^###|^m[0-9] ' "$P/dev/guest-boot.sh" "$D" "$IMG" "$INITRD" \
-  "console=ttyAMA0 panic=-1" 420 'PMEM-SMOKE-END' \
+  "console=$CONSOLE panic=-1" 420 'PMEM-SMOKE-END' \
   -m 1G,slots=4,maxmem=8G \
   -object memory-backend-file,id=pmem0,share=on,mem-path="$D/pmem.raw",size=2G \
   -device virtio-pmem-pci,memdev=pmem0

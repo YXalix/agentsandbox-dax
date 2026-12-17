@@ -1,5 +1,7 @@
 #!/bin/bash
-# Download and build the arm64 guest kernel using the checked-in full config.
+# Download and build the guest kernel using the checked-in full config.
+# The guest arch follows the host (x86_64 native / aarch64 cross) and can be
+# forced with ASDAX_GUEST_ARCH=aarch64 for the cross-TCG flow.
 set -euo pipefail
 
 KERNEL_VERSION="${KERNEL_VERSION:-7.3.8}"
@@ -9,22 +11,87 @@ KERNEL_URL="${KERNEL_URL:-https://mirrors.ustc.edu.cn/kernel.org/linux/kernel/v7
 JOBS="${JOBS:-4}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$ROOT/build/linux-$KERNEL_VERSION-build"
+GUEST_ARCH="${ASDAX_GUEST_ARCH:-$(uname -m)}"
+case "$GUEST_ARCH" in
+    x86_64)
+        KERNEL_ARCH=x86_64
+        KERNEL_CONFIG="$ROOT/kernel/x86_64-dax.config"
+        KERNEL_TARGET=bzImage
+        KERNEL_BIN="$OUT/arch/x86/boot/bzImage"
+        ;;
+    aarch64|arm64)
+        KERNEL_ARCH=arm64
+        KERNEL_CONFIG="$ROOT/kernel/aarch64-dax.config"
+        KERNEL_TARGET=Image
+        KERNEL_BIN="$OUT/arch/arm64/boot/Image"
+        ;;
+    *)
+        echo "unsupported guest arch: $GUEST_ARCH (ASDAX_GUEST_ARCH=aarch64|x86_64)" >&2
+        exit 1
+        ;;
+esac
 ARCHIVE="$ROOT/build/dl/linux-$KERNEL_VERSION.tar.xz"
 SRC="$ROOT/build/linux-$KERNEL_VERSION"
-OUT="$ROOT/build/linux-$KERNEL_VERSION-build"
 # Identity for the pristine commit and the `git am` committer fields.
 GIT_ID=(-c user.name=asdax-build -c user.email=asdax@build.local -c commit.gpgsign=false)
 
-# The aarch64 cross build needs a cross toolchain (Arch:
-# aarch64-linux-gnu-toolchain) or an explicit CROSS_COMPILE.
-if [ "$(uname -m)" != "aarch64" ] && [ "$(uname -m)" != "arm64" ] \
-    && [ -z "${CROSS_COMPILE:-}" ] \
-    && ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-    echo "aarch64 cross build needs aarch64-linux-gnu-gcc (or CROSS_COMPILE=<prefix>)" >&2
-    exit 1
+if [ -z "${CROSS_COMPILE:-}" ] && [ "$KERNEL_ARCH" = arm64 ] \
+    && [ "$(uname -m)" != "aarch64" ] && [ "$(uname -m)" != "arm64" ]; then
+    if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+        CROSS_COMPILE=aarch64-linux-gnu-
+    else
+        TC_VERSION="${AARCH64_TOOLCHAIN_VERSION:-aarch64--glibc--stable-2025.08-1}"
+        TC_SHA256="${AARCH64_TOOLCHAIN_SHA256:-dfb47eee874eef9e8a7fc042eee4e0a183f444b6bcde6a82fef8f009918389c9}"
+        TC_ARCHIVE="$ROOT/build/dl/toolchain/$TC_VERSION.tar.xz"
+        TC_DIR="$ROOT/build/toolchain/aarch64"
+        if [ ! -x "$TC_DIR/bin/aarch64-buildroot-linux-gnu-gcc" ]; then
+            mkdir -p "$ROOT/build/dl/toolchain" "$ROOT/build/toolchain"
+            if [ ! -f "$TC_ARCHIVE" ]; then
+                curl -fsSL --retry 3 -o "$TC_ARCHIVE.download" \
+                    "https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/$TC_VERSION.tar.xz"
+                mv "$TC_ARCHIVE.download" "$TC_ARCHIVE"
+            fi
+            echo "$TC_SHA256  $TC_ARCHIVE" | sha256sum -c -
+            rm -rf "$TC_DIR" "$ROOT/build/toolchain/$TC_VERSION"
+            tar -xJf "$TC_ARCHIVE" -C "$ROOT/build/toolchain"
+            mv "$ROOT/build/toolchain/$TC_VERSION" "$TC_DIR"
+        fi
+        CROSS_COMPILE="$TC_DIR/bin/aarch64-buildroot-linux-gnu-"
+    fi
 fi
 if [ -n "${CROSS_COMPILE:-}" ]; then
     export CROSS_COMPILE
+fi
+
+if ! command -v bc >/dev/null 2>&1; then
+    BC_VERSION=1.08.1
+    BC_SHA256=515430115b3334c636317503460a0950dff79940aa3259ce2c1aa67c2881d023
+    BC_ARCHIVE="$ROOT/build/dl/bc/bc-$BC_VERSION.tar.xz"
+    BC_SRC="$ROOT/build/bc-$BC_VERSION"
+    BC_OUT="$ROOT/build/bc-$BC_VERSION-build"
+    BC_PREFIX="$ROOT/build/toolchain/bc"
+    if [ ! -x "$BC_PREFIX/bin/bc" ]; then
+        mkdir -p "$ROOT/build/dl/bc" "$ROOT/build/toolchain"
+        if [ ! -f "$BC_ARCHIVE" ]; then
+            curl -fsSL --retry 3 -o "$BC_ARCHIVE.download" \
+                "https://ftp.gnu.org/gnu/bc/bc-$BC_VERSION.tar.xz"
+            mv "$BC_ARCHIVE.download" "$BC_ARCHIVE"
+        fi
+        echo "$BC_SHA256  $BC_ARCHIVE" | sha256sum -c -
+        if [ ! -f "$BC_SRC/configure" ]; then
+            rm -rf "$BC_SRC"
+            mkdir -p "$BC_SRC"
+            tar -xJf "$BC_ARCHIVE" -C "$BC_SRC" --strip-components=1
+        fi
+        mkdir -p "$BC_OUT"
+        if [ ! -f "$BC_OUT/Makefile" ]; then
+            (cd "$BC_OUT" && "$BC_SRC/configure" --prefix="$BC_PREFIX")
+        fi
+        make -C "$BC_OUT" -j"$JOBS"
+        make -C "$BC_OUT" install
+    fi
+    export PATH="$BC_PREFIX/bin:$PATH"
 fi
 
 mkdir -p "$ROOT/build/dl" "$ROOT/build/kernel"
@@ -51,13 +118,22 @@ fi
 
 "$ROOT/scripts/apply-patches.sh" "$SRC" "$ROOT/patches/kernel" "$ROOT/build/.kernel-patch-stamp"
 
+# The build dir only holds one arch at a time: stale objects from a build of
+# the other arch poison kbuild's incremental state (generated headers, offset
+# files), so wipe it whenever the recorded arch differs.
 mkdir -p "$OUT"
-cp "$ROOT/kernel/aarch64-dax.config" "$OUT/.config"
-make -C "$SRC" O="$OUT" ARCH=arm64 olddefconfig
-make -C "$SRC" O="$OUT" ARCH=arm64 -j"$JOBS" Image
-make -C "$SRC" O="$OUT" ARCH=arm64 -j"$JOBS" compile_commands.json
-cmp -s "$OUT/arch/arm64/boot/Image" "$ROOT/build/kernel/Image" ||
-    cp "$OUT/arch/arm64/boot/Image" "$ROOT/build/kernel/Image"
+if [ -f "$OUT/.asdax-arch" ] && [ "$(cat "$OUT/.asdax-arch")" != "$KERNEL_ARCH" ]; then
+    echo "guest arch changed to $KERNEL_ARCH; rebuilding $OUT from scratch"
+    rm -rf "$OUT"
+    mkdir -p "$OUT"
+fi
+printf '%s\n' "$KERNEL_ARCH" > "$OUT/.asdax-arch"
+cp "$KERNEL_CONFIG" "$OUT/.config"
+make -C "$SRC" O="$OUT" ARCH=$KERNEL_ARCH olddefconfig
+make -C "$SRC" O="$OUT" ARCH=$KERNEL_ARCH -j"$JOBS" $KERNEL_TARGET
+make -C "$SRC" O="$OUT" ARCH=$KERNEL_ARCH -j"$JOBS" compile_commands.json
+cmp -s "$KERNEL_BIN" "$ROOT/build/kernel/Image" ||
+    cp "$KERNEL_BIN" "$ROOT/build/kernel/Image"
 cmp -s "$OUT/compile_commands.json" "$SRC/compile_commands.json" ||
     cp "$OUT/compile_commands.json" "$SRC/compile_commands.json"
 cmp -s "$ROOT/kernel/clangd.config" "$SRC/.clangd" ||

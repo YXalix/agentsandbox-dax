@@ -83,6 +83,69 @@ impl Accel {
     }
 }
 
+/// Guest CPU architecture: x86_64 guests run `-M pc` under KVM, aarch64
+/// guests run `-M virt` (TCG or KVM).  Defaults to the host arch so the
+/// native flow needs no configuration; `ASDAX_GUEST_ARCH` overrides it for
+/// the aarch64 cross-TCG builds.  Stored in the template meta because the
+/// sandbox VM must be started with the same machine type its snapshot was
+/// taken from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestArch {
+    #[default]
+    Aarch64,
+    X86_64,
+}
+
+impl GuestArch {
+    /// The arch of this build/runtime: env override, else the host arch.
+    pub fn current() -> Self {
+        match std::env::var("ASDAX_GUEST_ARCH").as_deref() {
+            Ok("x86_64") => Self::X86_64,
+            Ok("aarch64") | Ok("arm64") | Err(_) => match std::env::consts::ARCH {
+                "x86_64" => Self::X86_64,
+                "aarch64" | "arm64" => Self::Aarch64,
+                other => panic!("unsupported host arch for asdax: {other}"),
+            },
+            Ok(other) => panic!("invalid ASDAX_GUEST_ARCH={other} (want aarch64|x86_64)"),
+        }
+    }
+
+    /// QEMU machine type of the guest (the snapshot binds to it).
+    pub fn machine(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "virt",
+            Self::X86_64 => "pc",
+        }
+    }
+
+    /// PCI slot assignment: `[net, primary root device, secondary device,
+    /// daxfs backing]`.  The pc machine's PIIX3 chipset occupies slot 1 (and
+    /// its default VGA slot 2 until `-nodefaults`), while arm virt keeps
+    /// `0x1..` free — so x86 shifts every pinned address up by one slot.
+    pub fn pci_slots(self) -> [&'static str; 4] {
+        match self {
+            Self::Aarch64 => ["0x1", "0x2", "0x3", "0x4"],
+            Self::X86_64 => ["0x2", "0x3", "0x4", "0x5"],
+        }
+    }
+
+    /// Boot console of the guest kernel (first `-serial`).
+    pub fn console(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "ttyAMA0",
+            Self::X86_64 => "ttyS0",
+        }
+    }
+
+    pub fn qemu_binary(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "qemu-system-aarch64",
+            Self::X86_64 => "qemu-system-x86_64",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Root {
     /// Read-only ext4 share and a writable upper on /dev/vda.
@@ -135,16 +198,27 @@ fn qemu_args(
 ) -> Vec<String> {
     let private_memory = incoming && meta.mode.uses_private_memory();
     let mut args = base_args(meta, memory, private_memory);
-    let mut append = "console=ttyAMA0 reboot=k panic=-1 aenv_gate=1 ip=dhcp".to_string();
+    let mut append = format!(
+        "console={} reboot=k panic=-1 aenv_gate=1 ip=dhcp",
+        meta.arch.console()
+    );
     extend_root_args(&mut args, &mut append, meta, paths.runtime_dir, root);
     extend_common_args(
         &mut args,
         cfg,
+        meta,
         paths.state_dir,
         paths.runtime_dir,
         port,
         append,
     );
+    // The pc machine puts its default VGA into slot 2, colliding with the
+    // pinned rootfs device; drop every implicit device (the explicit set is
+    // complete).  The arm virt machine has no such conflict, and its
+    // snapshots predate the flag — keep its command line unchanged.
+    if meta.arch == GuestArch::X86_64 {
+        args.push("-nodefaults".into());
+    }
     if incoming {
         args.extend(["-incoming".into(), "defer".into()]);
     }
@@ -179,7 +253,7 @@ fn base_args(meta: &TemplateMeta, memory: &Path, private_memory: bool) -> Vec<St
     };
     vec![
         "-M".into(),
-        "virt".into(),
+        meta.arch.machine().into(),
         "-accel".into(),
         meta.accel.name().into(),
         "-cpu".into(),
@@ -205,6 +279,8 @@ fn extend_root_args(
     runtime_dir: &Path,
     root: &Root,
 ) {
+    let [net_slot, root_slot, upper_slot, backing_slot] = meta.arch.pci_slots();
+    let _ = net_slot; // the net device is added by extend_common_args
     match root {
         Root::VirtioFs { upper, .. } => {
             append.push_str(" aenv_root=virtiofs");
@@ -220,10 +296,10 @@ fn extend_root_args(
                 "-device".into(),
                 match meta.mode {
                     Mode::Dax => format!(
-                        "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr=0x2,cache-size={}",
+                        "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr={root_slot},cache-size={}",
                         meta.window
                     ),
-                    _ => "vhost-user-fs-pci,chardev=char0,tag=rootfs,addr=0x2".into(),
+                    _ => format!("vhost-user-fs-pci,chardev=char0,tag=rootfs,addr={root_slot}"),
                 },
                 "-drive".into(),
                 format!(
@@ -231,7 +307,7 @@ fn extend_root_args(
                     upper.display()
                 ),
                 "-device".into(),
-                "virtio-blk-pci,drive=upper,addr=0x3".into(),
+                format!("virtio-blk-pci,drive=upper,addr={upper_slot}"),
             ]);
         }
         Root::Ublk { device } => {
@@ -243,7 +319,7 @@ fn extend_root_args(
                     device.display()
                 ),
                 "-device".into(),
-                "virtio-blk-pci,drive=root,addr=0x2".into(),
+                format!("virtio-blk-pci,drive=root,addr={root_slot}"),
             ]);
         }
         Root::Pmem { lower, upper } => {
@@ -259,7 +335,7 @@ fn extend_root_args(
                     lower.display()
                 ),
                 "-device".into(),
-                "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
+                format!("virtio-pmem-pci,memdev=pmem,addr={root_slot}"),
             ]);
             if meta.upper_pmem {
                 // The writable upper is the sandbox's own file mapped as a
@@ -274,7 +350,7 @@ fn extend_root_args(
                         upper.display()
                     ),
                     "-device".into(),
-                    "virtio-pmem-pci,memdev=upmem,addr=0x3".into(),
+                    format!("virtio-pmem-pci,memdev=upmem,addr={upper_slot}"),
                 ]);
             } else {
                 args.extend([
@@ -284,7 +360,7 @@ fn extend_root_args(
                         upper.display()
                     ),
                     "-device".into(),
-                    "virtio-blk-pci,drive=upper,addr=0x3".into(),
+                    format!("virtio-blk-pci,drive=upper,addr={upper_slot}"),
                 ]);
             }
         }
@@ -302,7 +378,7 @@ fn extend_root_args(
                     region.display()
                 ),
                 "-device".into(),
-                "virtio-pmem-pci,memdev=pmem,addr=0x2".into(),
+                format!("virtio-pmem-pci,memdev=pmem,addr={root_slot}"),
             ]);
             if meta.backing_pmem {
                 // pmem1: shared read-only base file data on a pooled direct-I/O
@@ -317,7 +393,7 @@ fn extend_root_args(
                         backing.display()
                     ),
                     "-device".into(),
-                    "virtio-pmem-pci,memdev=daxdata,addr=0x4".into(),
+                    format!("virtio-pmem-pci,memdev=daxdata,addr={backing_slot}"),
                 ]);
             } else {
                 // The file data disk behind /dev/vda is the shared read-only
@@ -329,7 +405,7 @@ fn extend_root_args(
                         backing.display()
                     ),
                     "-device".into(),
-                    "virtio-blk-pci,drive=backing,addr=0x4".into(),
+                    format!("virtio-blk-pci,drive=backing,addr={backing_slot}"),
                 ]);
             }
         }
@@ -339,11 +415,13 @@ fn extend_root_args(
 fn extend_common_args(
     args: &mut Vec<String>,
     cfg: &Config,
+    meta: &TemplateMeta,
     dir: &Path,
     runtime_dir: &Path,
     port: u16,
     append: String,
 ) {
+    let net_slot = meta.arch.pci_slots()[0];
     args.extend([
         "-kernel".into(),
         cfg.kernel.display().to_string(),
@@ -357,7 +435,7 @@ fn extend_common_args(
         // No option ROM: the guest does not PXE boot, and it keeps asdax
         // independent of QEMU's firmware directory.
         // Pinned addresses: the snapshot names its devices by them.
-        "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+        format!("virtio-net-pci,netdev=n0,addr={net_slot},romfile="),
         "-serial".into(),
         format!("file:{}", dir.join("console.log").display()),
         "-serial".into(),
@@ -664,6 +742,9 @@ mod tests {
             smp: 2,
             accel: Accel::Tcg,
             cpu: "max".into(),
+            // Pinned so the expected command lines below are valid on any
+            // host arch; the x86_64 shapes get their own test.
+            arch: GuestArch::Aarch64,
             backing: "/state/rootfs.ext4".into(),
             lower_fs: crate::template::LowerFs::Ext4,
             backing_size: 0,
@@ -1140,6 +1221,67 @@ mod tests {
             "defer".into(),
         ];
         assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn x86_64_guests_run_the_pc_machine_with_a_serial_console() {
+        let meta = TemplateMeta {
+            arch: GuestArch::X86_64,
+            ..ublk_meta()
+        };
+        let args = qemu_args(
+            &config(),
+            &meta,
+            &VmPaths {
+                state_dir: Path::new("/state/vm"),
+                runtime_dir: Path::new("/run/vm"),
+            },
+            20_000,
+            &Root::Ublk {
+                device: "/dev/ublkb7".into(),
+            },
+            Path::new("/state/memory.raw"),
+            true,
+        );
+        let machine = args
+            .iter()
+            .position(|a| a == "-M")
+            .map(|i| args[i + 1].clone())
+            .unwrap();
+        assert_eq!(machine, "pc");
+        // pc's default VGA would collide with the pinned addr=0x2 device.
+        assert!(args.iter().any(|a| a == "-nodefaults"));
+        // The PIIX3 chipset occupies slot 1: net lands on 0x2, the rootfs
+        // virtio-blk on 0x3.
+        assert!(
+            args.iter()
+                .any(|a| a == "virtio-net-pci,netdev=n0,addr=0x2,romfile=")
+        );
+        assert!(args.iter().any(|a| a == "virtio-blk-pci,drive=root,addr=0x3"));
+        let append = args
+            .iter()
+            .position(|a| a == "-append")
+            .map(|i| args[i + 1].clone())
+            .unwrap();
+        assert_eq!(
+            append,
+            "console=ttyS0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=ublk"
+        );
+    }
+
+    #[test]
+    fn guest_arch_names_match_the_artefact_names() {
+        assert_eq!(GuestArch::Aarch64.machine(), "virt");
+        assert_eq!(GuestArch::Aarch64.console(), "ttyAMA0");
+        assert_eq!(GuestArch::Aarch64.qemu_binary(), "qemu-system-aarch64");
+        assert_eq!(GuestArch::X86_64.machine(), "pc");
+        assert_eq!(GuestArch::X86_64.console(), "ttyS0");
+        assert_eq!(GuestArch::X86_64.qemu_binary(), "qemu-system-x86_64");
+        // Templates predating the arch field restore as aarch64.
+        assert_eq!(
+            serde_json::from_str::<GuestArch>("\"aarch64\"").unwrap(),
+            GuestArch::Aarch64
+        );
     }
 
     #[test]

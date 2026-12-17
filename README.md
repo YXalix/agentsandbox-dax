@@ -68,8 +68,8 @@ demo：`dev/daxfs-hostexec-demo.sh [suite 目录] [replay.json]`——用 `agent
 - `asdax template delete` 删除模板并清理遗留的 ublk 设备和 ext4 挂载；模板仍被沙箱进程使用时拒绝删除。运行中的共享设备由 server 池管理。
 - 服务端未实现 `POST /sandboxes/{id}/connect`，SDK 的 `Sandbox.connect` 无法接入已有沙箱，包括 `asdax sandbox create` 创建的。
 - 仅支持 continuous 生命周期，尚未实现 pause/resume 和暂停后的持久化。
-- guest 目标架构为 aarch64，宿主支持 aarch64 或 x86_64（交叉构建需要系统安装 aarch64 交叉工具链，见环境要求；非 root 打包 initramfs 时使用 `fakeroot`）；TCG 可做功能验证，性能测试需要 `/dev/kvm` 和 `--accel kvm`，且模板必须按实际加速器重新构建。
-- `nodax + TCG` 会在模板构建时直接报错。
+- guest 架构默认跟随宿主，`ASDAX_GUEST_ARCH=aarch64|x86_64` 可显式覆盖：x86_64 宿主构建原生 x86_64 guest（内核 config 从 Firecracker `microvm-kernel-ci-x86_64` 种子增量而来），**仅支持 `--accel kvm`**（`-M pc`）；aarch64 宿主（或强制 `ASDAX_GUEST_ARCH=aarch64` 的交叉构建，x86_64 宿主上会自动下载免安装的 Bootlin aarch64 工具链、`bc` 与 Go 到 `build/`，非 root 打包 initramfs 用 `fakeroot`）运行 `-M virt` guest，TCG 做功能验证、性能测试需要 `/dev/kvm` + `--accel kvm`。模板必须按实际加速器与架构重建（`meta.json` 记录 `arch`，旧模板按 aarch64 兼容读取）。
+- `nodax + TCG` 与 `x86_64 + TCG` 会在模板构建时直接报错。
 - envd 使用 `-isnotfc` 启动，不使用 Firecracker MMDS，同时不启用 AgentENV 的内存限制、OOM watcher 和 CPU manager。
 - OSWorld 等大型桌面镜像需要先验证镜像 init、桌面和输入环境；小型 BusyBox 镜像不能证明这些镜像已经兼容。
 
@@ -80,12 +80,7 @@ demo：`dev/daxfs-hostexec-demo.sh [suite 目录] [replay.json]`——用 `agent
 - 宿主机加载 `ublk_drv` 并支持 ext4 挂载。asdax 使用仓库内置的集中式 `asdax-ublk-daemon` 管理 loop/COW 设备，不再依赖每设备一个外部 ublksrv daemon。
 - 模板构建需要系统 `mke2fs`、`du`、`tar`、`gzip` 与 `zstd`，以及仓库内的 `build/bin/mkfs.erofs`（`make erofs`）和 `build/bin/regctl`（`make regctl`）；构建 QEMU、内核和 initramfs 需要相应的基础编译工具。
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
-- `make artifacts`（含 `daxfs` 目标）需要当前宿主内核的头文件（`/lib/modules/$(uname -r)/build`，如 `linux-headers-$(uname -r)` 或 `kernel-devel-$(uname -r)`，也可用 `KDIR=<目录>` 指定），用于构建 host 侧 `daxfs.ko` 与 `mkdaxfs`。
-- 系统包（括号内为 Arch 包名，其他发行版安装对应工具即可）：
-  - 构建基础：`base-devel`、`git`、`curl`、`cpio`、`zstd`、`bc`、`python`、`e2fsprogs`（提供 `mke2fs`）、`pahole`。
-  - `go`（构建 guest envd）；`libslirp`（QEMU 用户态网络，QEMU 构建前安装）。
-  - host daxfs 模块：与运行内核**版本一致**的内核头文件（Arch：`linux-headers`，仓库版本落后于运行内核时从 archive 安装对应版本），`/lib/modules/$(uname -r)/build` 必须存在，或用 `KDIR=<目录>` 指定。
-  - aarch64 交叉构建（仅 x86_64 宿主需要）：`aarch64-linux-gnu-toolchain`（提供 `aarch64-linux-gnu-gcc`）；打包 arm64 initramfs（执行 arm64 busybox `--list`）需要 `qemu-user-static` + `qemu-user-static-binfmt`；非 root 打包用 `fakeroot`。
+- `make artifacts`（含 `daxfs` 目标）需要当前宿主内核的头文件（`/lib/modules/$(uname -r)/build`，如 `linux-headers-$(uname -r)` 或 `kernel-devel-$(uname -r)`，也可用 `KDIR=<目录>` 指定），用于构建 host 侧 `daxfs.ko` 与 `mkdaxfs`；Arch Linux 未安装 `linux-headers` 时会自动按运行中内核版本下载到 `build/headers/`（无 `pahole` 时自动关闭外置模块 BTF）。
 - 使用 `--image` 构建模板不需要 Docker：`regctl` 直接从 registry 拉取 OCI blob（认证沿用 docker 的凭据配置）；使用 `--rootfs` 时不需要网络。
 - Rust 构建所需的源码均在本仓库内，不依赖相邻目录。`crates/storage-util` 和 `crates/uvm-ublk` 内置自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`，仅保留 COW 所需模块；MIT 许可证随各 crate 附带。
 
@@ -96,14 +91,14 @@ make artifacts
 make release
 ```
 
-主要产物：
+主要产物（`qemu-system-*` 与 `envd-*` 的名字跟随 guest 架构，`build/kernel/Image` 是当前架构的内核——x86_64 为 bzImage，aarch64 为 Image）：
 
 ```text
 target/release/asdax
 build/bin/asdax-ublk-daemon
-build/bin/qemu-system-aarch64
+build/bin/qemu-system-x86_64      # x86_64 宿主（aarch64 宿主为 qemu-system-aarch64）
 build/bin/virtiofsd
-build/bin/envd
+build/bin/envd-amd64              # aarch64 为 envd-arm64
 build/kernel/Image
 build/initramfs.cpio.gz
 build/host-daxfs-module/tools/mkdaxfs
@@ -147,7 +142,7 @@ target/release/asdax template build \
 target/release/asdax template list
 ```
 
-以上默认使用 TCG。到 KVM 机器上测试时添加 `--accel kvm`，不要复用 TCG 模板快照。
+以上默认使用 TCG（aarch64）。在 x86_64 宿主上 guest 即 x86_64，`--accel kvm` 是必需项；x86_64 的 pc 机型默认 VGA 占 PCI slot 2、PIIX3 占 slot 1，asdax 自动加 `-nodefaults` 并把钉死槽位整体上移（net=0x2、root=0x3、secondary=0x4、daxfs backing=0x5），guest 串口为 `ttyS0`（console）/`ttyS1`（快照 gate）。不要复用 TCG 或其他架构的模板快照。
 
 从镜像构建时，把 `--rootfs build/testroot` 替换为例如 `--image alpine:3.20`。构建不经过 Docker：`regctl` 直接拉取该平台 manifest 与层 blob（镜像没有 `ENTRYPOINT`/`CMD` 也能构建，ENV/WORKDIR/USER 取自镜像 config），逐层应用（含 OCI whiteout）后按 `--lower` 指定的格式做成只读 lower：`ext4`（默认，行为同前）或 `erofs`。镜像按 manifest digest 缓存在 `build/state/cache/`：同镜像同格式重建直接链接缓存的 lower，OCI layout 也按 digest 复用；该目录是普通文件，可随时删除。
 
