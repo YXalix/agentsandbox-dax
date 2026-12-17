@@ -11,7 +11,10 @@ SRC="$ROOT/build/envd-infra-$ENVD_COMMIT"
 OUT="$ROOT/build/bin/envd"
 
 [ -x "$OUT" ] && exit 0
-command -v go >/dev/null || { echo "Go is required to build envd $ENVD_VERSION" >&2; exit 1; }
+command -v go >/dev/null 2>&1 || {
+    echo "go is required to build envd $ENVD_VERSION (install the Go toolchain)" >&2
+    exit 1
+}
 mkdir -p "$(dirname "$ARCHIVE")" "$(dirname "$OUT")"
 if [ ! -f "$ARCHIVE" ]; then
     curl -fL --retry 3 -o "$ARCHIVE.download" \
@@ -33,9 +36,19 @@ fi
         -ldflags "-X=main.commitSHA=${ENVD_COMMIT:0:7} -s -w -buildid=" \
         -o "$OUT" .
 )
-actual="$("$OUT" -version)"
-[ "$actual" = "$ENVD_VERSION" ] || {
-    echo "envd version mismatch: $actual != $ENVD_VERSION" >&2
-    exit 1
-}
+case "$(uname -m)" in
+    aarch64 | arm64)
+        actual="$("$OUT" -version)"
+        [ "$actual" = "$ENVD_VERSION" ] || {
+            echo "envd version mismatch: $actual != $ENVD_VERSION" >&2
+            exit 1
+        }
+        ;;
+    *)
+        go version -m "$OUT" | grep -Eq '^[[:space:]]*build[[:space:]]+GOARCH=arm64$' || {
+            echo "envd build is not GOARCH=arm64" >&2
+            exit 1
+        }
+        ;;
+esac
 echo "installed $OUT (envd $actual, commit ${ENVD_COMMIT:0:7})"

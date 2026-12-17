@@ -24,7 +24,17 @@ for applet in $("$STAGE/agentenv/bin/busybox" --list); do
     [ -e "$STAGE/bin/$applet" ] || ln -s ../agentenv/bin/busybox "$STAGE/bin/$applet"
 done
 rm -f "$STAGE/bin/sh"; ln -s ../agentenv/bin/busybox "$STAGE/bin/sh"
-mknod -m 600 "$STAGE/dev/console" c 5 1
 
-(cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc --quiet | gzip -9) > "$ROOT/build/initramfs.cpio.gz"
+if [ "$(id -u)" -eq 0 ]; then
+    mknod -m 600 "$STAGE/dev/console" c 5 1
+    (cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc --quiet | gzip -9) > "$ROOT/build/initramfs.cpio.gz"
+elif command -v fakeroot >/dev/null 2>&1; then
+    STAGE="$STAGE" ROOT="$ROOT" fakeroot bash -c '
+        mknod -m 600 "$STAGE/dev/console" c 5 1
+        (cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc --quiet | gzip -9) > "$ROOT/build/initramfs.cpio.gz"
+    '
+else
+    echo "mkinitramfs.sh needs root (for /dev/console mknod) or fakeroot" >&2
+    exit 1
+fi
 ls -la "$ROOT/build/initramfs.cpio.gz"

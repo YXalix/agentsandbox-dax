@@ -68,19 +68,24 @@ demo：`dev/daxfs-hostexec-demo.sh [suite 目录] [replay.json]`——用 `agent
 - `asdax template delete` 删除模板并清理遗留的 ublk 设备和 ext4 挂载；模板仍被沙箱进程使用时拒绝删除。运行中的共享设备由 server 池管理。
 - 服务端未实现 `POST /sandboxes/{id}/connect`，SDK 的 `Sandbox.connect` 无法接入已有沙箱，包括 `asdax sandbox create` 创建的。
 - 仅支持 continuous 生命周期，尚未实现 pause/resume 和暂停后的持久化。
-- 当前构建目标为 aarch64；TCG 可做功能验证，性能测试需要 `/dev/kvm` 和 `--accel kvm`，且模板必须按实际加速器重新构建。
+- guest 目标架构为 aarch64，宿主支持 aarch64 或 x86_64（交叉构建需要系统安装 aarch64 交叉工具链，见环境要求；非 root 打包 initramfs 时使用 `fakeroot`）；TCG 可做功能验证，性能测试需要 `/dev/kvm` 和 `--accel kvm`，且模板必须按实际加速器重新构建。
 - `nodax + TCG` 会在模板构建时直接报错。
 - envd 使用 `-isnotfc` 启动，不使用 Firecracker MMDS，同时不启用 AgentENV 的内存限制、OOM watcher 和 CPU manager。
 - OSWorld 等大型桌面镜像需要先验证镜像 init、桌面和输入环境；小型 BusyBox 镜像不能证明这些镜像已经兼容。
 
 ## 环境要求
 
-- Linux aarch64，root 权限。
+- Linux aarch64 或 x86_64；运行沙箱需要 root 权限（仅构建 `make artifacts` 时可用普通用户 + `fakeroot`）。
 - 支持 edition 2024 的 Rust 工具链和 Cargo。
 - 宿主机加载 `ublk_drv` 并支持 ext4 挂载。asdax 使用仓库内置的集中式 `asdax-ublk-daemon` 管理 loop/COW 设备，不再依赖每设备一个外部 ublksrv daemon。
 - 模板构建需要系统 `mke2fs`、`du`、`tar`、`gzip` 与 `zstd`，以及仓库内的 `build/bin/mkfs.erofs`（`make erofs`）和 `build/bin/regctl`（`make regctl`）；构建 QEMU、内核和 initramfs 需要相应的基础编译工具。
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
 - `make artifacts`（含 `daxfs` 目标）需要当前宿主内核的头文件（`/lib/modules/$(uname -r)/build`，如 `linux-headers-$(uname -r)` 或 `kernel-devel-$(uname -r)`，也可用 `KDIR=<目录>` 指定），用于构建 host 侧 `daxfs.ko` 与 `mkdaxfs`。
+- 系统包（括号内为 Arch 包名，其他发行版安装对应工具即可）：
+  - 构建基础：`base-devel`、`git`、`curl`、`cpio`、`zstd`、`bc`、`python`、`e2fsprogs`（提供 `mke2fs`）、`pahole`。
+  - `go`（构建 guest envd）；`libslirp`（QEMU 用户态网络，QEMU 构建前安装）。
+  - host daxfs 模块：与运行内核**版本一致**的内核头文件（Arch：`linux-headers`，仓库版本落后于运行内核时从 archive 安装对应版本），`/lib/modules/$(uname -r)/build` 必须存在，或用 `KDIR=<目录>` 指定。
+  - aarch64 交叉构建（仅 x86_64 宿主需要）：`aarch64-linux-gnu-toolchain`（提供 `aarch64-linux-gnu-gcc`）；打包 arm64 initramfs（执行 arm64 busybox `--list`）需要 `qemu-user-static` + `qemu-user-static-binfmt`；非 root 打包用 `fakeroot`。
 - 使用 `--image` 构建模板不需要 Docker：`regctl` 直接从 registry 拉取 OCI blob（认证沿用 docker 的凭据配置）；使用 `--rootfs` 时不需要网络。
 - Rust 构建所需的源码均在本仓库内，不依赖相邻目录。`crates/storage-util` 和 `crates/uvm-ublk` 内置自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`，仅保留 COW 所需模块；MIT 许可证随各 crate 附带。
 

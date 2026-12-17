@@ -15,6 +15,18 @@ OUT="$ROOT/build/linux-$KERNEL_VERSION-build"
 # Identity for the pristine commit and the `git am` committer fields.
 GIT_ID=(-c user.name=asdax-build -c user.email=asdax@build.local -c commit.gpgsign=false)
 
+# The aarch64 cross build needs a cross toolchain (Arch:
+# aarch64-linux-gnu-toolchain) or an explicit CROSS_COMPILE.
+if [ "$(uname -m)" != "aarch64" ] && [ "$(uname -m)" != "arm64" ] \
+    && [ -z "${CROSS_COMPILE:-}" ] \
+    && ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    echo "aarch64 cross build needs aarch64-linux-gnu-gcc (or CROSS_COMPILE=<prefix>)" >&2
+    exit 1
+fi
+if [ -n "${CROSS_COMPILE:-}" ]; then
+    export CROSS_COMPILE
+fi
+
 mkdir -p "$ROOT/build/dl" "$ROOT/build/kernel"
 if [ ! -f "$ARCHIVE" ]; then
     curl -fsSL -o "$ARCHIVE.download" "$KERNEL_URL"
