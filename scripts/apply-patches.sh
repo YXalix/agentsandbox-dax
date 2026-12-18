@@ -14,9 +14,14 @@
 # the stamp is what keeps repeated builds from replaying at all.
 set -euo pipefail
 
-SRC="$1"
-PATCHES_DIR="$2"
-STAMP_FILE="$3"
+# Callers may pass relative paths, but `git -C "$SRC" am "$patch_file"`
+# resolves the patch file against $SRC, not the caller's CWD — normalize
+# everything here so a bare `apply-patches.sh build/linux-7.3.8 patches/kernel
+# build/.kernel-patch-stamp` from the repo root works.
+SRC="$(cd "$1" && pwd)"
+PATCHES_DIR="$(cd "$2" && pwd)"
+mkdir -p "$(dirname "$3")"
+STAMP_FILE="$(cd "$(dirname "$3")" && pwd)/$(basename "$3")"
 # Identity for the `git am` committer fields.
 GIT_ID=(-c user.name=asdax-build -c user.email=asdax@build.local -c commit.gpgsign=false)
 
