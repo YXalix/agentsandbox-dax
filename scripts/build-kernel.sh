@@ -33,6 +33,12 @@ case "$GUEST_ARCH" in
 esac
 ARCHIVE="$ROOT/build/dl/linux-$KERNEL_VERSION.tar.xz"
 SRC="$ROOT/build/linux-$KERNEL_VERSION"
+# The daxfs filesystem is real source in this repo (kernel/daxfs/), not a
+# patch: it is copied into fs/daxfs/ of the patched tree after the patch set.
+# ASDAX_DAXFS_SRC points the build at another copy (dev/kernel-ab.sh daxfs:<ref>).
+DAXFS_SRC="${ASDAX_DAXFS_SRC:-$ROOT/kernel/daxfs}"
+[ -f "$DAXFS_SRC/Makefile" ] || { echo "daxfs sources not found at $DAXFS_SRC" >&2; exit 1; }
+DAXFS_SRC="$(cd "$DAXFS_SRC" && pwd)"
 # Identity for the pristine commit and the `git am` committer fields.
 GIT_ID=(-c user.name=asdax-build -c user.email=asdax@build.local -c commit.gpgsign=false)
 
@@ -106,6 +112,8 @@ echo "$KERNEL_SHA256  $ARCHIVE" | sha256sum -c -
 # at exactly pristine + patches/ (patch-set sha256 stamp decides whether a
 # reset-and-replay is needed at all) — a dropped patch cannot leave its
 # changes (or files it added) behind, and hand-edited sources are reverted.
+# fs/daxfs/ is the one exception: an overlay dir the script ignores and
+# wipes on replay, filled from $DAXFS_SRC below.
 if [ ! -d "$SRC/.git" ]; then
     rm -rf "$SRC"
     mkdir -p "$SRC"
@@ -116,7 +124,25 @@ if [ ! -d "$SRC/.git" ]; then
     git -C "$SRC" tag pristine
 fi
 
-"$ROOT/scripts/apply-patches.sh" "$SRC" "$ROOT/patches/kernel" "$ROOT/build/.kernel-patch-stamp"
+"$ROOT/scripts/apply-patches.sh" "$SRC" "$ROOT/patches/kernel" \
+    "$ROOT/build/.kernel-patch-stamp" fs/daxfs
+
+# Lay $DAXFS_SRC over fs/daxfs/.  Files are compared by content so an
+# unchanged tree keeps its mtimes and kbuild stays incremental; a changed
+# one gets a fresh mtime (never the source's — a git-archive extraction
+# carries commit-time mtimes that would look older than the existing
+# objects) so kbuild always rebuilds it.  Edits in the copy are overwritten
+# here, the sources of truth are in $ROOT/kernel/daxfs.
+DAXFS_DST="$SRC/fs/daxfs"
+mkdir -p "$DAXFS_DST"
+while IFS= read -r -d '' f; do
+    [ -e "$DAXFS_SRC/${f#"$DAXFS_DST"/}" ] || rm -f "$f"
+done < <(find "$DAXFS_DST" -type f -print0)
+while IFS= read -r -d '' f; do
+    rel="${f#"$DAXFS_SRC"/}"
+    mkdir -p "$DAXFS_DST/$(dirname "$rel")"
+    cmp -s "$f" "$DAXFS_DST/$rel" || \cp -f "$f" "$DAXFS_DST/$rel"
+done < <(find "$DAXFS_SRC" -type f -print0)
 
 # The build dir only holds one arch at a time: stale objects from a build of
 # the other arch poison kbuild's incremental state (generated headers, offset

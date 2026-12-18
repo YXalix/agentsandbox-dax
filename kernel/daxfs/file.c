@@ -1,0 +1,1125 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * daxfs file operations
+ *
+ * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
+ */
+
+#include <linux/fs.h>
+#include <linux/mm.h>
+#include <linux/uio.h>
+#include <linux/pagemap.h>
+#include <linux/dma-buf.h>
+#include <linux/splice.h>
+#include <linux/prefetch.h>
+#include "daxfs.h"
+
+/*
+ * Re-read i_size from the overlay inode (shared DAX memory) so that
+ * cross-host writes that extend a file become visible immediately.
+ * This is cheap — one pointer dereference into DAX memory.
+ */
+static void daxfs_refresh_isize(struct inode *inode, struct daxfs_info *info)
+{
+	struct daxfs_ovl_inode_entry *oie;
+
+	if (!info->overlay)
+		return;
+
+	oie = daxfs_overlay_get_inode(info, inode->i_ino);
+	if (oie) {
+		loff_t ovl_size = le64_to_cpu(READ_ONCE(oie->size));
+
+		if (ovl_size != inode->i_size) {
+			i_size_write(inode, ovl_size);
+			daxfs_update_blocks(inode);
+		}
+	}
+}
+
+/*
+ * ============================================================================
+ * Base image data access
+ * ============================================================================
+ */
+
+/*
+ * Get file data from base image, overlay, or pcache.
+ *
+ * Resolution order: overlay page → direct backing_phys= data (immutable)
+ * → pcache → inline base image data
+ *
+ * COW granularity is per-page (block_size). After a partial-page write, only
+ * the written page has an overlay entry; adjacent pages still resolve
+ * through pcache or base image. This is intentional — each page is
+ * independently versioned.
+ *
+ * If data comes from pcache, the slot is pinned (refcount incremented).
+ * Caller MUST call daxfs_pcache_put_page(info, *pinned_slot) when done.
+ * pinned_slot is set to -1 when data does not come from pcache.
+ */
+/*
+ * Look up an overlay page, checking the per-inode DRAM cache first.
+ * On cache miss, falls back to the DAX hash table and caches the result.
+ */
+static void *daxfs_overlay_get_page_cached(struct daxfs_info *info,
+					   struct inode *inode, u64 pgoff)
+{
+	struct daxfs_inode_info *di = DAXFS_I(inode);
+	void *page;
+
+	/* Fast path: check local DRAM cache */
+	page = xa_load(&di->ovl_pages, pgoff);
+	if (page)
+		return page;
+
+	/* Slow path: DAX hash lookup */
+	page = daxfs_overlay_get_page(info, inode->i_ino, pgoff);
+	if (page)
+		xa_store(&di->ovl_pages, pgoff, page, GFP_ATOMIC);
+
+	return page;
+}
+
+void *daxfs_base_file_data(struct daxfs_info *info,
+			   struct inode *inode,
+			   loff_t pos, size_t len, size_t *out_len,
+			   s32 *pinned_slot)
+{
+	struct daxfs_base_inode *raw;
+	u64 ino = inode->i_ino;
+	u64 data_offset, file_size;
+	size_t avail;
+
+	if (pinned_slot)
+		*pinned_slot = -1;
+
+	/* Check overlay first (with local DRAM cache) */
+	if (info->overlay) {
+		u64 pgoff = pos >> PAGE_SHIFT;
+		void *page = daxfs_overlay_get_page_cached(info, inode,
+							   pgoff);
+
+		if (page) {
+			u32 intra = pos & (PAGE_SIZE - 1);
+			if (out_len)
+				*out_len = min(len, (size_t)(PAGE_SIZE - intra));
+			return page + intra;
+		}
+	}
+
+	if (!info->base_inodes || ino < 1 || ino > info->base_inode_count)
+		return NULL;
+
+	raw = &info->base_inodes[ino - 1];
+	data_offset = le64_to_cpu(raw->data_offset);
+	file_size = le64_to_cpu(raw->size);
+
+	if (pos >= file_size)
+		return NULL;
+
+	avail = file_size - pos;
+	if (len > avail)
+		len = avail;
+
+	if (out_len)
+		*out_len = len;
+
+	/*
+	 * Direct backing_phys= mode: base file data already lives in immutable,
+	 * coherent shared memory, so hand out a pointer into it directly instead
+	 * of copying every 4K page into a pcache slot (and dirtying COW chunks).
+	 * Callers only read from the returned pointer; put_page(-1) is a no-op.
+	 */
+	if (info->backing_mem && S_ISREG(le32_to_cpu(raw->mode))) {
+		u64 off = data_offset + pos;
+
+		if (off < data_offset || off >= info->backing_size)
+			return NULL;
+		if (len > info->backing_size - off)
+			len = info->backing_size - off;
+		if (out_len)
+			*out_len = len;
+		return info->backing_mem + off;
+	}
+
+	/* External data mode: regular file data via pcache */
+	if (info->pcache && S_ISREG(le32_to_cpu(raw->mode))) {
+		u64 pcache_off = info->export_mode ? pos : (data_offset + pos);
+		u64 pgoff = pcache_off >> PAGE_SHIFT;
+		void *page;
+		u32 intra;
+
+		page = daxfs_pcache_get_page(info, ino, pgoff, pinned_slot);
+		if (IS_ERR(page))
+			return NULL;
+		intra = pcache_off & (PAGE_SIZE - 1);
+		if (out_len)
+			*out_len = min(len, (size_t)(PAGE_SIZE - intra));
+		return page + intra;
+	}
+
+	/*
+	 * Bound the run against the mapped region, not just its start: the
+	 * caller copies *out_len bytes from this pointer, and a truncated or
+	 * malformed image can put data_offset+size past the end.
+	 */
+	{
+		u64 off = le64_to_cpu(info->super->base_offset) +
+			  data_offset + pos;
+
+		if (off >= info->size)
+			return NULL;
+		if (len > info->size - off)
+			len = info->size - off;
+		if (out_len)
+			*out_len = len;
+		return info->mem + off;
+	}
+}
+
+/*
+ * ============================================================================
+ * Read operations
+ * ============================================================================
+ */
+
+static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	struct daxfs_inode_info *di = DAXFS_I(inode);
+	loff_t pos = iocb->ki_pos;
+	size_t count = iov_iter_count(to);
+	size_t total = 0;
+	void *ovl_prefetched = NULL;
+	u64 ovl_prefetch_pgoff = 0;
+
+	if (pos >= inode->i_size)
+		return 0;
+
+	if (pos + count > inode->i_size)
+		count = inode->i_size - pos;
+
+	while (count > 0) {
+		size_t chunk;
+		void *src;
+		s32 pcslot = -1;
+
+		/*
+		 * Fast path: check per-inode overlay cache directly.
+		 * Overlay pages are raw PAGE_SIZE allocations, so
+		 * consecutively bump-allocated pages are contiguous.
+		 *
+		 * We prefetch the next page and remember the pointer
+		 * across iterations to avoid redundant xa_load calls.
+		 */
+		if (info->overlay) {
+			u64 pgoff = pos >> PAGE_SHIFT;
+			void *page;
+
+			if (ovl_prefetched &&
+			    pgoff == ovl_prefetch_pgoff) {
+				page = ovl_prefetched;
+				ovl_prefetched = NULL;
+			} else {
+				page = xa_load(&di->ovl_pages, pgoff);
+			}
+
+			if (page) {
+				u32 intra = pos & (PAGE_SIZE - 1);
+				size_t contig = min(count,
+						(size_t)(PAGE_SIZE - intra));
+
+				/* Extend while next pages are contiguous */
+				while (contig < count) {
+					u64 next_pgoff = pgoff + 1 +
+						(contig + intra -
+						 PAGE_SIZE) / PAGE_SIZE;
+					void *next =
+					    daxfs_overlay_get_page_cached(
+						info, inode, next_pgoff);
+					if (next != page + contig + intra) {
+						if (next) {
+							ovl_prefetched = next;
+							ovl_prefetch_pgoff =
+								next_pgoff;
+							prefetch(next);
+						}
+						break;
+					}
+					contig += min(count - contig,
+						      (size_t)PAGE_SIZE);
+				}
+
+				if (daxfs_copy_to_iter(info, page + intra,
+						       contig, to) != contig)
+					return total ? total : -EFAULT;
+
+				pos += contig;
+				count -= contig;
+				total += contig;
+				continue;
+			}
+		}
+
+		src = daxfs_base_file_data(info, inode, pos, count,
+					   &chunk, &pcslot);
+		if (!src || chunk == 0) {
+			daxfs_pcache_put_page(info, pcslot);
+			break;
+		}
+
+		if (daxfs_copy_to_iter(info, src, chunk, to) != chunk) {
+			daxfs_pcache_put_page(info, pcslot);
+			return total ? total : -EFAULT;
+		}
+
+		daxfs_pcache_put_page(info, pcslot);
+		pos += chunk;
+		count -= chunk;
+		total += chunk;
+	}
+
+	iocb->ki_pos = pos;
+	return total;
+}
+
+/*
+ * ============================================================================
+ * Write operations (overlay-backed)
+ * ============================================================================
+ */
+
+/*
+ * Private mappings may hold a copy of [pos, pos + len): a page cache
+ * page, or a page of their own while the data lives in the overlay.
+ * Drop both, so that the next fault reads what was just written.
+ */
+static void daxfs_drop_private_copies(struct inode *inode, loff_t pos,
+				      size_t len)
+{
+	struct address_space *mapping = inode->i_mapping;
+	pgoff_t first = pos >> PAGE_SHIFT;
+	pgoff_t last = (pos + len - 1) >> PAGE_SHIFT;
+
+	if (mapping_mapped(mapping))
+		unmap_mapping_pages(mapping, first, last - first + 1, false);
+	if (mapping->nrpages)
+		invalidate_inode_pages2_range(mapping, first, last);
+}
+
+/*
+ * Batch-preallocate overlay pages for a range of new (uncached) pages.
+ * Scans the write range, identifies pages not yet in the xarray cache,
+ * and allocates them in a single pool bump.  Pages are COW'd and cached.
+ *
+ * One bump reservation covers the whole slice (a single CAS vs a per-page
+ * freelist/bump walk), so large writes must not fall back to the per-page
+ * path.  Slices keep the kmalloc arrays and the contiguous-pool
+ * requirement bounded while covering a write of any size; a slice whose
+ * bump fails falls back to the per-page path in the write loop.
+ */
+#define DAXFS_PREALLOC_SLICE_PAGES 4096u
+
+static void daxfs_write_prealloc_range(struct daxfs_info *info,
+				       struct inode *inode,
+				       u64 first_pgoff, u32 npages)
+{
+	struct daxfs_inode_info *di = DAXFS_I(inode);
+	void **pages;
+	u64 *pool_offs;
+	u32 i, reserved;
+
+	if (npages <= 1)
+		return;
+
+	/* Only batch when ALL pages in the range are new */
+	for (i = 0; i < npages; i++) {
+		if (xa_load(&di->ovl_pages, first_pgoff + i))
+			return; /* Some pages cached — let per-page path handle */
+	}
+
+	pages = kmalloc_array(npages, sizeof(void *), GFP_KERNEL);
+	pool_offs = kmalloc_array(npages, sizeof(u64), GFP_KERNEL);
+	if (!pages || !pool_offs) {
+		kfree(pages);
+		kfree(pool_offs);
+		return;
+	}
+
+	/* Batch allocate entries from pool (no hash insert yet).  The pool
+	 * free-list pop is one of the non-transactional sequences guarded by
+	 * ovl_lock; the copies below run outside it. */
+	daxfs_ovl_lock(info);
+	reserved = daxfs_overlay_alloc_pages_batch(info, inode->i_ino,
+						   first_pgoff, npages,
+						   pages, pool_offs);
+	daxfs_ovl_unlock(info);
+	if (reserved == 0)
+		goto out;
+
+	/*
+	 * Fill each reserved page, then publish all of them under one
+	 * ovl_lock section.  Skip base image lookup when inode has no
+	 * base data.
+	 */
+	for (i = 0; i < npages; i++) {
+		void *page = pages[i];
+		u64 pgoff = first_pgoff + i;
+
+		if (!page)
+			continue;
+
+		if (info->base_inodes && inode->i_ino >= 1 &&
+		    inode->i_ino <= info->base_inode_count) {
+			size_t base_len = 0;
+			void *base_data;
+			s32 pcslot = -1;
+
+			base_data = daxfs_base_file_data(info, inode,
+					(loff_t)pgoff << PAGE_SHIFT,
+					PAGE_SIZE, &base_len, &pcslot);
+			if (base_data && base_len > 0)
+				memcpy(page, base_data,
+				       min(base_len, (size_t)PAGE_SIZE));
+			if (base_len < PAGE_SIZE)
+				memset(page + base_len, 0,
+				       PAGE_SIZE - base_len);
+			daxfs_pcache_put_page(info, pcslot);
+		} else {
+			memset(page, 0, PAGE_SIZE);
+		}
+	}
+
+	/* Publish AFTER pages are fully initialised */
+	daxfs_ovl_lock(info);
+	for (i = 0; i < npages; i++) {
+		void *page = pages[i];
+		u64 pgoff = first_pgoff + i;
+
+		if (!page)
+			continue;
+
+		page = daxfs_overlay_publish_page(info, inode->i_ino,
+						  pgoff, pool_offs[i], page);
+		if (page)
+			xa_store(&di->ovl_pages, pgoff, page, GFP_KERNEL);
+	}
+	daxfs_ovl_unlock(info);
+
+out:
+	kfree(pool_offs);
+	kfree(pages);
+}
+
+static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
+				 u64 first_pgoff, u64 last_pgoff)
+{
+	u32 npages = last_pgoff - first_pgoff + 1;
+	u32 done = 0;
+
+	while (done < npages) {
+		u32 n = min_t(u32, npages - done, DAXFS_PREALLOC_SLICE_PAGES);
+
+		daxfs_write_prealloc_range(info, inode, first_pgoff + done, n);
+		done += n;
+	}
+}
+
+static ssize_t __daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from);
+static int __daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+			   struct iattr *attr);
+
+static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	ssize_t ret;
+
+	if (!info->overlay)
+		return -EROFS;
+
+	/*
+	 * Same-file writers serialize on i_rwsem (POSIX write ordering and
+	 * consistent size updates); the overlay mutation sections inside take
+	 * ovl_lock only briefly, so writers to different files run in
+	 * parallel.
+	 */
+	inode_lock(inode);
+	ret = __daxfs_write_iter(iocb, from);
+	inode_unlock(inode);
+	return ret;
+}
+
+static ssize_t __daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	loff_t pos;
+	size_t len;
+	size_t total = 0;
+	ssize_t ret;
+
+	/*
+	 * Enforces s_maxbytes, RLIMIT_FSIZE and O_LARGEFILE. It also performs
+	 * the O_APPEND repositioning that the VFS leaves to ->write_iter,
+	 * without which an append-mode fd writes at its stale ki_pos (0 on a
+	 * freshly opened fd), corrupting the file.
+	 */
+	ret = generic_write_checks(iocb, from);
+	if (ret <= 0)
+		return ret;
+
+	len = ret;
+	pos = iocb->ki_pos;
+
+	/* Batch-preallocate overlay pages for multi-page writes */
+	{
+		u64 first_pgoff = pos >> PAGE_SHIFT;
+		u64 last_pgoff = (pos + len - 1) >> PAGE_SHIFT;
+
+		if (last_pgoff > first_pgoff)
+			daxfs_write_prealloc(info, inode,
+					     first_pgoff, last_pgoff);
+	}
+
+	while (len > 0) {
+		u64 pgoff = pos >> PAGE_SHIFT;
+		u32 intra = pos & (PAGE_SIZE - 1);
+		size_t chunk = min(len, (size_t)(PAGE_SIZE - intra));
+		size_t copied;
+		void *page;
+
+		page = daxfs_overlay_get_page_cached(info, inode, pgoff);
+		if (!page) {
+			u64 pool_off;
+
+			/* Allocate new overlay page (pool only, not published).
+			 * Pool free-list pop is exclusive, so it holds ovl_lock;
+			 * the COW fill below runs outside it. */
+			daxfs_ovl_lock(info);
+			page = daxfs_overlay_alloc_page(info, inode->i_ino,
+							pgoff, &pool_off);
+			daxfs_ovl_unlock(info);
+			if (!page)
+				return total ? total : -ENOSPC;
+
+			/*
+			 * Fill new overlay page before publishing.
+			 * Full-page writes need no base data copy.
+			 */
+			if (chunk < PAGE_SIZE) {
+				size_t base_len = 0;
+				void *base_data;
+				s32 pcslot = -1;
+
+				base_data = daxfs_base_file_data(info,
+					inode,
+					(loff_t)pgoff << PAGE_SHIFT,
+					PAGE_SIZE, &base_len, &pcslot);
+				if (base_data && base_len > 0)
+					memcpy(page, base_data,
+					       min(base_len, (size_t)PAGE_SIZE));
+				daxfs_pcache_put_page(info, pcslot);
+
+				if (base_len < PAGE_SIZE)
+					memset(page + base_len, 0,
+					       PAGE_SIZE - base_len);
+			}
+
+			/* Publish to hash table AFTER COW is complete */
+			daxfs_ovl_lock(info);
+			page = daxfs_overlay_publish_page(info, inode->i_ino,
+							  pgoff, pool_off,
+							  page);
+			daxfs_ovl_unlock(info);
+			if (!page)
+				return total ? total : -ENOSPC;
+
+			xa_store(&DAXFS_I(inode)->ovl_pages, pgoff, page,
+				 GFP_KERNEL);
+		}
+
+		copied = daxfs_copy_from_iter(info, page + intra, chunk, from);
+		daxfs_drop_private_copies(inode, pos, chunk);
+		if (copied != chunk)
+			return total ? total : -EFAULT;
+
+		pos += chunk;
+		len -= chunk;
+		total += chunk;
+	}
+
+	/* Update inode size if extending */
+	if (pos > inode->i_size) {
+		struct daxfs_ovl_inode_entry *oie;
+
+		inode->i_size = pos;
+		daxfs_update_blocks(inode);
+		oie = daxfs_overlay_get_inode(info, inode->i_ino);
+		if (oie) {
+			/*
+			 * Atomic field update: only touch size, not other
+			 * fields. Avoids lost-update race where a concurrent
+			 * setattr (mode/uid/gid change) gets overwritten.
+			 */
+			WRITE_ONCE(oie->size, cpu_to_le64(pos));
+			smp_wmb();
+		}
+	}
+
+	iocb->ki_pos = pos;
+	inode_set_mtime_to_ts(inode,
+		inode_set_ctime_to_ts(inode, current_time(inode)));
+	return total;
+}
+
+static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+			 struct iattr *attr)
+{
+	struct inode *inode = d_inode(dentry);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	int ret;
+
+	if (!info->overlay)
+		return -EROFS;
+
+	/* Serialize against concurrent write() on the same inode (size
+	 * updates) and hold the overlay mutex across the mutation sequence. */
+	inode_lock(inode);
+	daxfs_ovl_lock(info);
+	ret = __daxfs_setattr(idmap, dentry, attr);
+	daxfs_ovl_unlock(info);
+	inode_unlock(inode);
+	return ret;
+}
+
+static int __daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+			 struct iattr *attr)
+{
+	struct inode *inode = d_inode(dentry);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	struct daxfs_ovl_inode_entry ie;
+	struct daxfs_ovl_inode_entry *existing;
+	int ret;
+
+	ret = setattr_prepare(idmap, dentry, attr);
+	if (ret)
+		return ret;
+
+	/*
+	 * If overlay inode exists, update individual fields in-place.
+	 * Each WRITE_ONCE is atomic for its field width, so concurrent
+	 * setattr calls touching different fields won't clobber each other.
+	 */
+	existing = daxfs_overlay_get_inode(info, inode->i_ino);
+	if (existing) {
+		if (attr->ia_valid & ATTR_SIZE)
+			WRITE_ONCE(existing->size, cpu_to_le64(attr->ia_size));
+		if (attr->ia_valid & ATTR_MODE)
+			WRITE_ONCE(existing->mode, cpu_to_le32(attr->ia_mode));
+		if (attr->ia_valid & ATTR_UID)
+			WRITE_ONCE(existing->uid, cpu_to_le32(
+				from_kuid(&init_user_ns, attr->ia_uid)));
+		if (attr->ia_valid & ATTR_GID)
+			WRITE_ONCE(existing->gid, cpu_to_le32(
+				from_kgid(&init_user_ns, attr->ia_gid)));
+		smp_wmb();
+	} else {
+		/* No overlay inode yet — create from VFS state + changes */
+		ie.type = cpu_to_le32(DAXFS_OVL_INODE);
+		ie.mode = cpu_to_le32((attr->ia_valid & ATTR_MODE) ?
+			attr->ia_mode : inode->i_mode);
+		ie.uid = cpu_to_le32(from_kuid(&init_user_ns,
+			(attr->ia_valid & ATTR_UID) ?
+			attr->ia_uid : inode->i_uid));
+		ie.gid = cpu_to_le32(from_kgid(&init_user_ns,
+			(attr->ia_valid & ATTR_GID) ?
+			attr->ia_gid : inode->i_gid));
+		ie.size = cpu_to_le64((attr->ia_valid & ATTR_SIZE) ?
+			attr->ia_size : inode->i_size);
+		ie.nlink = cpu_to_le32(inode->i_nlink);
+		ie.flags = 0;
+
+		ret = daxfs_overlay_set_inode(info, inode->i_ino, &ie);
+		if (ret)
+			return ret;
+	}
+
+	/*
+	 * setattr_copy() does not handle ATTR_SIZE — the filesystem
+	 * must update i_size itself.  Use truncate_setsize() which
+	 * also invalidates any stale pagecache above the new size.
+	 */
+	if (attr->ia_valid & ATTR_SIZE) {
+		loff_t oldsize = i_size_read(inode);
+
+		/* Shrink: reclaim the overlay pages above the new size.
+		 * ovl_lock is held (daxfs_setattr), so this is exclusive
+		 * against other mutations. */
+		if (info->overlay && attr->ia_size < oldsize) {
+			struct daxfs_inode_info *di = DAXFS_I(inode);
+			u64 last_live = attr->ia_size ?
+				(((u64)attr->ia_size - 1) >> PAGE_SHIFT) :
+				(u64)-1;
+			u64 old_last = ((u64)oldsize - 1) >> PAGE_SHIFT;
+			u64 pgoff;
+
+			if (last_live < old_last) {
+				daxfs_overlay_purge_range(info, inode->i_ino,
+							  last_live + 1,
+							  old_last);
+				for (pgoff = last_live + 1; pgoff <= old_last;
+				     pgoff++) {
+					xa_erase(&di->ovl_pages, pgoff);
+					xa_erase(&di->base_pfns, pgoff);
+				}
+			}
+		}
+
+		truncate_setsize(inode, attr->ia_size);
+		daxfs_update_blocks(inode);
+	}
+
+	setattr_copy(idmap, inode, attr);
+	return 0;
+}
+
+/*
+ * ============================================================================
+ * DAX mmap fault handling
+ * ============================================================================
+ */
+
+static void daxfs_copy_page(void *dst, const void *src, size_t len)
+{
+	if (src && len > 0) {
+		memcpy(dst, src, min(len, (size_t)PAGE_SIZE));
+		if (len < PAGE_SIZE)
+			memset(dst + len, 0, PAGE_SIZE - len);
+	} else {
+		memset(dst, 0, PAGE_SIZE);
+	}
+}
+
+static unsigned long daxfs_data_to_pfn(struct daxfs_info *info, void *data)
+{
+	phys_addr_t phys;
+
+	if (!data)
+		return 0;
+	phys = daxfs_ptr_to_phys(info, data);
+	return phys ? (phys >> PAGE_SHIFT) : 0;
+}
+
+/*
+ * Map a copy of data the page cache must not hold. Nothing could migrate
+ * the copy, so it must not be movable: hot-remove of ZONE_MOVABLE expects
+ * every page there to move.
+ */
+static vm_fault_t daxfs_fault_copy(struct vm_fault *vmf,
+				   struct daxfs_info *info, void *data,
+				   size_t len, s32 pcslot)
+{
+	struct page *page = alloc_page(GFP_HIGHUSER);
+	void *dst;
+
+	if (!page) {
+		daxfs_pcache_put_page(info, pcslot);
+		return VM_FAULT_OOM;
+	}
+
+	dst = kmap_local_page(page);
+	daxfs_copy_page(dst, data, len);
+	kunmap_local(dst);
+
+	daxfs_pcache_put_page(info, pcslot);
+
+	__SetPageUptodate(page);
+	lock_page(page);
+	vmf->page = page;
+	return VM_FAULT_LOCKED;
+}
+
+static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct inode *inode = file_inode(vma->vm_file);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
+	bool is_write = vmf->flags & FAULT_FLAG_WRITE;
+	void *data;
+	size_t len;
+	unsigned long pfn;
+
+	if (!is_write && pos >= inode->i_size)
+		return VM_FAULT_SIGBUS;
+
+	if (is_write && !info->overlay)
+		return VM_FAULT_SIGBUS;
+
+	/* Write fault: allocate overlay page */
+	if (is_write) {
+		u64 pgoff = pos >> PAGE_SHIFT;
+
+		sb_start_pagefault(inode->i_sb);
+		data = daxfs_overlay_get_page_cached(info, inode, pgoff);
+		if (!data) {
+			u64 pool_off;
+
+			/* Pool free-list pop is exclusive: hold ovl_lock;
+			 * the COW copy runs outside it. */
+			daxfs_ovl_lock(info);
+			data = daxfs_overlay_alloc_page(info, inode->i_ino,
+							pgoff, &pool_off);
+			daxfs_ovl_unlock(info);
+			if (data) {
+				/* COW from base BEFORE publishing */
+				size_t base_len;
+				void *base;
+				s32 pcslot = -1;
+
+				base = daxfs_base_file_data(info, inode,
+							    pos, PAGE_SIZE,
+							    &base_len, &pcslot);
+				daxfs_copy_page(data, base, base_len);
+				daxfs_pcache_put_page(info, pcslot);
+
+				/* Publish AFTER COW */
+				daxfs_ovl_lock(info);
+				data = daxfs_overlay_publish_page(info,
+					inode->i_ino, pgoff, pool_off, data);
+				daxfs_ovl_unlock(info);
+				if (data)
+					xa_store(&DAXFS_I(inode)->ovl_pages,
+						 pgoff, data, GFP_KERNEL);
+			}
+		}
+		sb_end_pagefault(inode->i_sb);
+
+		if (!data)
+			return VM_FAULT_SIGBUS;
+
+		/*
+		 * Direct PFN mapping for page-aligned overlay data.
+		 * Non-aligned pages fall through to a copy.
+		 */
+		if (IS_ALIGNED((unsigned long)data, PAGE_SIZE)) {
+			pfn = daxfs_data_to_pfn(info, data);
+			if (pfn)
+				return vmf_insert_pfn_prot(vma,
+					vmf->address, pfn,
+					vm_get_page_prot(vma->vm_flags));
+		}
+	}
+
+	/* Read path */
+	{
+		s32 pcslot = -1;
+
+		/*
+		 * Overlay first: a cached base PFN must never shadow a
+		 * page that was copy-up'd after the cache entry was filled.
+		 */
+		if (info->overlay) {
+			void *page = daxfs_overlay_get_page_cached(info, inode,
+								   vmf->pgoff);
+
+			if (page) {
+				pfn = daxfs_data_to_pfn(info, page);
+				if (pfn &&
+				    IS_ALIGNED((unsigned long)page, PAGE_SIZE))
+					return vmf_insert_pfn_prot(vma,
+						vmf->address, pfn,
+						vma->vm_page_prot);
+				/* Unaligned overlay page: copy it. */
+				return daxfs_fault_copy(vmf, info, page,
+							PAGE_SIZE -
+							((unsigned long)page &
+							 (PAGE_SIZE - 1)),
+							-1);
+			}
+		}
+
+		/*
+		 * Immutable base data: the resolved PFN is cached per pgoff,
+		 * so repeat read faults skip the overlay hash lookup entirely.
+		 */
+		pfn = (unsigned long)xa_load(&DAXFS_I(inode)->base_pfns,
+					     vmf->pgoff);
+		if (pfn)
+			return vmf_insert_pfn_prot(vma, vmf->address, pfn,
+						   vma->vm_page_prot);
+
+		data = daxfs_base_file_data(info, inode, pos,
+					    PAGE_SIZE, &len, &pcslot);
+
+		/*
+		 * Page-aligned data: use direct PFN mapping (immutable base
+		 * image and read-only backing_phys= pages never move).
+		 * Never use PFN mapping for pcache data (can be evicted).
+		 */
+		if (data &&
+		    IS_ALIGNED((unsigned long)data, PAGE_SIZE) &&
+		    !daxfs_is_pcache_data(info, data)) {
+			daxfs_pcache_put_page(info, pcslot);
+			pfn = daxfs_data_to_pfn(info, data);
+			if (pfn) {
+				xa_store(&DAXFS_I(inode)->base_pfns, vmf->pgoff,
+					 xa_mk_value(pfn), GFP_KERNEL);
+				return vmf_insert_pfn_prot(vma, vmf->address,
+							   pfn,
+							   vma->vm_page_prot);
+			}
+		}
+
+		/* Non-page-aligned base image data, or pcache data */
+		return daxfs_fault_copy(vmf, info, data, len, pcslot);
+	}
+}
+
+static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct inode *inode = file_inode(vma->vm_file);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
+	u64 pgoff = pos >> PAGE_SHIFT;
+	void *data;
+	unsigned long pfn;
+
+	if (!(vma->vm_flags & VM_SHARED))
+		return VM_FAULT_SIGBUS;
+
+	if (!info->overlay)
+		return VM_FAULT_SIGBUS;
+
+	sb_start_pagefault(inode->i_sb);
+	data = daxfs_overlay_get_page_cached(info, inode, pgoff);
+	if (!data) {
+		u64 pool_off;
+
+		/* Pool free-list pop is exclusive: hold ovl_lock;
+		 * the COW copy runs outside it. */
+		daxfs_ovl_lock(info);
+		data = daxfs_overlay_alloc_page(info, inode->i_ino,
+						pgoff, &pool_off);
+		daxfs_ovl_unlock(info);
+		if (data) {
+			size_t base_len;
+			void *base;
+			s32 pcslot = -1;
+
+			base = daxfs_base_file_data(info, inode,
+						    pos, PAGE_SIZE,
+						    &base_len, &pcslot);
+			daxfs_copy_page(data, base, base_len);
+			daxfs_pcache_put_page(info, pcslot);
+
+			daxfs_ovl_lock(info);
+			data = daxfs_overlay_publish_page(info,
+				inode->i_ino, pgoff, pool_off, data);
+			daxfs_ovl_unlock(info);
+			if (data)
+				xa_store(&DAXFS_I(inode)->ovl_pages, pgoff,
+					 data, GFP_KERNEL);
+		}
+	}
+	sb_end_pagefault(inode->i_sb);
+
+	if (!data || !IS_ALIGNED((unsigned long)data, PAGE_SIZE))
+		return VM_FAULT_SIGBUS;
+
+	pfn = daxfs_data_to_pfn(info, data);
+	if (!pfn)
+		return VM_FAULT_SIGBUS;
+
+	/*
+	 * 7.3.8 adaptation: zap_vma_ptes() was removed; its last use case
+	 * (unmapping one PFNMAP PTE before reinserting) is exactly what
+	 * zap_special_vma_range() provides.
+	 */
+	zap_special_vma_range(vma, vmf->address, PAGE_SIZE);
+
+	return vmf_insert_pfn_prot(vma, vmf->address, pfn,
+			vm_get_page_prot(vma->vm_flags));
+}
+
+static const struct vm_operations_struct daxfs_dax_vm_ops = {
+	.fault		= daxfs_dax_fault,
+	.pfn_mkwrite	= daxfs_dax_pfn_mkwrite,
+};
+
+/* Base image data never changes, so the page cache may keep a copy */
+static bool daxfs_page_immutable(struct daxfs_info *info,
+				 struct inode *inode, pgoff_t pgoff)
+{
+	if (info->pcache || !daxfs_valid_base_ino(info, inode->i_ino))
+		return false;
+	return !info->overlay ||
+	       !daxfs_overlay_get_page_cached(info, inode, pgoff);
+}
+
+/*
+ * Private mappings share page cache pages, which reclaim and migration
+ * can move. Data that may change, in this kernel or another, is copied
+ * at fault time instead, as the page cache would serve it stale.
+ */
+static vm_fault_t daxfs_private_fault(struct vm_fault *vmf)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
+	size_t len = 0;
+	s32 pcslot;
+	void *data;
+
+	if (daxfs_page_immutable(info, inode, vmf->pgoff))
+		return filemap_fault(vmf);
+
+	if (pos >= i_size_read(inode))
+		return VM_FAULT_SIGBUS;
+
+	data = daxfs_base_file_data(info, inode, pos, PAGE_SIZE, &len, &pcslot);
+	return daxfs_fault_copy(vmf, info, data, len, pcslot);
+}
+
+/* No ->map_pages: fault-around would map cached pages without the check */
+static const struct vm_operations_struct daxfs_private_vm_ops = {
+	.fault		= daxfs_private_fault,
+};
+
+/*
+ * ============================================================================
+ * File operations
+ * ============================================================================
+ */
+
+static int daxfs_file_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct inode *inode = file_inode(file);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+
+	if ((vma->vm_flags & VM_WRITE) && !info->overlay)
+		return -EACCES;
+
+	file_accessed(file);
+
+	/* Read-only MAP_SHARED clears VM_SHARED and keeps VM_MAYSHARE. */
+	if (vma->vm_flags & VM_MAYSHARE) {
+		vm_flags_set(vma, VM_PFNMAP);
+		vma->vm_ops = &daxfs_dax_vm_ops;
+	} else {
+		vma->vm_ops = &daxfs_private_vm_ops;
+	}
+	return 0;
+}
+
+/*
+ * ioctl handler - allows userspace tools to get the dma-buf fd.
+ */
+long daxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct daxfs_info *info = DAXFS_SB(file_inode(file)->i_sb);
+
+	switch (cmd) {
+	case DAXFS_IOC_GET_DMABUF: {
+		int fd;
+
+		if (!info->dmabuf)
+			return -ENOENT;	/* Not a dma-buf mount */
+
+		get_dma_buf(info->dmabuf);
+		fd = dma_buf_fd(info->dmabuf, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			dma_buf_put(info->dmabuf);
+		return fd;
+	}
+	}
+	return -ENOTTY;
+}
+
+/* Only private mappings of base image data use the page cache */
+static int daxfs_read_folio(struct file *file, struct folio *folio)
+{
+	struct inode *inode = folio->mapping->host;
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	loff_t pos = folio_pos(folio);
+	loff_t end = min_t(loff_t, pos + PAGE_SIZE, i_size_read(inode));
+	void *dst = kmap_local_folio(folio, 0);
+	size_t done = 0;
+
+	while (pos + done < end) {
+		size_t len = 0;
+		s32 pcslot;
+		void *src = daxfs_base_file_data(info, inode, pos + done,
+						 end - pos - done, &len, &pcslot);
+
+		if (src && len)
+			memcpy(dst + done, src, len);
+		daxfs_pcache_put_page(info, pcslot);
+		if (!src || !len)
+			break;
+		done += len;
+	}
+	memset(dst + done, 0, PAGE_SIZE - done);
+	kunmap_local(dst);
+
+	folio_mark_uptodate(folio);
+	folio_unlock(folio);
+	return 0;
+}
+
+const struct address_space_operations daxfs_aops = {
+	.read_folio	= daxfs_read_folio,
+	.migrate_folio	= filemap_migrate_folio,
+};
+
+static int daxfs_fsync(struct file *file, loff_t start, loff_t end,
+		       int datasync)
+{
+	struct daxfs_info *info = DAXFS_SB(file_inode(file)->i_sb);
+
+	if (info->overlay) {
+		u64 ovl_offset = le64_to_cpu(info->super->overlay_offset);
+		u64 ovl_size = le64_to_cpu(info->super->overlay_size);
+
+		daxfs_mem_sync(info, daxfs_mem_ptr(info, ovl_offset),
+			       ovl_size);
+	}
+	return 0;
+}
+
+static int daxfs_file_open(struct inode *inode, struct file *file)
+{
+	daxfs_refresh_isize(inode, DAXFS_SB(inode->i_sb));
+	return 0;
+}
+
+const struct file_operations daxfs_file_ops = {
+	.open		= daxfs_file_open,
+	.llseek		= generic_file_llseek,
+	.read_iter	= daxfs_read_iter,
+	.write_iter	= daxfs_write_iter,
+	.splice_read	= copy_splice_read,
+	.mmap		= daxfs_file_mmap,
+	.fsync		= daxfs_fsync,
+	.unlocked_ioctl	= daxfs_ioctl,
+};
+
+static int daxfs_getattr(struct mnt_idmap *idmap,
+			 const struct path *path, struct kstat *stat,
+			 u32 request_mask, unsigned int query_flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+
+	daxfs_refresh_isize(inode, DAXFS_SB(inode->i_sb));
+	generic_fillattr(idmap, request_mask, inode, stat);
+	return 0;
+}
+
+const struct inode_operations daxfs_file_inode_ops = {
+	.getattr	= daxfs_getattr,
+	.setattr	= daxfs_setattr,
+};

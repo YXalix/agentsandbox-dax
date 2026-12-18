@@ -1,7 +1,7 @@
 #!/bin/bash
 # Two-guest sharing comparison for the read-only lower fs over one shared
 # virtio-pmem device: EROFS dax=always (the pmem mode) versus in-tree DAXFS
-# (patches/kernel/0006, mounted by guest-physical address).
+# (kernel/daxfs/, mounted by guest-physical address).
 #
 #   dev/daxfs-smoke.sh [erofs|daxfs] [kernel Image, default build/kernel/Image]
 #

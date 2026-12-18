@@ -1,0 +1,57 @@
+From: nashzhou <nashzhou@qq.com>
+Date: Sat, 19 Dec 2026 05:37:06 +0800
+Subject: [PATCH] fs: hook up the daxfs filesystem
+
+Add fs/daxfs to the build: fs/Kconfig sources fs/daxfs/Kconfig in the
+MISC_FILESYSTEMS section next to EROFS (new CONFIG_DAXFS_FS), and
+fs/Makefile descends into the directory.  DAXFS
+(https://github.com/multikernel/daxfs, GPL-2.0, commit 4831cfde)
+addresses its image directly by physical address (phys=/size= mount
+options), stores data offsets in on-media inodes, and needs no metadata
+derivation on the read path, so several kernels sharing the same physical
+memory (pmem, CXL, dma-buf) serve the same files with zero copies.
+Unlike the FS-DAX filesystems it never touches the DAX framework: the
+storage layer is memremap().
+
+The filesystem's sources are not part of this series.  They live in
+kernel/daxfs/ in the agentsandbox-dax repo, and scripts/build-kernel.sh
+copies them into fs/daxfs/ once the patch set is applied
+(scripts/apply-patches.sh treats that directory as a build overlay: it is
+excluded from the dirty-tree check and wiped before a replay).  Only this
+hook-up is a patch, because it edits files owned by the pristine tree.
+
+7.3.8 adaptations (upstream guards only reach 6.19), carried by the
+sources in kernel/daxfs/:
+- inode_operations.create lost its bool excl parameter; daxfs_create
+  drops it (the parameter was unused).
+- zap_vma_ptes() was removed; zap_special_vma_range() covers its only
+  remaining use (unmapping one PFNMAP PTE before reinserting it).
+---
+ fs/Kconfig  | 1 +
+ fs/Makefile | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/fs/Kconfig b/fs/Kconfig
+index cb033782c..ebfa18799 100644
+--- a/fs/Kconfig
++++ b/fs/Kconfig
+@@ -330,6 +330,7 @@ source "fs/romfs/Kconfig"
+ source "fs/pstore/Kconfig"
+ source "fs/ufs/Kconfig"
+ source "fs/erofs/Kconfig"
++source "fs/daxfs/Kconfig"
+ source "fs/vboxsf/Kconfig"
+ 
+ endif # MISC_FILESYSTEMS
+diff --git a/fs/Makefile b/fs/Makefile
+index 055dfc23d..b31cffd67 100644
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -124,6 +124,7 @@ obj-$(CONFIG_CEPH_FS)		+= ceph/
+ obj-$(CONFIG_PSTORE)		+= pstore/
+ obj-$(CONFIG_EFIVAR_FS)		+= efivarfs/
+ obj-$(CONFIG_EROFS_FS)		+= erofs/
++obj-$(CONFIG_DAXFS_FS)		+= daxfs/
+ obj-$(CONFIG_VBOXSF_FS)		+= vboxsf/
+ obj-$(CONFIG_ZONEFS_FS)		+= zonefs/
+ obj-$(CONFIG_BPF_LSM)		+= bpf_fs_kfuncs.o

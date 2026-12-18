@@ -11608,7 +11608,7 @@ z
     </g>
    </g>
    <g id="text_20">
-    <!-- Guest 内核 DAXFS（补丁 0007 / 0008 / 0009 / 0010） -->
+    <!-- Guest 内核 DAXFS（源码 kernel/daxfs/） -->
     <g style="fill: #0f172a" transform="translate(603.09504 465.767104) scale(0.106 -0.106)">
      <defs>
       <path id="NotoSansCJKsc-Bold-52ad" d="M 5370 2387 

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0
+config DAXFS_FS
+	tristate "DAXFS shared-memory filesystem"
+	help
+	  DAXFS is a filesystem that operates directly on DAX-capable
+	  byte-addressable shared memory (persistent memory, CXL memory,
+	  DMA buffers) without a block layer.  The image is addressed by
+	  physical address via the phys=/size= mount options, inode data
+	  offsets are stored in the on-media inodes, and the read path
+	  needs no metadata derivation, so multiple kernels sharing the
+	  same physical memory see the same files with zero copies.
+
+	  See <https://github.com/multikernel/daxfs> for the image format
+	  (mkdaxfs) and the full feature list.
+
+	  If unsure, say N.

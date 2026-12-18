@@ -29,15 +29,15 @@
 加 `--backing-pmem` 时，运行期使用两块以 ublk 为后端的 virtio-pmem：
 
 - **pmem0（`addr=0x2`，每沙箱私有 COW ublk over `region.raw`）**：存 superblock、base 元数据、overlay 和 **本沙箱私有 pcache**。daemon 以只读打开模板 `region.raw`，所有写操作（overlay 写入与 pcache 填充）按需落入本沙箱稀疏 `region-cow.raw`——既免去了整份 region 拷贝，又保证**即使 guest root 绕过 daxfs 直接 `dd` 写 `/dev/pmem0`，也只能篡改自己的 COW 副本，无法投毒其他沙箱或模板**。共享物理页对 guest 可写与跨沙箱可信不可兼得，因此可写区绝不跨沙箱共享。
-- **pmem1（`addr=0x4`，池化共享只读 direct-I/O ublk loop over `backing.img`）**：存 base 文件原始数据，guest 通过 `backing_phys=` 挂载（`patches/kernel/0008`）。`patches/kernel/0009` 让 base 文件读**跳过 pcache 槽位、直接从共享 `backing_mem` 拷到用户态**（base 数据不可变，无需槽位固定），`MAP_SHARED` 读缺页对页对齐数据直接插入 pmem1 的 PFN（同时把 `daxfs_file_mmap` 的判断从 `VM_SHARED` 修正为 `VM_MAYSHARE`：只读 `O_RDONLY + PROT_READ` 的 `MAP_SHARED` 会被内核清除 `VM_SHARED` 只留 `VM_MAYSHARE`，上游判断导致只读共享映射一直走私有拷贝）——既省掉一次 4 KiB 拷贝，又让纯读操作**完全不写 `region-cow.raw`（零 COW 写放大）**，guest 内 `Cached`/`Buffers` 零增长、16 MiB `MAP_SHARED` 读缺页 `MemFree` 仅降约 0.3 MiB（修复前约 16 MiB）（若只把 `backing=` 指到 `/dev/pmemN` 走 buffered 块读，仍会产生 guest 块设备缓存，计入 `/proc/meminfo` 的 `Buffers`）。
+- **pmem1（`addr=0x4`，池化共享只读 direct-I/O ublk loop over `backing.img`）**：存 base 文件原始数据，guest 通过 `backing_phys=` 挂载。guest 内核侧（`kernel/daxfs/`）让 base 文件读**跳过 pcache 槽位、直接从共享 `backing_mem` 拷到用户态**（base 数据不可变，无需槽位固定），`MAP_SHARED` 读缺页对页对齐数据直接插入 pmem1 的 PFN（同时把 `daxfs_file_mmap` 的判断从 `VM_SHARED` 修正为 `VM_MAYSHARE`：只读 `O_RDONLY + PROT_READ` 的 `MAP_SHARED` 会被内核清除 `VM_SHARED` 只留 `VM_MAYSHARE`，上游判断导致只读共享映射一直走私有拷贝）——既省掉一次 4 KiB 拷贝，又让纯读操作**完全不写 `region-cow.raw`（零 COW 写放大）**，guest 内 `Cached`/`Buffers` 零增长、16 MiB `MAP_SHARED` 读缺页 `MemFree` 仅降约 0.3 MiB（修复前约 16 MiB）（若只把 `backing=` 指到 `/dev/pmemN` 走 buffered 块读，仍会产生 guest 块设备缓存，计入 `/proc/meminfo` 的 `Buffers`）。
 
 **为什么 pcache 不做跨沙箱共享**：在 `--backing-pmem` 下，base 文件数据本身已经在全沙箱共享只读的 `backing.img` 里，daxfs pcache 只是它的二级副本——共享 pcache 只能省下「每沙箱一次 4 KiB 内存拷贝 + 本地缓存命中」，并不能减少底层数据副本（`backing.img` 本来就只有一份），却要引入「guest 可写共享元数据」的投毒面。只有 backing 是慢速块设备或远端懒加载存储时，pcache 才有明显的去重收益。
 
 daxfs 是**纯 guest 单写者**模型：每个沙箱持有自己的 region（COW 私有），base 数据只读共享，宿主机不再挂载 daxfs（out-of-tree host 模块与配套的跨侧 `d_revalidate`/mutation-epoch 机制已整体移除，对应旧 kernel 补丁 0007/0010 一并删除——该机制原为 host↔guest open-to-open 一致性设计，单写者模型下 VFS 自身的 dcache 维护足够，且 epoch 误失效曾是 base 目录上挂载点被盖住的根因）。`--backing-pmem` 模板构建用 `-C 16384` 把 pcache 限制为 64 MiB（guest `backing_phys=` 读已绕过 pcache，避免大镜像自动分配数 GiB 槽位）。
 
-面向 OSWorld 这类大型桌面 rootfs（约 36 万 inode、18 GiB 数据），`patches/kernel/0011` 与 `patches/mkdaxfs/0002` 解除了 split 模式的 4 GiB 上限并优化了构建扩展性：pcache tag 从 `(ino << 20) | pgoff20` 扩为 `(ino << 32) | pgoff32`（backing 上限 4 GiB → 16 TiB，ino 支持 64M-1，槽位磁盘布局不变；overlay 单文件 DATA key 仍用 per-file pgoff）；`mkdaxfs` 修复 `ALIGN` 32 位掩码截断 ≥4 GiB 文件的问题，用路径/硬链接哈希索引和按 inode 子项链表替换 O(N²) 链表扫描，backing 写出改为 `ftruncate` + 1 MiB 分块 `pread/pwrite`（不再对 18 GiB `MAP_SHARED` 做 `memset` 制造双倍脏页写回）。
+面向 OSWorld 这类大型桌面 rootfs（约 36 万 inode、18 GiB 数据），guest 内核侧 `kernel/daxfs/`（`pcache.c`）与 `patches/mkdaxfs/0002` 解除了 split 模式的 4 GiB 上限并优化了构建扩展性：pcache tag 从 `(ino << 20) | pgoff20` 扩为 `(ino << 32) | pgoff32`（backing 上限 4 GiB → 16 TiB，ino 支持 64M-1，槽位磁盘布局不变；overlay 单文件 DATA key 仍用 per-file pgoff）；`mkdaxfs` 修复 `ALIGN` 32 位掩码截断 ≥4 GiB 文件的问题，用路径/硬链接哈希索引和按 inode 子项链表替换 O(N²) 链表扫描，backing 写出改为 `ftruncate` + 1 MiB 分块 `pread/pwrite`（不再对 18 GiB `MAP_SHARED` 做 `memset` 制造双倍脏页写回）。
 
-`mkdaxfs` 由 `dev/build-mkdaxfs.sh` 构建：`build/dl/daxfs` 缺失时自动从 GitHub 浅拉取固定 commit `4831cfde`（可用 `DAXFS_REPO=<镜像地址>` 覆盖，走标准 `https_proxy` / git 代理配置）并打 `pristine` tag，`build/daxfs-tools` 是它的 git worktree，经 `scripts/apply-patches.sh` 叠加 `patches/mkdaxfs/0001..0003`，与内核/QEMU 共用同一套 stamp 校验与 reset+重放机制，`cmp -s` 幂等安装为 `build/bin/mkdaxfs`（无需宿主内核头文件）。mkdaxfs 与 guest 内置 `fs/daxfs`（kernel 0006）共享上游镜像的 `include/daxfs_format.h`，格式字段始终一致。
+`mkdaxfs` 由 `dev/build-mkdaxfs.sh` 构建：`build/dl/daxfs` 缺失时自动从 GitHub 浅拉取固定 commit `4831cfde`（可用 `DAXFS_REPO=<镜像地址>` 覆盖，走标准 `https_proxy` / git 代理配置）并打 `pristine` tag，`build/daxfs-tools` 是它的 git worktree，经 `scripts/apply-patches.sh` 叠加 `patches/mkdaxfs/0001..0005`，与内核/QEMU 共用同一套 stamp 校验与 reset+重放机制，`cmp -s` 幂等安装为 `build/bin/mkdaxfs`（无需宿主内核头文件）。mkdaxfs 的 `include/daxfs_format.h` 与 guest 内置 `fs/daxfs` 的 `daxfs_format.h`（源码在 `kernel/daxfs/`）是同一盘上布局的两份拷贝，格式字段需保持一致。
 
 验证：
 - `dev/daxfs-split-smoke.sh`：split 镜像直接作 guest rootfs（ublk loop → 只读 virtio-blk `backing=/dev/vda`），`switch_root` 后 base 读（marker/seed/busybox exec）正确，guest 内 write/mmap 写、tombstone 删、嵌套目录一致，并回归 daxfs base 目录上叠挂 tmpfs（`MOUNTPOINT-OK`）。
@@ -50,7 +50,7 @@ daxfs 是**纯 guest 单写者**模型：每个沙箱持有自己的 region（CO
 
 ### DAXFS 对照组（dev 层面）
 
-`patches/kernel/0006` 把上游 [DAXFS](https://github.com/multikernel/daxfs)（commit 4831cfde，GPL-2.0）vendor 成内置文件系统（`CONFIG_DAXFS_FS`），它不经过 DAX 框架，直接 `memremap` 物理地址、地址写死在 on-media inode。`dev/daxfs-smoke.sh [erofs|daxfs]` 用与 `pmem` 模式相同的共享 virtio-pmem 通道做两 guest A/B：两台 guest 分别以 `erofs ro,dax=always` 和 `mount -t daxfs -o phys=...,size=...`（物理地址取自 `/sys/bus/nd/devices/namespace0.0/{resource,size}`）挂载同一份镜像，验证读正确性、host `fincore` 单份驻留和跨 guest 页共享（pagemap 被内核清零时退回 smaps 驻留 + MAP_SHARED 语义）。结论速览：read() 路径两者都不占 per-guest page cache；DAXFS static 模式的 base 页 mmap fault 走 per-guest page cache（其合作式共享 pcache 需要 split 模式镜像），EROFS FS-DAX 则连 mmap fault 都直接落 pmem 页、guest RAM 只付少量 vmemmap 元数据。
+guest 内置的 `fs/daxfs` 把上游 [DAXFS](https://github.com/multikernel/daxfs)（commit 4831cfde，GPL-2.0）vendor 成内置文件系统（`CONFIG_DAXFS_FS`）——源码是仓库内的 `kernel/daxfs/`，`patches/kernel/0006` 只负责在 `fs/Kconfig`/`fs/Makefile` 挂接。它不经过 DAX 框架，直接 `memremap` 物理地址、地址写死在 on-media inode。`dev/daxfs-smoke.sh [erofs|daxfs]` 用与 `pmem` 模式相同的共享 virtio-pmem 通道做两 guest A/B：两台 guest 分别以 `erofs ro,dax=always` 和 `mount -t daxfs -o phys=...,size=...`（物理地址取自 `/sys/bus/nd/devices/namespace0.0/{resource,size}`）挂载同一份镜像，验证读正确性、host `fincore` 单份驻留和跨 guest 页共享（pagemap 被内核清零时退回 smaps 驻留 + MAP_SHARED 语义）。结论速览：read() 路径两者都不占 per-guest page cache；DAXFS static 模式的 base 页 mmap fault 走 per-guest page cache（其合作式共享 pcache 需要 split 模式镜像），EROFS FS-DAX 则连 mmap fault 都直接落 pmem 页、guest RAM 只付少量 vmemmap 元数据。
 
 ## 当前能力与限制
 
@@ -97,6 +97,8 @@ build/bin/mkdaxfs
 ```
 
 其中 `mkdaxfs` 由 `make daxfs`（`dev/build-mkdaxfs.sh`）生成——patched 上游 daxfs 工具树，与宿主内核版本无关。
+
+内核源码树 `build/linux-7.3.8` 由 `linux-7.3.8` tarball 解压后叠加 `patches/kernel/`（上游 FS-DAX 共享 vmemmap 系列与两行 daxfs 挂接）构成。daxfs 文件系统本身是仓库内的真实源码 `kernel/daxfs/`（vendor 自上游 DAXFS 并持续修改），`scripts/build-kernel.sh` 每次构建把它按内容比较拷进源码树的 `fs/daxfs/`：要改 daxfs 直接改 `kernel/daxfs/` 再 `make kernel`，不要改源码树里的副本（下次构建会被覆盖），也不要为它出补丁。
 
 QEMU 和内核构建脚本还会为 clangd 生成编译数据库，并复制到各自的源码根目录；内核的 clangd 配置由 `kernel/clangd.config` 同步为源码根目录的 `.clangd`（剔除 x86 专有编译参数）：
 
@@ -322,6 +324,7 @@ python -m benchmark.agent_replay.runner developer bench \
 - **回归测试统一入口**：`make smoke`（免 root 快集：pmem-vmemmap / erofs-ishare / erofs-daxfs-share / daxfs-share / daxfs-backing-pmem）与 `make smoke-all`（追加 root 集：daxfs-split-rootfs / product-cow-isolation，非 root 调用时对 root 集自动 `sudo -n -E` 重跑）。底层是 `dev/selftest.sh`：`--list` 自描述，`--keep` 保留现场（`SMOKE_KEEP=1`），每套日志落在 `build/selftest/last/<suite>.log`，判定只看退出码（约定 `0`=通过、`97`=前置缺失跳过并打印 HINT、其余=失败），不做任何输出解析。osworld、pmem-shared、sdk-smoke 前置在仓库之外，列为 external 手工运行。
 - `dev/osworld-smoke.py <suite目录> <OSWorld镜像>`：OSWorld 单/多轨迹回放、guest/host/pagecache 采样、HTML 报告与 summary；`--stage check|build|mock|replay|bench|ab|report|all` 支持分阶段执行，`--mode {pmem,ublk,daxfs}` 选择 rootfs 模式，结果按 `<输出根目录>/<mode>/` 隔离；`ab` 默认跑 ublk/pmem 同参数多沙箱 A/B，加 `--ab-modes pmem,daxfs` 可对比 pmem 与 daxfs（`--backing-pmem`）并输出内存节省对比图；`ab` 会校验并复用配置匹配且未旧于当前内核/QEMU 的模板（支持先单模式 `--stage replay` 冒烟再直接跑 `ab`），`--force` 仅重跑 bench，`--rebuild` 强制重建模板，详见脚本头部说明和 `docs/osworld-single-trace.md`。注意 OSWorld 轨迹全是 GUI 桌面操作，且 TCG 下 daxfs 冷启动 GNOME 超过镜像内 `start-desktop.sh` 写死的 40 s 等待上限会导致 `osworld-desktop.service` 重启循环，桌面性能对比建议在 KVM 上进行。
 - `make rebuild-templates`（`dev/rebuild-templates.sh`）：内核或 QEMU 变更后重建过期模板——每个模板的 `meta.json` 记录着自己完整的构建 argv（`asdax template build` 自动写入），重建即原参数重放；`--check` 只查快照新鲜度，`--all` 全量，需要 root。
+- `dev/kernel-ab.sh`：生成 A/B 基线内核——移除某个补丁（`dev/kernel-ab.sh 0005`）或换用另一个 git ref 的 `kernel/daxfs/`（`dev/kernel-ab.sh daxfs:<ref>`）来构建，基线落 `build/ab/<slug>/Image`，随后自动还原规范内核。
 - `dev/sdk-smoke.py`：E2B SDK 端到端冒烟。
 - `dev/tools/coredump_peek.py`：aarch64 guest coredump 摘要工具。
 - `plans/handoffs/`：历史调查和交接记录，其中旧 `blk` 名称对应当前 `ublk` 模式，命令应以本 README 和当前 `--help` 为准。

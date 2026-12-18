@@ -12,8 +12,8 @@
 #   0002 mkdaxfs: scale split builds past 4 GiB / 100k inodes
 #
 # The former host-side daxfs kernel module is gone: the guest mounts the
-# in-tree fs/daxfs from patches/kernel/0006 and nothing mounts daxfs on the
-# host anymore.  mkdaxfs still builds from the upstream tree so its
+# in-tree fs/daxfs (sources in kernel/daxfs/) and nothing mounts daxfs on
+# the host anymore.  mkdaxfs still builds from the upstream tree so its
 # include/daxfs_format.h stays in lockstep with the guest's vendored copy.
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"

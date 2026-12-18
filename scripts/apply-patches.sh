@@ -1,7 +1,7 @@
 #!/bin/bash
 # Shared patch-set sync for the pristine-tagged source trees (build-qemu.sh,
 # build-kernel.sh).  Usage:
-#   apply-patches.sh <src-dir> <patches-dir> <stamp-file>
+#   apply-patches.sh <src-dir> <patches-dir> <stamp-file> [overlay-dir...]
 #
 # The stamp holds "<patch-set sha256> <HEAD sha>", both written right after
 # a successful sync: the first is the sha256 chain over the patch files
@@ -12,6 +12,12 @@
 # they replay and heal instead.  Each replay touches the files the patches
 # change, so the following ninja/kbuild step incrementally rebuilds those —
 # the stamp is what keeps repeated builds from replaying at all.
+#
+# An overlay dir (relative to <src-dir>) is populated by the caller after
+# the sync rather than by the patches — build-kernel.sh copies kernel/daxfs/
+# into fs/daxfs.  It never counts as dirty, `git clean` leaves it alone, and
+# a replay wipes it first so a patch that adds files there (an older patch
+# set, say) cannot collide with what the last build laid down.
 set -euo pipefail
 
 # Callers may pass relative paths, but `git -C "$SRC" am "$patch_file"`
@@ -25,13 +31,22 @@ STAMP_FILE="$(cd "$(dirname "$3")" && pwd)/$(basename "$3")"
 # Identity for the `git am` committer fields.
 GIT_ID=(-c user.name=asdax-build -c user.email=asdax@build.local -c commit.gpgsign=false)
 
+shift 3
+overlay_dirs=()
+for d in "$@"; do
+    d="${d#/}"; d="${d%/}"
+    [ -n "$d" ] && [ "$d" != "." ] || { echo "invalid overlay dir: '$1'" >&2; exit 1; }
+    overlay_dirs+=("$d")
+done
+
 patch_files=()
 while IFS= read -r f; do patch_files+=("$f"); done < <(compgen -G "$PATCHES_DIR/*.patch" | sort)
 stamp_now="$(for f in "${patch_files[@]}"; do sha256sum "$f"; done | sha256sum | cut -d' ' -f1)"
 
 # `compile_commands.json` is dropped into the trees by the build scripts and
 # `.clangd` holds local clangd flags; exclude both so neither counts as dirty
-# or gets removed by `git clean`.
+# or gets removed by `git clean`.  The overlay dirs are excluded for the same
+# reason (a trailing slash makes each pattern a directory match).
 # Resolve via git so linked worktrees (.git is a file, info/exclude lives in
 # the common dir) work the same as standalone clones.
 exclude_file="$(git -C "$SRC" rev-parse --git-path info/exclude)"
@@ -40,7 +55,8 @@ case "$exclude_file" in
     *) exclude_file="$SRC/$exclude_file" ;;
 esac
 mkdir -p "$(dirname "$exclude_file")"
-for pattern in compile_commands.json .clangd; do
+exclude_patterns=(compile_commands.json .clangd "${overlay_dirs[@]/%//}")
+for pattern in "${exclude_patterns[@]}"; do
     grep -qxF "$pattern" "$exclude_file" 2>/dev/null ||
         printf '%s\n' "$pattern" >> "$exclude_file"
 done
@@ -67,6 +83,10 @@ git -C "$SRC" "${GIT_ID[@]}" am --abort >/dev/null 2>&1 || true
 rm -rf "$SRC/.git/rebase-apply" "$SRC/.git/rebase-merge"
 git -C "$SRC" reset --hard --quiet pristine
 git -C "$SRC" clean -fdq
+# `git clean` spares ignored files, so clear the overlay dirs by hand.
+for d in "${overlay_dirs[@]}"; do
+    rm -rf "$SRC/$d"
+done
 
 while IFS= read -r patch_file; do
     if ! git -C "$SRC" "${GIT_ID[@]}" am -q "$patch_file"; then
