@@ -2,3 +2,4 @@
 /target/
 /dev/tcg-debug/
 /plans/
+/.zcode/
