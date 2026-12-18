@@ -37,9 +37,6 @@ pub enum Mode {
     /// metadata, overlay and pcache in a writable virtio-pmem region, file
     /// data on either a read-only virtio-blk disk served by a ublk loop or
     /// (with `--backing-pmem`) a second shared read-only virtio-pmem device.
-    /// The host mounts the same region + backing, so the guest root
-    /// filesystem is a workspace the host can run classified-pure SDK
-    /// commands against.
     Daxfs,
 }
 

@@ -240,6 +240,13 @@ pub struct BuildArgs {
     #[arg(long)]
     pub backing_pmem: bool,
 
+    /// Writable overlay pool inside the daxfs region (copy-up of modified
+    /// base files plus new files).  mkdaxfs defaults it to 64 MiB, which a
+    /// single toolchain cache fill (`go clean -cache && go build`) overflows
+    /// with ENOSPC — size it to the workload's write volume (daxfs only)
+    #[arg(long, default_value = "64M", value_parser = parse_size)]
+    pub overlay_pool: u64,
+
     /// Replace an existing template with the same name
     #[arg(long)]
     pub force: bool,
@@ -273,6 +280,10 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     anyhow::ensure!(
         !args.backing_pmem || args.mode == Mode::Daxfs,
         "--backing-pmem requires --mode daxfs"
+    );
+    anyhow::ensure!(
+        args.mode != Mode::Daxfs || args.overlay_pool.is_multiple_of(MIB),
+        "--overlay-pool must be a whole number of MiB"
     );
     if args.accel == Accel::Kvm {
         anyhow::ensure!(Path::new("/dev/kvm").exists(), "--accel kvm needs /dev/kvm");
@@ -444,8 +455,15 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                 let mnt = scratch.join("lower");
                 std::fs::create_dir_all(&mnt)?;
                 mount_lower(erofs, &mnt).await?;
-                let result =
-                    format_daxfs_split(cfg, &mnt, &backing, target, args.backing_pmem).await;
+                let result = format_daxfs_split(
+                    cfg,
+                    &mnt,
+                    &backing,
+                    target,
+                    args.backing_pmem,
+                    args.overlay_pool,
+                )
+                .await;
                 let unmounted = overlay::umount(&mnt);
                 result?;
                 unmounted?;
@@ -456,6 +474,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                     &backing,
                     target,
                     args.backing_pmem,
+                    args.overlay_pool,
                 )
                 .await?;
             }
@@ -619,13 +638,15 @@ async fn format_daxfs_split(
     region: &Path,
     backing: &Path,
     backing_pmem: bool,
+    overlay_pool: u64,
 ) -> Result<u64> {
     anyhow::ensure!(
         cfg.mkdaxfs.is_file(),
-        "mkdaxfs not found at {} (run make daxfs or dev/host-daxfs-module.sh tools)",
+        "mkdaxfs not found at {} (run make daxfs or dev/build-mkdaxfs.sh)",
         cfg.mkdaxfs.display()
     );
     std::fs::File::create(region)?;
+    let pool = overlay_pool.to_string();
     let mut args = vec![
         OsStr::new("-d"),
         rootfs.as_os_str(),
@@ -634,6 +655,9 @@ async fn format_daxfs_split(
     ];
     if backing_pmem {
         args.extend([OsStr::new("-C"), OsStr::new("16384")]);
+    }
+    if overlay_pool != 0 {
+        args.extend([OsStr::new("-O"), OsStr::new(&pool)]);
     }
     args.extend([OsStr::new("-o"), backing.as_os_str()]);
     util::run(&cfg.mkdaxfs, &args).await?;
@@ -996,6 +1020,7 @@ mod tests {
             disk: 8 << 30,
             upper_pmem: false,
             backing_pmem: true,
+            overlay_pool: 64 << 20,
             force: false,
         };
         validate_build(&args).unwrap();
@@ -1022,6 +1047,7 @@ mod tests {
             disk: 8 << 30,
             upper_pmem: false,
             backing_pmem: false,
+            overlay_pool: 64 << 20,
             force: false,
         };
         let err = validate_build(&args).unwrap_err();

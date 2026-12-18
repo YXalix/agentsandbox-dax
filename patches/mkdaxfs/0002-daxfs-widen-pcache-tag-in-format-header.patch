@@ -1,0 +1,40 @@
+From: nashzhou <nashzzhou@qq.com>
+Subject: [PATCH] daxfs: widen pcache tag page offset in the format header
+
+Split-mode pcache tags encode the cumulative backing-store page offset,
+so the 20-bit field capped backing images at 4 GiB.  Widen it to 32 bits
+(tag = (ino << 32) | pgoff32, up to 16 TiB) in the shared
+include/daxfs_format.h: mkdaxfs (patches/mkdaxfs/0003) references
+DAXFS_PCACHE_MAX_PGOFF, and the guest's vendored fs/daxfs carries the
+same change via patches/kernel/0011.  This is the format-header half of
+the former host-module widening patch; the module-only halves went away
+with the host daxfs module.
+---
+diff --git a/include/daxfs_format.h b/include/daxfs_format.h
+index 62ea7e0..83d8443 100644
+--- a/include/daxfs_format.h
++++ b/include/daxfs_format.h
+@@ -305,10 +305,17 @@ struct daxfs_ovl_dirlist_entry {
+ #define PCACHE_REFCNT_INC	4	/* Add to state_tag to increment refcount */
+ #define PCACHE_REFCNT_MAX	15
+ 
+-/* Multi-file tag encoding: tag = (ino << 20) | (pgoff & 0xFFFFF) */
+-#define PCACHE_TAG_MAKE(ino, pgoff)	((((__u64)(ino)) << 20) | ((pgoff) & 0xFFFFF))
+-#define PCACHE_TAG_INO(tag)		((tag) >> 20)
+-#define PCACHE_TAG_PGOFF(tag)		((tag) & 0xFFFFF)
++/*
++ * Multi-file pcache tag encoding: tag = (ino << 32) | (pgoff & 0xFFFFFFFF).
++ * In split mode pgoff is the cumulative backing-store page offset, so 20
++ * bits capped backing images at 4 GiB; 32 bits allow up to 16 TiB while
++ * ino still addresses 64M-1 inodes within the 58-bit tag.
++ */
++#define DAXFS_PCACHE_MAX_PGOFF	0xFFFFFFFFULL
++#define DAXFS_PCACHE_MAX_INO	((1ULL << 26) - 1)
++#define PCACHE_TAG_MAKE(ino, pgoff)	((((__u64)(ino)) << 32) | ((__u64)(pgoff) & 0xFFFFFFFFULL))
++#define PCACHE_TAG_INO(tag)		((tag) >> 32)
++#define PCACHE_TAG_PGOFF(tag)		((tag) & 0xFFFFFFFFULL)
+ 
+ #define PCACHE_PROBE_LEN	8
+ #define PCACHE_SWEEP_BATCH	64
+-- 
+2.43.0

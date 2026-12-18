@@ -10,10 +10,8 @@ OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
 * Linux aarch64；check/build/mock/replay/bench/ab/all 需要 root（ublk、loop 挂载、/proc）。
 * 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip、zstd、gcc；
   首次全量构建还需要内核/QEMU 的常规编译依赖。
-* daxfs 模式额外需要宿主内核头文件（/lib/modules/$(uname -r)/build）：
-  make artifacts（含 daxfs 目标）会构建 host daxfs.ko 与 patched mkdaxfs，
-  mock/replay/bench 前若未加载或模块过期会自动执行 load（用于挂载
-  host workspace 并拦截 hostexec 纯文件命令）。
+* daxfs 模式额外需要 mkdaxfs：make artifacts（含 daxfs 目标）会构建并安装到
+  build/bin/mkdaxfs（dev/build-mkdaxfs.sh，无需宿主内核头文件）。
 * 私有 registry 凭据沿用 Docker 配置。report 阶段只读已有结果，不需要 root、
   模板、服务或网络。
 * 有 /dev/kvm 时自动使用 KVM，否则使用 TCG。TCG 仅用于功能与内存结构验证，
@@ -52,9 +50,6 @@ OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
   - guest 缓存：base 文件 read() 直接从共享 backing_mem 拷到用户态，read() 与
     MAP_SHARED mmap() 均不分配 guest 页缓存，纯读对 region-cow.raw 零写入。
     guest 内仅一层 daxfs（无 overlayfs）。
-  - hostexec：host 挂载同一 region+backing 作为 workspace，E2B SDK Process.Start
-    中的纯文件命令（cat/grep/find/sed/ls/heredoc 写等白名单）直接在 host 执行，
-    路由计数记录在 summary 的 command_routes / hostexec 路由中。
 
 快速开始（单轨迹全流程）
 ========================
@@ -164,7 +159,7 @@ ab 复用模板时同理，需强制重建模板用 --rebuild）。
 comparison.* 和 charts/：
   run-config.json                   跨阶段一致的输入、模板参数与轨迹选择
   stages.jsonl                      每次阶段执行的状态、耗时和错误
-  summary.json / summary.md         最近一次执行及已有回放/并发的汇总与 command_routes
+  summary.json / summary.md         最近一次执行及已有回放/并发的汇总
   logs/                             各阶段命令日志、serve.log、benchmark-serve.log
   mock/                             mock 的批次、任务与调度产物
   replay/tasks/<任务>/replay-result.json
@@ -213,12 +208,8 @@ comparison.* 和 charts/：
   COW 设备（rootfs/region/memory）由 daemon 以 buffered I/O 打开，fincore 反映
   backing 文件的真实宿主机驻留；daxfs 的 backing.img 由 daemon 以 O_DIRECT 只读
   loop 打开，文件本身 fincore 恒接近 0，共享驻留应看 QEMU 的 pmem_backing VMA PSS。
-* hostexec 路由：asdax serve 日志中的 Process.Start 分类结果汇总为 command_routes
-  （host / guest / guest-interactive / guest-no-workspace）。注意当前全部 18 条
-  OSWorld ARM 轨迹均为 prepare.sh + runuser ... pyautogui GUI 操作，不命中纯文件
-  命令白名单，host 分流为 0 属预期；且 TCG 下 daxfs 冷启动 GNOME 可能超过镜像内
-  start-desktop.sh 写死的 40 s 等待上限导致桌面服务重启，OSWorld GUI 对比建议在
-  KVM 上进行。
+* TCG 下 daxfs 冷启动 GNOME 可能超过镜像内 start-desktop.sh 写死的 40 s 等待
+  上限导致桌面服务重启，OSWorld GUI 对比建议在 KVM 上进行。
 * guest 和 host 文件都有 wall_ts，host 另有 Unix timestamp；summary.json/md 汇总
   三类样本数、首尾值、峰值与采样错误。非零命令退出不必然代表轨迹失败，以
   replay-result.json 顶层 succeeded 为准；只有当前请求的阶段全部成功才返回 0。
@@ -306,22 +297,6 @@ def parse_ab_modes(value: str) -> tuple[str, str]:
             f"ab-modes must be two distinct modes from {','.join(MODES)}, got {value!r}"
         )
     return modes[0], modes[1]
-
-
-def command_routes(log_path: Path) -> dict[str, int]:
-    """Count hostexec routing decisions recorded by asdax serve."""
-    routes: dict[str, int] = {}
-    if not log_path.is_file():
-        return routes
-    marker = "host file command observed"
-    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if marker not in line:
-            continue
-        for field in line.split():
-            if field.startswith("route="):
-                route = field.split("=", 1)[1].strip('"')
-                routes[route] = routes.get(route, 0) + 1
-    return routes
 
 
 def positive_int(value: str) -> int:
@@ -1405,12 +1380,6 @@ class Smoke:
             raise StageError(
                 f"daxfs template {self.template} was not built with --backing-pmem"
             )
-        if self.mode == "daxfs" and not Path("/sys/module/daxfs").is_dir():
-            self.run_command(
-                "daxfs-module", [str(ROOT / "dev/host-daxfs-module.sh"), "load"]
-            )
-        if self.mode == "daxfs" and not Path("/sys/module/daxfs").is_dir():
-            raise StageError("host daxfs module failed to load")
         if self.trajectory is None:
             self.select_trajectory()
         if not self.trajectory.is_file():
@@ -1834,7 +1803,6 @@ class Smoke:
                 prepare_failure(document) is not None for document in documents
             ),
             "commands": sum(document.get("commands") or 0 for document in documents),
-            "command_routes": command_routes(self.log_dir / "benchmark-serve.log"),
             "guest_metrics": self.guest_summary(documents),
             "host_metrics": self.host_summary(self.benchmark_host_metrics),
             "pagecache_metrics": self.pagecache_summary(
@@ -1978,7 +1946,6 @@ class Smoke:
                     ),
                     f"- 沙箱创建：{replay['sandbox_create_sec']} s",
                     f"- 首命令到末命令：{replay['first_command_to_last_command_sec']} s",
-                    f"- hostexec 路由：`{command_routes(self.log_dir / 'serve.log')}`",
                     "",
                 ]
             )
@@ -1997,7 +1964,6 @@ class Smoke:
                     f"- 任务：{benchmark['tasks']}，成功 {benchmark['succeeded']}，失败 {benchmark['failed']}",
                     f"- base-count：{benchmark['base_count']}；ratios：{benchmark['ratios']}；repeats：{benchmark['repeats']}",
                     f"- Guest 样本：{benchmark['guest_metrics']['samples']}",
-                    f"- hostexec 路由：`{benchmark.get('command_routes', {})}`",
                     "",
                 ]
             )
@@ -2547,10 +2513,6 @@ class Smoke:
             "ratios": base_benchmark.get("ratios"),
             "repeats": base_benchmark.get("repeats"),
             "total_multiplier": base_benchmark.get("total_multiplier"),
-            "command_routes": {
-                base_mode: base_benchmark.get("command_routes", {}),
-                exp_mode: exp_benchmark.get("command_routes", {}),
-            },
             "batches": comparisons,
         }
 
@@ -2600,7 +2562,6 @@ class Smoke:
                 return "n/a"
             return f"{bytes_mib(first)}→{bytes_mib(peak)}"
 
-        routes = self.comparison.get("command_routes", {})
         lines = [
             f"# {base_mode} vs {exp_mode} 多沙箱内存 A/B",
             "",
@@ -2610,7 +2571,6 @@ class Smoke:
             "- 以下为各批采样窗口内的独立峰值差；各列可能来自不同采样时刻，不能把不同列直接相加。",
             "- RAM PSS 是 guest RAM VMA 在 host 上的实际物理页分摊；pmem host PSS 是所有 virtio-pmem VMA 的分摊（pmem: lower+upper；daxfs: pmem0 region + pmem1 backing）。",
             "- host used = MemTotal - MemAvailable；它把大部分可回收 page cache 视为可用，不等于全部驻留物理页。",
-            f"- hostexec 路由计数：{base_mode} `{routes.get(base_mode, {})}`；{exp_mode} `{routes.get(exp_mode, {})}`。",
             "",
             "| ratio/repeat | 并发 | RAM PSS 节省 MiB (%) | pmem lower/region PSS 节省 MiB (%) | pmem upper PSS 节省 MiB (%) | pmem backing PSS 节省 MiB (%) | pmem host PSS 节省 MiB (%) | 其他 PSS 节省 MiB (%) | QEMU 总 PSS 节省 MiB (%) | host used 节省 MiB (%) |",
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -2789,7 +2749,6 @@ class Smoke:
             key: comparison.get(key)
             for key in ("base_count", "ratios", "repeats", "total_multiplier")
         }
-        routes = comparison.get("command_routes", {})
         accel = json.loads((base_dir / "summary.json").read_text(encoding="utf-8")).get(
             "host", {}
         ).get("accel", "unknown")
@@ -2824,7 +2783,6 @@ a {{ color: #0969da; }}
 生成时间：{now_iso()}；加速方式：{accel}；并发参数：{config}；repeat 批次取均值。<br>
 {base_mode} 基线：<code>{base_dir}</code>（<a href="{base_mode}/benchmark/index.html">{base_mode} 单组报告</a>）；
 {exp_mode} 实验组：<code>{exp_dir}</code>（<a href="{exp_mode}/benchmark/index.html">{exp_mode} 单组报告</a>）。<br>
-hostexec 路由：{base_mode} <code>{routes.get(base_mode, {})}</code>；{exp_mode} <code>{routes.get(exp_mode, {})}</code>。
 </div>
 <div class="cards">{cards}</div>
 <div class="note">

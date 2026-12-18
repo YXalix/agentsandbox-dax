@@ -46,7 +46,7 @@ pub struct Artefacts {
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/mkfs.erofs"))]
     pub mkfs_erofs: PathBuf,
     #[arg(long, global = true, env = "ASDAX_MKDAXFS",
-          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/host-daxfs-module/tools/mkdaxfs"))]
+          default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/bin/mkdaxfs"))]
     pub mkdaxfs: PathBuf,
     #[arg(long, global = true, env = "ASDAX_STATE_DIR",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/state"))]

@@ -51,9 +51,10 @@ busybox:
 erofs:
 	cd "$(ROOT)" && scripts/build-erofs.sh
 
-# Host-side daxfs.ko (needs /lib/modules/$(uname -r)/build) and patched mkdaxfs.
+# Patched mkdaxfs image builder, installed as build/bin/mkdaxfs (no host
+# kernel headers needed).
 daxfs:
-	cd "$(ROOT)" && ./dev/host-daxfs-module.sh build
+	cd "$(ROOT)" && ./dev/build-mkdaxfs.sh
 
 initramfs:
 	cd "$(ROOT)" && $(MAKE) -C tools-image
