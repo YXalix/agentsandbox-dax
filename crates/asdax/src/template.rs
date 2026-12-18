@@ -41,6 +41,18 @@ const MIB: u64 = 1 << 20;
 /// huge-RAM hosts, which asdax VMs never are).
 pub(crate) const PMEM_ALIGN: u64 = 128 << 20;
 
+/// How a template was built: the exact `template build` argument vector a
+/// rebuild needs.  Recorded so a kernel or QEMU change can rebuild every
+/// template from its own metadata (dev/rebuild-templates.sh) instead of
+/// rediscovering the source image and flags.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BuildRecord {
+    /// Full argument vector (without the binary), always including --force.
+    pub argv: Vec<String>,
+    /// Short provenance, e.g. `image:<registry ref>` or `rootfs:<path>`.
+    pub source: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TemplateMeta {
     pub name: String,
@@ -96,6 +108,10 @@ pub struct TemplateMeta {
     pub upper_pmem: bool,
     /// The image's ENV, WORKDIR and USER, handed to envd when a sandbox starts.
     pub image: ImageSettings,
+    /// Recorded build arguments; absent for templates built before the field
+    /// existed (rebuild them once to add it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildRecord>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -297,6 +313,72 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     Ok(())
 }
 
+/// Whole-bytes to the "--memory"-style flag value ("4G", "512M", bytes).
+fn size_arg(bytes: u64) -> String {
+    if bytes % (1024 * MIB) == 0 {
+        format!("{}G", bytes / (1024 * MIB))
+    } else if bytes % MIB == 0 {
+        format!("{}M", bytes / MIB)
+    } else {
+        bytes.to_string()
+    }
+}
+
+fn build_record(args: &BuildArgs) -> BuildRecord {
+    fn push(argv: &mut Vec<String>, flag: &str, value: &str) {
+        argv.push(flag.to_string());
+        argv.push(value.to_string());
+    }
+    // The full subcommand path, so replaying the argv against the binary
+    // works verbatim (dev/rebuild-templates.sh).
+    let mut argv = vec![
+        "template".to_string(),
+        "build".to_string(),
+        "--name".to_string(),
+        args.name.clone(),
+        "--mode".to_string(),
+        args.mode.name().to_string(),
+        "--memory".to_string(),
+        size_arg(args.memory),
+        "--smp".to_string(),
+        args.smp.to_string(),
+        "--disk".to_string(),
+        size_arg(args.disk),
+        "--accel".to_string(),
+        args.accel.name().to_string(),
+        "--lower".to_string(),
+        args.lower.name().to_string(),
+    ];
+    if let Some(image) = &args.image {
+        push(&mut argv, "--image", image);
+    }
+    if let Some(rootfs) = &args.rootfs {
+        push(&mut argv, "--rootfs", &rootfs.display().to_string());
+    }
+    if let Some(customize) = &args.customize {
+        push(&mut argv, "--customize", &customize.display().to_string());
+    }
+    for (key, value) in &args.env {
+        push(&mut argv, "--env", &format!("{key}={value}"));
+    }
+    if args.upper_pmem {
+        argv.push("--upper-pmem".to_string());
+    }
+    if args.backing_pmem {
+        argv.push("--backing-pmem".to_string());
+    }
+    if args.mode == Mode::Daxfs {
+        push(&mut argv, "--overlay-pool", &size_arg(args.overlay_pool));
+    }
+    argv.push("--force".to_string());
+    let source = match (&args.image, &args.rootfs) {
+        (Some(image), _) => format!("image:{image}"),
+        (_, Some(rootfs)) => format!("rootfs:{}", rootfs.display()),
+        _ => "unknown".to_string(),
+    };
+    BuildRecord { argv, source }
+}
+
 fn template_meta(
     args: &BuildArgs,
     backing: PathBuf,
@@ -328,6 +410,7 @@ fn template_meta(
         backing_pmem: args.backing_pmem,
         daxfs_backing_size,
         image,
+        build: Some(build_record(args)),
     })
 }
 
@@ -1131,6 +1214,7 @@ mod tests {
             daxfs_backing: None,
             daxfs_backing_size: 0,
             image: ImageSettings::default(),
+            build: None,
         }
     }
 

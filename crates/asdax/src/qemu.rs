@@ -667,6 +667,7 @@ mod tests {
             daxfs_backing: None,
             daxfs_backing_size: 0,
             image: ImageSettings::default(),
+            build: None,
         }
     }
 
