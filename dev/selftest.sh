@@ -31,6 +31,7 @@ SUITES=(
 # Not wired into the default sets: external preconditions (network, uv/e2b,
 # hours of runtime, or an already-running serve).  Run them by hand.
 EXTERNAL_HELP=(
+    "swb-replay        dev/replay.py --trajectory <stem>  (needs uv + e2b; traces/swe-bench)"
     "pmem-shared       dev/pmem-shared-smoke.sh   (needs uv + e2b, root serve)"
     "sdk-smoke         dev/sdk-smoke.py           (needs a running serve + uv/e2b)"
     "osworld-bench     dev/osworld-smoke.py       (staged benchmark, OCI image + suite)"

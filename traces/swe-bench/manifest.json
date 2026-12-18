@@ -1,0 +1,24 @@
+{
+  "kubernetes-sigs__cloud-provider-azure-892": {
+    "name": "swb-kubernetes-sigs-cloud-provider-azure-892",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-kubernetes-sigs-cloud-provider-azure:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-kubernetes-sigs-cloud-provider-azure-892",
+      "swb-kubernetes-sigs-cloud-provider-azure-892-ublk"
+    ]
+  },
+  "vaskoz__dailycodingproblem-go-763": {
+    "name": "swb-vaskoz-dailycodingproblem-go-763",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-vaskoz-dailycodingproblem-go:763-75b96f3",
+    "memory": "4G",
+    "overlay_pool": "2G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-vaskoz-dailycodingproblem-go-763",
+      "swb-vaskoz-dailycodingproblem-go-763-ublk"
+    ]
+  }
+}
