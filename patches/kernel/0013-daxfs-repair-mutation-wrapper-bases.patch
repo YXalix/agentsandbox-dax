@@ -1,53 +1,62 @@
-From c305f1e4b4aa8fa157083ac4473bc190710cffba Mon Sep 17 00:00:00 2001
-From: nashzhou <nashzzhou@qq.com>
-Date: Fri, 18 Dec 2026 09:58:38 +0800
+From 5b2f869694dee9444a93f4f9dfee9a9f6c8a86e9 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzhou@qq.com>
+Date: Fri, 18 Dec 2026 14:32:18 +0800
 Subject: [PATCH] daxfs: serialize overlay mutations per superblock
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
 
 The overlay format is shared-memory lock-free (CAS per word), but the
-multi-word sequences above it (alloc -> init -> publish, delete chains)
-are not transactional; concurrent copy-up/write load on one kernel was
-observed to corrupt the pool free lists (file content surfacing as
-freelist offsets -> page-fault oops in overlay_pool_alloc and stuck
-writers).  Deployments only ever have a single writer (the guest), so
-serialize all structural mutations (create/mkdir/unlink/rmdir/rename/
-symlink/link/setattr/write_iter) with a per-superblock mutex; reads stay
-lock-free.  rmdir/rename route their internal unlink through
-__daxfs_unlink to avoid re-taking the mutex.
+multi-word sequences above it — pool free-list alloc/free, hash inserts,
+alloc -> init -> publish chains, directory delete chains — are not
+transactional; concurrent copy-up/write load on one kernel was observed
+to corrupt the pool free lists (file content surfacing as freelist
+offsets -> page-fault oops in overlay_pool_alloc and stuck writers).
 
-Regenerated against the reduced series: the dcache revalidation/epoch
-machinery (0007/0010) is gone, so the mutation wrappers no longer anchor
-next to daxfs_d_revalidate.
+Serialize them with a per-superblock mutex (ovl_lock), scoped by path:
+directory mutations (create/mkdir/unlink/rmdir/rename/symlink/link) and
+->setattr hold it for the whole operation; write() serializes same-file
+writers on i_rwsem and takes ovl_lock only across the pool alloc and
+publish steps, so the memcpy/COW fill runs outside the global lock and
+writers to different files proceed in parallel; page-fault copy-ups
+(daxfs_dax_fault write faults and ->pfn_mkwrite) take the same narrow
+sections, which previously ran entirely unserialized.  Pure reads
+(lookup, readdir scans) stay lock-free.  rmdir/rename route their
+internal unlink through __daxfs_unlink to avoid re-taking the mutex.
 ---
- fs/daxfs/daxfs.h |  23 ++++++++
- fs/daxfs/dir.c   | 148 ++++++++++++++++++++++++++++++++++++++++++++---
- fs/daxfs/file.c  |  35 +++++++++++
+ fs/daxfs/daxfs.h |  26 ++++++++
+ fs/daxfs/dir.c   | 162 +++++++++++++++++++++++++++++++++++++++--------
+ fs/daxfs/file.c  |  92 ++++++++++++++++++++++++---
  fs/daxfs/super.c |   2 +
- 4 files changed, 199 insertions(+), 9 deletions(-)
+ 4 files changed, 247 insertions(+), 35 deletions(-)
 
 diff --git a/fs/daxfs/daxfs.h b/fs/daxfs/daxfs.h
-index 6d35169d1..d3fba4baa 100644
+index ea3d0806f..c8abb9ec7 100644
 --- a/fs/daxfs/daxfs.h
 +++ b/fs/daxfs/daxfs.h
-@@ -107,6 +107,18 @@ struct daxfs_info {
+@@ -105,6 +105,21 @@ struct daxfs_info {
  	/* Hash overlay (NULL if read-only) */
  	struct daxfs_overlay *overlay;
  
 +	/*
-+	 * Serializes all overlay structural mutations (dirent/inode/hash/
-+	 * dirlist/pool alloc+free) from this kernel.  The overlay format is
-+	 * shared-memory lock-free (CAS per word), but the multi-word
-+	 * sequences above it (alloc -> init -> publish, delete chains) are
-+	 * not transactional; concurrent copy-up/write load on one kernel was
-+	 * observed to corrupt the pool free lists (file content surfacing as
-+	 * freelist offsets -> page-fault oops in overlay_pool_alloc and
-+	 * stuck writers).  Reads stay lock-free.
++	 * Serializes the overlay's non-transactional multi-word sequences from
++	 * this kernel.  The overlay format is shared-memory lock-free (CAS per
++	 * word), but the sequences above it — pool free-list alloc/free, hash
++	 * inserts, alloc -> init -> publish chains, directory delete chains —
++	 * are not; concurrent structural load was observed to corrupt the pool
++	 * free lists (file content surfacing as freelist offsets -> page-fault
++	 * oops in overlay_pool_alloc and stuck writers).  Directory mutations
++	 * and ->setattr hold it for the whole operation; write() and page-fault
++	 * copy-ups hold it only across pool alloc/publish (the copies run
++	 * outside), with same-file writers serialized by i_rwsem.  Pure reads
++	 * (lookup, readdir scans) stay lock-free.
 +	 */
 +	struct mutex ovl_lock;
 +
  	/* Page cache for backing store mode */
  	struct daxfs_pcache *pcache;
  
-@@ -201,6 +213,17 @@ extern void daxfs_mem_sync(struct daxfs_info *info, void *ptr, size_t size);
+@@ -199,6 +214,17 @@ extern void daxfs_mem_sync(struct daxfs_info *info, void *ptr, size_t size);
   * ============================================================================
   */
  
@@ -66,11 +75,11 @@ index 6d35169d1..d3fba4baa 100644
  static inline bool daxfs_valid_base_ino(struct daxfs_info *info, u64 ino)
  {
 diff --git a/fs/daxfs/dir.c b/fs/daxfs/dir.c
-index 1f46518cc..1433b16fc 100644
+index 1f46518cc..4c017753d 100644
 --- a/fs/daxfs/dir.c
 +++ b/fs/daxfs/dir.c
-@@ -71,6 +71,18 @@ static bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
- 	return false;
+@@ -119,12 +119,41 @@ static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
+ 	return d_splice_alias(inode, dentry);
  }
  
 +static int __daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
@@ -86,9 +95,7 @@ index 1f46518cc..1433b16fc 100644
 +			  struct dentry *new_dentry, unsigned int flags);
 +
  /*
-  * Unified lookup: overlay first, then base image.
-  * If the overlay has a tombstone for this name, it's deleted.
-@@ -124,7 +136,24 @@ static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
+  * 7.3.8 adaptation: inode_operations.create dropped the bool excl
   * parameter that upstream <https://github.com/multikernel/daxfs> still
   * passes (excl was unused here, so simply remove it).
   */
@@ -114,7 +121,17 @@ index 1f46518cc..1433b16fc 100644
  			struct dentry *dentry, umode_t mode)
  {
  	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-@@ -174,7 +203,7 @@ static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
+@@ -133,9 +162,6 @@ static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
+ 	u64 new_ino;
+ 	int ret;
+ 
+-	if (!info->overlay)
+-		return -EROFS;
+-
+ 	if (dentry->d_name.len > DAXFS_NAME_MAX)
+ 		return -ENAMETOOLONG;
+ 
+@@ -174,7 +200,7 @@ static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
  	return 0;
  }
  
@@ -123,7 +140,17 @@ index 1f46518cc..1433b16fc 100644
  			 struct dentry *dentry, umode_t mode)
  {
  	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-@@ -222,6 +251,22 @@ static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+@@ -183,9 +209,6 @@ static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+ 	u64 new_ino;
+ 	int ret;
+ 
+-	if (!info->overlay)
+-		return -EROFS;
+-
+ 	if (dentry->d_name.len > DAXFS_NAME_MAX)
+ 		return -ENAMETOOLONG;
+ 
+@@ -222,6 +245,22 @@ static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
  	return 0;
  }
  
@@ -146,20 +173,21 @@ index 1f46518cc..1433b16fc 100644
  /*
   * ->mkdir changed from returning int to returning struct dentry * in
   * Linux 6.15 (a dentry may be substituted for the one passed in, NULL
-@@ -242,7 +287,22 @@ static int daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+@@ -242,15 +281,27 @@ static int daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
  }
  #endif
  
 -static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
 +static int daxfs_unlink(struct inode *dir,
 +			struct dentry *dentry)
-+{
-+	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-+	int ret;
-+
-+	if (!info->overlay)
-+		return -EROFS;
-+
+ {
+ 	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
+-	struct inode *inode = d_inode(dentry);
+ 	int ret;
+ 
+ 	if (!info->overlay)
+ 		return -EROFS;
+ 
 +	daxfs_ovl_lock(info);
 +	ret = __daxfs_unlink(dir, dentry);
 +	daxfs_ovl_unlock(info);
@@ -167,10 +195,15 @@ index 1f46518cc..1433b16fc 100644
 +}
 +
 +static int __daxfs_unlink(struct inode *dir, struct dentry *dentry)
- {
- 	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
- 	struct inode *inode = d_inode(dentry);
-@@ -316,7 +376,22 @@ static bool daxfs_dir_is_empty(struct daxfs_info *info, struct inode *dir)
++{
++	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
++	struct inode *inode = d_inode(dentry);
++	int ret;
++
+ 	ret = daxfs_overlay_delete_dirent(info, dir->i_ino,
+ 					  dentry->d_name.name,
+ 					  dentry->d_name.len);
+@@ -316,7 +367,22 @@ static bool daxfs_dir_is_empty(struct daxfs_info *info, struct inode *dir)
  	return true;
  }
  
@@ -194,7 +227,7 @@ index 1f46518cc..1433b16fc 100644
  {
  	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
  	struct inode *inode = d_inode(dentry);
-@@ -324,10 +399,29 @@ static int daxfs_rmdir(struct inode *dir, struct dentry *dentry)
+@@ -324,10 +390,29 @@ static int daxfs_rmdir(struct inode *dir, struct dentry *dentry)
  	if (!daxfs_dir_is_empty(info, inode))
  		return -ENOTEMPTY;
  
@@ -202,9 +235,8 @@ index 1f46518cc..1433b16fc 100644
 +	/* Unlink without re-taking the overlay mutex: __daxfs_rmdir runs via
 +	 * the daxfs_rmdir wrapper which already holds it. */
 +	return __daxfs_unlink(dir, dentry);
- }
- 
--static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
++}
++
 +static int daxfs_symlink(struct mnt_idmap *idmap,
 +			struct inode *dir,
 +			struct dentry *dentry,
@@ -220,13 +252,24 @@ index 1f46518cc..1433b16fc 100644
 +	ret = __daxfs_symlink(idmap, dir, dentry, symname);
 +	daxfs_ovl_unlock(info);
 +	return ret;
-+}
-+
+ }
+ 
+-static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 +static int __daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
  			 struct dentry *dentry, const char *target)
  {
  	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-@@ -399,7 +493,23 @@ static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
+@@ -337,9 +422,6 @@ static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
+ 	size_t target_len = strlen(target);
+ 	int ret;
+ 
+-	if (!info->overlay)
+-		return -EROFS;
+-
+ 	if (dentry->d_name.len > DAXFS_NAME_MAX)
+ 		return -ENAMETOOLONG;
+ 
+@@ -399,7 +481,23 @@ static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
   * still lives only in the read-only base image, an overlay entry is
   * materialized from current VFS state first (same copy-up as ->setattr).
   */
@@ -251,7 +294,17 @@ index 1f46518cc..1433b16fc 100644
  		      struct dentry *dentry)
  {
  	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-@@ -473,7 +583,26 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
+@@ -408,9 +506,6 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
+ 	u32 new_nlink;
+ 	int ret;
+ 
+-	if (!info->overlay)
+-		return -EROFS;
+-
+ 	if (dentry->d_name.len > DAXFS_NAME_MAX)
+ 		return -ENAMETOOLONG;
+ 
+@@ -473,7 +568,26 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
   * overlay operations, the file is visible in both locations (harmless
   * duplication) rather than invisible in both (data loss).
   */
@@ -279,7 +332,16 @@ index 1f46518cc..1433b16fc 100644
  			struct dentry *old_dentry, struct inode *new_dir,
  			struct dentry *new_dentry, unsigned int flags)
  {
-@@ -491,7 +620,8 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
+@@ -482,16 +596,14 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
+ 	struct inode *target = d_inode(new_dentry);
+ 	int ret;
+ 
+-	if (!info->overlay)
+-		return -EROFS;
+-
+ 	if (flags & ~RENAME_NOREPLACE)
+ 		return -EINVAL;
+ 
  	if (target) {
  		if (flags & RENAME_NOREPLACE)
  			return -EEXIST;
@@ -290,10 +352,59 @@ index 1f46518cc..1433b16fc 100644
  			return ret;
  	}
 diff --git a/fs/daxfs/file.c b/fs/daxfs/file.c
-index 990fa0a21..fecd75e88 100644
+index 990fa0a21..9127762d8 100644
 --- a/fs/daxfs/file.c
 +++ b/fs/daxfs/file.c
-@@ -390,7 +390,26 @@ static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
+@@ -340,16 +340,21 @@ static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
+ 		return;
+ 	}
+ 
+-	/* Batch allocate entries from pool (no hash insert yet) */
++	/* Batch allocate entries from pool (no hash insert yet).  The pool
++	 * free-list pop is one of the non-transactional sequences guarded by
++	 * ovl_lock; the copies below run outside it. */
++	daxfs_ovl_lock(info);
+ 	reserved = daxfs_overlay_alloc_pages_batch(info, inode->i_ino,
+ 						   first_pgoff, npages,
+ 						   pages, pool_offs);
++	daxfs_ovl_unlock(info);
+ 	if (reserved == 0)
+ 		goto out;
+ 
+ 	/*
+-	 * Fill each page, publish to hash table, then cache.
+-	 * Skip base image lookup when inode has no base data.
++	 * Fill each reserved page, then publish all of them under one
++	 * ovl_lock section.  Skip base image lookup when inode has no
++	 * base data.
+ 	 */
+ 	for (i = 0; i < npages; i++) {
+ 		void *page = pages[i];
+@@ -377,31 +382,63 @@ static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
+ 		} else {
+ 			memset(page, 0, PAGE_SIZE);
+ 		}
++	}
++
++	/* Publish AFTER pages are fully initialised */
++	daxfs_ovl_lock(info);
++	for (i = 0; i < npages; i++) {
++		void *page = pages[i];
++		u64 pgoff = first_pgoff + i;
++
++		if (!page)
++			continue;
+ 
+-		/* Publish AFTER page is fully initialised */
+ 		page = daxfs_overlay_publish_page(info, inode->i_ino,
+ 						  pgoff, pool_offs[i], page);
+ 		if (page)
+ 			xa_store(&di->ovl_pages, pgoff, page, GFP_KERNEL);
+ 	}
++	daxfs_ovl_unlock(info);
+ 
+ out:
+ 	kfree(pool_offs);
  	kfree(pages);
  }
  
@@ -302,47 +413,149 @@ index 990fa0a21..fecd75e88 100644
 +			   struct iattr *attr);
 +
  static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
-+{
-+	struct inode *inode = file_inode(iocb->ki_filp);
-+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
-+	ssize_t ret;
-+
-+	if (!info->overlay)
-+		return -EROFS;
-+
-+	daxfs_ovl_lock(info);
+ {
+ 	struct inode *inode = file_inode(iocb->ki_filp);
+ 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+-	loff_t pos;
+-	size_t len;
+-	size_t total = 0;
+ 	ssize_t ret;
+ 
+ 	if (!info->overlay)
+ 		return -EROFS;
+ 
++	/*
++	 * Same-file writers serialize on i_rwsem (POSIX write ordering and
++	 * consistent size updates); the overlay mutation sections inside take
++	 * ovl_lock only briefly, so writers to different files run in
++	 * parallel.
++	 */
++	inode_lock(inode);
 +	ret = __daxfs_write_iter(iocb, from);
-+	daxfs_ovl_unlock(info);
++	inode_unlock(inode);
 +	return ret;
 +}
 +
 +static ssize_t __daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
- {
- 	struct inode *inode = file_inode(iocb->ki_filp);
- 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
-@@ -512,6 +531,22 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
- 
- static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
- 			 struct iattr *attr)
 +{
-+	struct inode *inode = d_inode(dentry);
++	struct inode *inode = file_inode(iocb->ki_filp);
 +	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
-+	int ret;
++	loff_t pos;
++	size_t len;
++	size_t total = 0;
++	ssize_t ret;
 +
-+	if (!info->overlay)
-+		return -EROFS;
-+
+ 	/*
+ 	 * Enforces s_maxbytes, RLIMIT_FSIZE and O_LARGEFILE. It also performs
+ 	 * the O_APPEND repositioning that the VFS leaves to ->write_iter,
+@@ -436,9 +473,13 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 		if (!page) {
+ 			u64 pool_off;
+ 
+-			/* Allocate new overlay page (pool only, not published) */
++			/* Allocate new overlay page (pool only, not published).
++			 * Pool free-list pop is exclusive, so it holds ovl_lock;
++			 * the COW fill below runs outside it. */
++			daxfs_ovl_lock(info);
+ 			page = daxfs_overlay_alloc_page(info, inode->i_ino,
+ 							pgoff, &pool_off);
++			daxfs_ovl_unlock(info);
+ 			if (!page)
+ 				return total ? total : -ENOSPC;
+ 
+@@ -466,9 +507,11 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 			}
+ 
+ 			/* Publish to hash table AFTER COW is complete */
++			daxfs_ovl_lock(info);
+ 			page = daxfs_overlay_publish_page(info, inode->i_ino,
+ 							  pgoff, pool_off,
+ 							  page);
++			daxfs_ovl_unlock(info);
+ 			if (!page)
+ 				return total ? total : -ENOSPC;
+ 
+@@ -515,13 +558,30 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ {
+ 	struct inode *inode = d_inode(dentry);
+ 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+-	struct daxfs_ovl_inode_entry ie;
+-	struct daxfs_ovl_inode_entry *existing;
+ 	int ret;
+ 
+ 	if (!info->overlay)
+ 		return -EROFS;
+ 
++	/* Serialize against concurrent write() on the same inode (size
++	 * updates) and hold the overlay mutex across the mutation sequence. */
++	inode_lock(inode);
 +	daxfs_ovl_lock(info);
 +	ret = __daxfs_setattr(idmap, dentry, attr);
 +	daxfs_ovl_unlock(info);
++	inode_unlock(inode);
 +	return ret;
 +}
 +
 +static int __daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 +			 struct iattr *attr)
- {
- 	struct inode *inode = d_inode(dentry);
- 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
++{
++	struct inode *inode = d_inode(dentry);
++	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
++	struct daxfs_ovl_inode_entry ie;
++	struct daxfs_ovl_inode_entry *existing;
++	int ret;
++
+ 	ret = setattr_prepare(idmap, dentry, attr);
+ 	if (ret)
+ 		return ret;
+@@ -661,8 +721,12 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
+ 		if (!data) {
+ 			u64 pool_off;
+ 
++			/* Pool free-list pop is exclusive: hold ovl_lock;
++			 * the COW copy runs outside it. */
++			daxfs_ovl_lock(info);
+ 			data = daxfs_overlay_alloc_page(info, inode->i_ino,
+ 							pgoff, &pool_off);
++			daxfs_ovl_unlock(info);
+ 			if (data) {
+ 				/* COW from base BEFORE publishing */
+ 				size_t base_len;
+@@ -676,8 +740,10 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
+ 				daxfs_pcache_put_page(info, pcslot);
+ 
+ 				/* Publish AFTER COW */
++				daxfs_ovl_lock(info);
+ 				data = daxfs_overlay_publish_page(info,
+ 					inode->i_ino, pgoff, pool_off, data);
++				daxfs_ovl_unlock(info);
+ 				if (data)
+ 					xa_store(&DAXFS_I(inode)->ovl_pages,
+ 						 pgoff, data, GFP_KERNEL);
+@@ -750,8 +816,12 @@ static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
+ 	if (!data) {
+ 		u64 pool_off;
+ 
++		/* Pool free-list pop is exclusive: hold ovl_lock;
++		 * the COW copy runs outside it. */
++		daxfs_ovl_lock(info);
+ 		data = daxfs_overlay_alloc_page(info, inode->i_ino,
+ 						pgoff, &pool_off);
++		daxfs_ovl_unlock(info);
+ 		if (data) {
+ 			size_t base_len;
+ 			void *base;
+@@ -763,8 +833,10 @@ static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
+ 			daxfs_copy_page(data, base, base_len);
+ 			daxfs_pcache_put_page(info, pcslot);
+ 
++			daxfs_ovl_lock(info);
+ 			data = daxfs_overlay_publish_page(info,
+ 				inode->i_ino, pgoff, pool_off, data);
++			daxfs_ovl_unlock(info);
+ 			if (data)
+ 				xa_store(&DAXFS_I(inode)->ovl_pages, pgoff,
+ 					 data, GFP_KERNEL);
 diff --git a/fs/daxfs/super.c b/fs/daxfs/super.c
 index db8facff8..75da6c747 100644
 --- a/fs/daxfs/super.c

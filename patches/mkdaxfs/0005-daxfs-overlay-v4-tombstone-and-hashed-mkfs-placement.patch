@@ -1,0 +1,113 @@
+From ef66d57827c457d1ac490b4db2d21bc7be9dcec3 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzhou@qq.com>
+Date: Fri, 18 Dec 2026 15:13:10 +0800
+Subject: [PATCH] daxfs: overlay version 4 (tombstone states) and hashed mkfs
+ placement
+
+Two coordinated changes for the kernel-side reclamation patch (0015):
+
+- Bump DAXFS_OVERLAY_VERSION to 4 and widen the bucket state to two bits
+  (FREE=0, USED=1, DELETED=2, key shifted to bits[63:2], 62-bit keys).
+  The kernel tombstones entries on reclaim; version < 4 images are
+  rejected at mount since their keys use the old encoding.
+
+- Place the mkfs-time root inode entry with the same hash_64 golden-ratio
+  index the kernel uses since the hashed-placement change.  It was still
+  written at the verbatim key index, leaving it unfindable after mount.
+---
+ include/daxfs_format.h | 23 +++++++++++++++--------
+ tools/mkdaxfs.c        | 14 ++++++++++++--
+ 2 files changed, 27 insertions(+), 10 deletions(-)
+
+diff --git a/include/daxfs_format.h b/include/daxfs_format.h
+index bb3e0d9..ca984b5 100644
+--- a/include/daxfs_format.h
++++ b/include/daxfs_format.h
+@@ -132,8 +132,12 @@ struct daxfs_dirent {
+  * sequence collide on the same bucket run; with no reclaim on unlink each
+  * later insert degraded into a linear scan of the previous files' cluster
+  * (quadratic fill).  The kernel rejects version < 3 at mount.
++ *
++ * Version 4: 2-bit bucket state with a DELETED tombstone, so entries can
++ * be reclaimed (pool page back to the free list, slot reusable) without
++ * breaking probe chains.  Keys shrink from 63 to 62 bits.
+  */
+-#define DAXFS_OVERLAY_VERSION	3
++#define DAXFS_OVERLAY_VERSION	4
+ 
+ /* Entry types stored in pool */
+ #define DAXFS_OVL_INODE		1
+@@ -152,26 +156,29 @@ struct daxfs_dirent {
+ 
+ /*
+  * Bucket: 16 bytes, open addressing with linear probing.
+- * state_key: bit[0] = state (FREE=0, USED=1), bits[63:1] = key
++ * state_key: bit[1:0] = state (FREE=0, USED=1, DELETED=2), bits[63:2] = key.
++ * DELETED is a tombstone: lookups skip it and keep probing; inserts may
++ * reclaim the slot.
+  */
+ struct daxfs_overlay_bucket {
+-	__le64 state_key;	/* CAS target: bit0=USED, bits[63:1]=key */
++	__le64 state_key;	/* CAS target: bit[1:0]=state, bits[63:2]=key */
+ 	__le64 value;		/* Pool offset of entry */
+ };
+ 
+ #define DAXFS_OVL_FREE		0
+ #define DAXFS_OVL_USED		1
++#define DAXFS_OVL_DELETED	2
+ 
+-#define DAXFS_OVL_STATE(v)	((v) & 1)
+-#define DAXFS_OVL_KEY(v)	((v) >> 1)
+-#define DAXFS_OVL_MAKE(state, key)	(((key) << 1) | (state))
++#define DAXFS_OVL_STATE(v)	((v) & 3)
++#define DAXFS_OVL_KEY(v)	((v) >> 2)
++#define DAXFS_OVL_MAKE(state, key)	(((key) << 2) | (state))
+ 
+ /*
+- * Key encoding (63 bits):
++ * Key encoding (62 bits):
+  *   DATA:    (ino << 20) | (pgoff & 0xFFFFF)   — pgoff must be < 0xFFFFE
+  *   INODE:   (ino << 20) | 0xFFFFF             — sentinel
+  *   DIRLIST: (ino << 20) | 0xFFFFE             — sentinel
+- *   DIRENT:  hash(parent_ino, name)            — 63-bit FNV-1a variant
++ *   DIRENT:  hash(parent_ino, name)            — 62-bit FNV-1a variant
+  */
+ #define DAXFS_OVL_MAX_PGOFF			0xFFFFDULL	/* Max valid pgoff for DATA keys */
+ #define DAXFS_OVL_KEY_DATA(ino, pgoff)		((((__u64)(ino)) << 20) | ((pgoff) & 0xFFFFF))
+diff --git a/tools/mkdaxfs.c b/tools/mkdaxfs.c
+index f85aaa7..5b14647 100644
+--- a/tools/mkdaxfs.c
++++ b/tools/mkdaxfs.c
+@@ -523,6 +523,16 @@ static uint32_t calc_ilog2(uint32_t v)
+ 	return r;
+ }
+ 
++/*
++ * Mirror the kernel's hash_64 (golden-ratio multiply, include/linux/hash.h):
++ * bucket placement must match the kernel's overlay_key_index(), or entries
++ * written at mkfs time would be unfindable after mount.
++ */
++static uint32_t overlay_key_hash(uint64_t key, uint32_t bits)
++{
++	return (uint32_t)((key * 0x61C8864680B583EBull) >> (64 - bits));
++}
++
+ static size_t calculate_pcache_region_size(uint32_t slot_count)
+ {
+ 	uint64_t meta_size = ALIGN((uint64_t)slot_count * sizeof(struct daxfs_pcache_slot),
+@@ -953,10 +963,10 @@ static int write_empty_image(void *mem, size_t mem_size,
+ 		ohdr->pool_alloc = htole64(
+ 			ALIGN(sizeof(struct daxfs_ovl_inode_entry), 8));
+ 
+-		/* Insert into hash table */
++		/* Insert into hash table (same placement as the kernel) */
+ 		key = DAXFS_OVL_KEY_INODE(DAXFS_ROOT_INO);
+ 		buckets = mem + overlay_offset + block_size;
+-		idx = (uint32_t)(key & (overlay_buckets - 1));
++		idx = overlay_key_hash(key, calc_ilog2(overlay_buckets));
+ 		buckets[idx].state_key = htole64(DAXFS_OVL_MAKE(
+ 			DAXFS_OVL_USED, key));
+ 		buckets[idx].value = htole64(pool_off);
+-- 
+2.56.1
+

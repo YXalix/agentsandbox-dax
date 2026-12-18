@@ -1,7 +1,7 @@
-From 85e059a38b3c966b42d50dad77df2614f877d2d4 Mon Sep 17 00:00:00 2001
+From d907990ecade10cee2e3f69e5995b878ab08897b Mon Sep 17 00:00:00 2001
 From: asdax-build <asdax@build.local>
-Date: Wed, 16 Dec 2026 10:01:06 +0800
-Subject: [PATCH] daxfs: add backing_phys= mount source for split images
+Date: Fri, 18 Dec 2026 14:14:08 +0800
+Subject: [PATCH 8/9] daxfs: add backing_phys= mount source for split images
 
 Split-mode images keep file data in a flat backing file.  When that file
 is mapped into the guest as a second virtio-pmem device, reading it via
@@ -9,16 +9,21 @@ backing=/dev/pmemN still goes through buffered block reads (kernel_read),
 populating the guest's block-device page cache on every pcache miss.
 
 Add backing_phys= and backing_size= mount options: memremap() the backing
-region with MEMREMAP_WB and memcpy() pcache slots directly from it on a
-miss.  This bypasses the block layer and keeps guest page cache flat for
-base-file reads, while remaining coherent with a host that mounts the same
+region with MEMREMAP_WB so base-file reads can resolve straight out of
+it (next patch), bypassing the block layer and keeping the guest's page
+cache flat, while remaining coherent with a host that mounts the same
 backing file (read-only base data, shared overlay/pcache in region 0).
+---
+ fs/daxfs/dax_mem.c | 30 ++++++++++++++++++++++++++++++
+ fs/daxfs/daxfs.h   |  5 +++++
+ fs/daxfs/super.c   | 31 +++++++++++++++++++++++++++++++
+ 3 files changed, 66 insertions(+)
 
 diff --git a/fs/daxfs/dax_mem.c b/fs/daxfs/dax_mem.c
-index e1ab69ce6..c758ef0a8 100644
+index e1ab69ce6..c4683dc9b 100644
 --- a/fs/daxfs/dax_mem.c
 +++ b/fs/daxfs/dax_mem.c
-@@ -108,6 +108,32 @@ int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
+@@ -108,6 +108,33 @@ int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
  	return 0;
  }
  
@@ -29,8 +34,9 @@ index e1ab69ce6..c758ef0a8 100644
 + * @size: size of the backing region in bytes
 + *
 + * Used by split mode when the flat backing file lives in a second
-+ * virtio-pmem device: pcache fills copy straight out of this mapping instead
-+ * of issuing buffered block reads through the page cache.
++ * virtio-pmem device: base-file reads resolve straight out of this mapping
++ * (see daxfs_base_file_data) instead of issuing buffered block reads through
++ * the page cache.
 + */
 +int daxfs_mem_init_backing_phys(struct daxfs_info *info, phys_addr_t phys_addr,
 +				size_t size)
@@ -51,7 +57,7 @@ index e1ab69ce6..c758ef0a8 100644
  /**
   * daxfs_mem_exit - Release storage mapping
   * @info: filesystem info structure
-@@ -122,6 +148,9 @@ void daxfs_mem_exit(struct daxfs_info *info)
+@@ -122,6 +149,9 @@ void daxfs_mem_exit(struct daxfs_info *info)
  		memunmap(info->mem);
  	}
  	info->mem = NULL;
@@ -62,19 +68,10 @@ index e1ab69ce6..c758ef0a8 100644
  
  /**
 diff --git a/fs/daxfs/daxfs.h b/fs/daxfs/daxfs.h
-index 9524bcb3a..a9f7d9bd3 100644
+index e06127236..92902655a 100644
 --- a/fs/daxfs/daxfs.h
 +++ b/fs/daxfs/daxfs.h
-@@ -47,6 +47,8 @@ struct daxfs_pcache {
- 	struct task_struct *fill_thread;     /* Host kthread, NULL for spawn */
- 	struct file **backing_array;         /* O(1) lookup by ino, [0..max_ino] */
- 	u32 backing_array_size;              /* Number of entries in array */
-+	void *backing_mem;                   /* Direct-mapped backing store (backing_phys=) */
-+	u64 backing_size;                    /* Size of backing_mem in bytes */
- };
- 
- /*
-@@ -80,6 +82,9 @@ struct daxfs_info {
+@@ -80,6 +80,9 @@ struct daxfs_info {
  	size_t size;			/* Total size */
  	struct dma_buf *dmabuf;		/* held dma-buf reference (if mounted via fd) */
  	struct iosys_map dma_map;	/* vmap of dma-buf */
@@ -84,7 +81,7 @@ index 9524bcb3a..a9f7d9bd3 100644
  	char *name;			/* Mount name for identification */
  
  	/* VFS superblock back-pointer (for inode iteration) */
-@@ -180,6 +185,8 @@ extern int daxfs_mem_init_dmabuf(struct daxfs_info *info,
+@@ -185,6 +188,8 @@ extern int daxfs_mem_init_dmabuf(struct daxfs_info *info,
  				 struct file *dmabuf_file);
  extern int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
  			       size_t size);
@@ -93,91 +90,8 @@ index 9524bcb3a..a9f7d9bd3 100644
  extern void daxfs_mem_exit(struct daxfs_info *info);
  
  /* Pointer/offset conversion */
-diff --git a/fs/daxfs/pcache.c b/fs/daxfs/pcache.c
-index de6bee8c5..322c28533 100644
---- a/fs/daxfs/pcache.c
-+++ b/fs/daxfs/pcache.c
-@@ -82,18 +82,33 @@ static int pcache_fill_slot(struct daxfs_pcache *pc, u32 slot_idx, u64 tag)
- 	ssize_t n;
- 	u64 old_val, new_val;
- 
--	backing = pcache_find_backing(pc, ino);
--	if (!backing) {
--		/* No backing file — revert slot to FREE so it can be reused */
--		old_val = PCACHE_MAKE(PCACHE_STATE_PENDING, tag);
--		new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
--		if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) ==
--		    old_val)
--			pcache_dec_pending(pc->header);
--		return -ENOENT;
--	}
-+	if (pc->backing_mem) {
-+		if (pos > pc->backing_size || bsize > pc->backing_size - pos) {
-+			pr_err_ratelimited("daxfs: backing_phys read out of range ino=%llu pgoff=%llu\n",
-+					   ino, pgoff);
-+			old_val = PCACHE_MAKE(PCACHE_STATE_PENDING, tag);
-+			new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
-+			if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) ==
-+			    old_val)
-+				pcache_dec_pending(pc->header);
-+			return -EIO;
-+		}
-+		memcpy(dst, pc->backing_mem + pos, bsize);
-+		n = bsize;
-+	} else {
-+		backing = pcache_find_backing(pc, ino);
-+		if (!backing) {
-+			/* No backing file — revert slot to FREE so it can be reused */
-+			old_val = PCACHE_MAKE(PCACHE_STATE_PENDING, tag);
-+			new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
-+			if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) ==
-+			    old_val)
-+				pcache_dec_pending(pc->header);
-+			return -ENOENT;
-+		}
- 
--	n = kernel_read(backing, dst, bsize, &pos);
-+		n = kernel_read(backing, dst, bsize, &pos);
-+	}
- 	if (n < 0) {
- 		pr_err_ratelimited("daxfs: pcache read error ino=%llu pgoff=%llu: %zd\n",
- 				   ino, pgoff, n);
-@@ -387,7 +402,7 @@ static noinline void *pcache_slow_path(struct daxfs_pcache *pc,
- 
- 			pcache_inc_pending(pc->header);
- 
--			if (!list_empty(&pc->backing_files)) {
-+			if (pc->backing_mem || !list_empty(&pc->backing_files)) {
- 				pcache_fill_slot(pc, free_idx, desired_tag);
- 				/* Pin the freshly-filled slot */
- 				val = slot_read(pc, &pc->slots[free_idx]);
-@@ -771,6 +786,24 @@ int daxfs_pcache_init(struct daxfs_info *info, const char *backing_path)
- 
- 		pr_info("daxfs: pcache initialized with %u slots, backing=%s\n",
- 			pc->slot_count, backing_path);
-+	} else if (info->backing_mem) {
-+		pc->backing_mem = info->backing_mem;
-+		pc->backing_size = info->backing_size;
-+
-+		pc->fill_thread = kthread_run(daxfs_pcache_fill_thread, pc,
-+					      "daxfs-pcache");
-+		if (IS_ERR(pc->fill_thread)) {
-+			int err = PTR_ERR(pc->fill_thread);
-+
-+			pr_err("daxfs: failed to start pcache fill thread: %d\n",
-+			       err);
-+			pc->fill_thread = NULL;
-+			daxfs_pcache_exit(info);
-+			return err;
-+		}
-+
-+		pr_info("daxfs: pcache initialized with %u slots, backing_phys=%pa size=%zu\n",
-+			pc->slot_count, &info->backing_phys, info->backing_size);
- 	} else {
- 		pr_info("daxfs: pcache initialized with %u slots (spawn, no backing)\n",
- 			pc->slot_count);
 diff --git a/fs/daxfs/super.c b/fs/daxfs/super.c
-index b65f52dea..ce8baac03 100644
+index 8f451b357..75da6c747 100644
 --- a/fs/daxfs/super.c
 +++ b/fs/daxfs/super.c
 @@ -23,6 +23,8 @@ enum daxfs_param {
@@ -220,7 +134,7 @@ index b65f52dea..ce8baac03 100644
  	case Opt_export:
  		kfree(ctx->export_path);
  		ctx->export_path = kstrdup(param->string, GFP_KERNEL);
-@@ -131,6 +143,14 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
+@@ -133,6 +145,14 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
  		}
  	}
  
@@ -235,7 +149,7 @@ index b65f52dea..ce8baac03 100644
  	/* Initialize memory mapping via storage layer */
  	if (ctx->dmabuf_file) {
  		ret = daxfs_mem_init_dmabuf(info, ctx->dmabuf_file);
-@@ -146,6 +166,13 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
+@@ -148,6 +168,13 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
  		goto err_free;
  	}
  
@@ -249,7 +163,7 @@ index b65f52dea..ce8baac03 100644
  	/* Copy name for identification */
  	if (ctx->name) {
  		info->name = kstrdup(ctx->name, GFP_KERNEL);
-@@ -428,6 +455,10 @@ static int daxfs_show_options(struct seq_file *m, struct dentry *root)
+@@ -422,6 +449,10 @@ static int daxfs_show_options(struct seq_file *m, struct dentry *root)
  		seq_puts(m, ",overlay");
  	if (info->export_mode)
  		seq_puts(m, ",export");
@@ -261,5 +175,5 @@ index b65f52dea..ce8baac03 100644
  }
  
 -- 
-2.43.0
+2.56.1
 

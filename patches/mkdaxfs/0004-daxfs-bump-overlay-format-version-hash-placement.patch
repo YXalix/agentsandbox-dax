@@ -1,0 +1,37 @@
+From 68d70dceb82c7a0bdb0690bd0cc8d7afd0b92567 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzhou@qq.com>
+Date: Fri, 18 Dec 2026 14:52:21 +0800
+Subject: [PATCH] daxfs: bump overlay format version for hashed bucket
+ placement
+
+The kernel now hashes keys for bucket placement (version 3) and rejects
+older images, whose entries would be unfindable after the change.
+Write the new version so newly formatted images mount.
+---
+ include/daxfs_format.h | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/include/daxfs_format.h b/include/daxfs_format.h
+index 8650c77..bb3e0d9 100644
+--- a/include/daxfs_format.h
++++ b/include/daxfs_format.h
+@@ -125,7 +125,15 @@ struct daxfs_dirent {
+  */
+ 
+ #define DAXFS_OVERLAY_MAGIC	0x6f766c79	/* "ovly" */
+-#define DAXFS_OVERLAY_VERSION	2
++/*
++ * Version 3: bucket placement hashes the key (hash_64 in the kernel)
++ * instead of taking it verbatim.  DAXFS_OVL_KEY_DATA packs the per-file
++ * pgoff into the low bits, so an identity index made every file's page
++ * sequence collide on the same bucket run; with no reclaim on unlink each
++ * later insert degraded into a linear scan of the previous files' cluster
++ * (quadratic fill).  The kernel rejects version < 3 at mount.
++ */
++#define DAXFS_OVERLAY_VERSION	3
+ 
+ /* Entry types stored in pool */
+ #define DAXFS_OVL_INODE		1
+-- 
+2.56.1
+

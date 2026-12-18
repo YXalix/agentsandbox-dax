@@ -1,12 +1,13 @@
-From 1465c93322227081d708051f59f2eac5b612dfbc Mon Sep 17 00:00:00 2001
+From 803ef42c057de10517b74d483946d975e362ca85 Mon Sep 17 00:00:00 2001
 From: asdax-build <asdax@build.local>
-Date: Wed, 16 Dec 2026 13:01:41 +0800
-Subject: [PATCH] daxfs: read directly from backing_phys= without pcache copies
+Date: Fri, 18 Dec 2026 14:14:08 +0800
+Subject: [PATCH 9/9] daxfs: read directly from backing_phys= without pcache
+ copies
 
 When the split backing file is mapped into the guest as coherent shared
 memory (backing_phys=), its bytes are immutable and already resident in
-DRAM.  Routing base-file reads through pcache slots copied every 4K page
-twice (backing -> pcache slot -> user) and dirtied pcache pages, causing
+DRAM.  Routing base-file reads through pcache slots copies every 4K page
+twice (backing -> pcache slot -> user) and dirties pcache pages, causing
 64 KiB COW chunk amplification on the host for every page a guest read.
 
 Resolve regular-file base data in backing_phys= mode straight to
@@ -21,12 +22,17 @@ allocated per-guest copies even for shared mappings.  Together with
 daxfs_ptr_to_phys() resolving backing_mem, page-aligned MAP_SHARED read
 faults now insert the shared pmem1 PFN directly (16 MiB mmap fault drops
 MemFree by <0.3 MiB instead of ~16 MiB).
+---
+ fs/daxfs/dax_mem.c | 42 +++++++++++++++++++++++++++++++++++-------
+ fs/daxfs/daxfs.h   |  1 +
+ fs/daxfs/file.c    | 29 +++++++++++++++++++++++++----
+ 3 files changed, 61 insertions(+), 11 deletions(-)
 
 diff --git a/fs/daxfs/dax_mem.c b/fs/daxfs/dax_mem.c
-index c758ef0a8..8886a1ba5 100644
+index c4683dc9b..8b1e839bd 100644
 --- a/fs/daxfs/dax_mem.c
 +++ b/fs/daxfs/dax_mem.c
-@@ -167,19 +167,24 @@ void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset)
+@@ -168,19 +168,24 @@ void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset)
  	return info->mem + offset;
  }
  
@@ -58,7 +64,7 @@ index c758ef0a8..8886a1ba5 100644
  }
  
  /*
-@@ -262,6 +267,29 @@ phys_addr_t daxfs_mem_phys(struct daxfs_info *info, u64 offset)
+@@ -263,6 +268,29 @@ phys_addr_t daxfs_mem_phys(struct daxfs_info *info, u64 offset)
  	return virt_to_phys(ptr);
  }
  
@@ -89,10 +95,10 @@ index c758ef0a8..8886a1ba5 100644
   * daxfs_mem_sync - Ensure writes are visible
   * @info: filesystem info structure
 diff --git a/fs/daxfs/daxfs.h b/fs/daxfs/daxfs.h
-index a9f7d9bd3..0ee172138 100644
+index 92902655a..276bfcdb9 100644
 --- a/fs/daxfs/daxfs.h
 +++ b/fs/daxfs/daxfs.h
-@@ -188,6 +188,7 @@ extern int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
+@@ -191,6 +191,7 @@ extern int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
  extern int daxfs_mem_init_backing_phys(struct daxfs_info *info,
  				       phys_addr_t phys_addr, size_t size);
  extern void daxfs_mem_exit(struct daxfs_info *info);
@@ -101,10 +107,10 @@ index a9f7d9bd3..0ee172138 100644
  /* Pointer/offset conversion */
  extern void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset);
 diff --git a/fs/daxfs/file.c b/fs/daxfs/file.c
-index b107f79f5..b45f08d1d 100644
+index 77119f427..fecd75e88 100644
 --- a/fs/daxfs/file.c
 +++ b/fs/daxfs/file.c
-@@ -60,7 +60,8 @@ static void daxfs_refresh_isize(struct inode *inode, struct daxfs_info *info)
+@@ -46,7 +46,8 @@ static void daxfs_refresh_isize(struct inode *inode, struct daxfs_info *info)
  /*
   * Get file data from base image, overlay, or pcache.
   *
@@ -114,7 +120,7 @@ index b107f79f5..b45f08d1d 100644
   *
   * COW granularity is per-page (block_size). After a partial-page write, only
   * the written page has an overlay entry; adjacent pages still resolve
-@@ -138,6 +139,24 @@ void *daxfs_base_file_data(struct daxfs_info *info,
+@@ -124,6 +125,24 @@ void *daxfs_base_file_data(struct daxfs_info *info,
  	if (out_len)
  		*out_len = len;
  
@@ -139,7 +145,7 @@ index b107f79f5..b45f08d1d 100644
  	/* External data mode: regular file data via pcache */
  	if (info->pcache && S_ISREG(le32_to_cpu(raw->mode))) {
  		u64 pcache_off = info->export_mode ? pos : (data_offset + pos);
-@@ -608,7 +627,7 @@ static unsigned long daxfs_data_to_pfn(struct daxfs_info *info, void *data)
+@@ -618,7 +637,7 @@ static unsigned long daxfs_data_to_pfn(struct daxfs_info *info, void *data)
  
  	if (!data)
  		return 0;
@@ -148,7 +154,7 @@ index b107f79f5..b45f08d1d 100644
  	return phys ? (phys >> PAGE_SHIFT) : 0;
  }
  
-@@ -715,7 +734,8 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
+@@ -725,7 +744,8 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
  					    PAGE_SIZE, &len, &pcslot);
  
  		/*
@@ -158,7 +164,7 @@ index b107f79f5..b45f08d1d 100644
  		 * Never use PFN mapping for pcache data (can be evicted).
  		 */
  		if (data &&
-@@ -855,7 +875,8 @@ static int daxfs_file_mmap(struct file *file, struct vm_area_struct *vma)
+@@ -865,7 +885,8 @@ static int daxfs_file_mmap(struct file *file, struct vm_area_struct *vma)
  
  	file_accessed(file);
  
@@ -168,21 +174,6 @@ index b107f79f5..b45f08d1d 100644
  		vm_flags_set(vma, VM_PFNMAP);
  		vma->vm_ops = &daxfs_dax_vm_ops;
  	} else {
-diff --git a/fs/daxfs/pcache.c b/fs/daxfs/pcache.c
-index 322c28533..5b6dcf6ee 100644
---- a/fs/daxfs/pcache.c
-+++ b/fs/daxfs/pcache.c
-@@ -802,8 +802,8 @@ int daxfs_pcache_init(struct daxfs_info *info, const char *backing_path)
- 			return err;
- 		}
- 
--		pr_info("daxfs: pcache initialized with %u slots, backing_phys=%pa size=%zu\n",
--			pc->slot_count, &info->backing_phys, info->backing_size);
-+		pr_info("daxfs: backing_phys=%pa size=%zu (direct base reads, %u pcache slots bypassed)\n",
-+			&info->backing_phys, info->backing_size, pc->slot_count);
- 	} else {
- 		pr_info("daxfs: pcache initialized with %u slots (spawn, no backing)\n",
- 			pc->slot_count);
 -- 
-2.43.0
+2.56.1
 

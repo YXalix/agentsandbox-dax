@@ -1,0 +1,193 @@
+From ba68564c8b5555b0e0f9b2e9e475faadaee4d1c8 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzhou@qq.com>
+Date: Fri, 18 Dec 2026 16:13:25 +0800
+Subject: [PATCH] daxfs: cache base-page PFNs and slice prealloc over any write
+ size
+
+Two hotspots from perf/ftrace profiling of the write and fault paths:
+
+- Read faults on base data re-walked the overlay hash for every page
+  (41.7% of the fault window).  Base bytes are immutable, so cache the
+  resolved PFN per pgoff in a per-inode xarray and let repeat read
+  faults vmf_insert straight from the cache.  Overlay pages still win
+  (checked before the cache) so a copy-up after the entry was filled
+  never serves stale bytes; truncate shrink drops the range and the
+  cache dies with the inode.
+
+- daxfs_write_prealloc skipped batching entirely above 256 pages, so a
+  16 MiB write fell back to a per-page pool walk (~3 us/page against
+  0.3 us for the batch bump).  Slice the range into 4096-page batches
+  instead: bounded kmalloc arrays and contiguous-bump requests, and a
+  slice whose bump fails still degrades gracefully to the per-page
+  path.
+---
+ fs/daxfs/daxfs.h |  8 ++++++
+ fs/daxfs/file.c  | 73 ++++++++++++++++++++++++++++++++++++++++++++----
+ fs/daxfs/inode.c |  2 ++
+ 3 files changed, 77 insertions(+), 6 deletions(-)
+
+diff --git a/fs/daxfs/daxfs.h b/fs/daxfs/daxfs.h
+index 22c336e8b..be5e50a8b 100644
+--- a/fs/daxfs/daxfs.h
++++ b/fs/daxfs/daxfs.h
+@@ -133,6 +133,14 @@ struct daxfs_inode_info {
+ 	struct daxfs_base_inode *raw;	/* On-disk inode (base image) */
+ 	u64 data_offset;		/* Cached data offset */
+ 	struct xarray ovl_pages;	/* Local cache: pgoff → overlay page ptr */
++	/*
++	 * pgoff → PFN of page-aligned immutable base data (backing_phys=
++	 * mapping or inline region bytes).  Base bytes never change, so the
++	 * resolved PFN is stable for the inode's lifetime; read faults hit
++	 * this instead of re-walking the overlay hash.  Entries are dropped
++	 * on truncate shrink and die with the inode.
++	 */
++	struct xarray base_pfns;	/* Local cache: pgoff → base data PFN */
+ };
+ 
+ static inline struct daxfs_info *DAXFS_SB(struct super_block *sb)
+diff --git a/fs/daxfs/file.c b/fs/daxfs/file.c
+index 90f2fecab..4675e235b 100644
+--- a/fs/daxfs/file.c
++++ b/fs/daxfs/file.c
+@@ -313,17 +313,25 @@ static void daxfs_drop_private_copies(struct inode *inode, loff_t pos,
+  * Batch-preallocate overlay pages for a range of new (uncached) pages.
+  * Scans the write range, identifies pages not yet in the xarray cache,
+  * and allocates them in a single pool bump.  Pages are COW'd and cached.
++ *
++ * One bump reservation covers the whole slice (a single CAS vs a per-page
++ * freelist/bump walk), so large writes must not fall back to the per-page
++ * path.  Slices keep the kmalloc arrays and the contiguous-pool
++ * requirement bounded while covering a write of any size; a slice whose
++ * bump fails falls back to the per-page path in the write loop.
+  */
+-static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
+-				 u64 first_pgoff, u64 last_pgoff)
++#define DAXFS_PREALLOC_SLICE_PAGES 4096u
++
++static void daxfs_write_prealloc_range(struct daxfs_info *info,
++				       struct inode *inode,
++				       u64 first_pgoff, u32 npages)
+ {
+ 	struct daxfs_inode_info *di = DAXFS_I(inode);
+-	u32 npages = last_pgoff - first_pgoff + 1;
+ 	void **pages;
+ 	u64 *pool_offs;
+ 	u32 i, reserved;
+ 
+-	if (npages <= 1 || npages > 256)
++	if (npages <= 1)
+ 		return;
+ 
+ 	/* Only batch when ALL pages in the range are new */
+@@ -405,6 +413,20 @@ static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
+ 	kfree(pages);
+ }
+ 
++static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
++				 u64 first_pgoff, u64 last_pgoff)
++{
++	u32 npages = last_pgoff - first_pgoff + 1;
++	u32 done = 0;
++
++	while (done < npages) {
++		u32 n = min_t(u32, npages - done, DAXFS_PREALLOC_SLICE_PAGES);
++
++		daxfs_write_prealloc_range(info, inode, first_pgoff + done, n);
++		done += n;
++	}
++}
++
+ static ssize_t __daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from);
+ static int __daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 			   struct iattr *attr);
+@@ -649,8 +671,10 @@ static int __daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 							  last_live + 1,
+ 							  old_last);
+ 				for (pgoff = last_live + 1; pgoff <= old_last;
+-				     pgoff++)
++				     pgoff++) {
+ 					xa_erase(&di->ovl_pages, pgoff);
++					xa_erase(&di->base_pfns, pgoff);
++				}
+ 			}
+ 		}
+ 
+@@ -794,6 +818,40 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
+ 	{
+ 		s32 pcslot = -1;
+ 
++		/*
++		 * Overlay first: a cached base PFN must never shadow a
++		 * page that was copy-up'd after the cache entry was filled.
++		 */
++		if (info->overlay) {
++			void *page = daxfs_overlay_get_page_cached(info, inode,
++								   vmf->pgoff);
++
++			if (page) {
++				pfn = daxfs_data_to_pfn(info, page);
++				if (pfn &&
++				    IS_ALIGNED((unsigned long)page, PAGE_SIZE))
++					return vmf_insert_pfn_prot(vma,
++						vmf->address, pfn,
++						vma->vm_page_prot);
++				/* Unaligned overlay page: copy it. */
++				return daxfs_fault_copy(vmf, info, page,
++							PAGE_SIZE -
++							((unsigned long)page &
++							 (PAGE_SIZE - 1)),
++							-1);
++			}
++		}
++
++		/*
++		 * Immutable base data: the resolved PFN is cached per pgoff,
++		 * so repeat read faults skip the overlay hash lookup entirely.
++		 */
++		pfn = (unsigned long)xa_load(&DAXFS_I(inode)->base_pfns,
++					     vmf->pgoff);
++		if (pfn)
++			return vmf_insert_pfn_prot(vma, vmf->address, pfn,
++						   vma->vm_page_prot);
++
+ 		data = daxfs_base_file_data(info, inode, pos,
+ 					    PAGE_SIZE, &len, &pcslot);
+ 
+@@ -807,10 +865,13 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
+ 		    !daxfs_is_pcache_data(info, data)) {
+ 			daxfs_pcache_put_page(info, pcslot);
+ 			pfn = daxfs_data_to_pfn(info, data);
+-			if (pfn)
++			if (pfn) {
++				xa_store(&DAXFS_I(inode)->base_pfns, vmf->pgoff,
++					 xa_mk_value(pfn), GFP_KERNEL);
+ 				return vmf_insert_pfn_prot(vma, vmf->address,
+ 							   pfn,
+ 							   vma->vm_page_prot);
++			}
+ 		}
+ 
+ 		/* Non-page-aligned base image data, or pcache data */
+diff --git a/fs/daxfs/inode.c b/fs/daxfs/inode.c
+index bb96de821..60ca63175 100644
+--- a/fs/daxfs/inode.c
++++ b/fs/daxfs/inode.c
+@@ -22,6 +22,7 @@ struct inode *daxfs_alloc_inode(struct super_block *sb)
+ 	di->raw = NULL;
+ 	di->data_offset = 0;
+ 	xa_init(&di->ovl_pages);
++	xa_init(&di->base_pfns);
+ 
+ 	return &di->vfs_inode;
+ }
+@@ -49,6 +50,7 @@ void daxfs_destroy_inode(struct inode *inode)
+ void daxfs_free_inode(struct inode *inode)
+ {
+ 	xa_destroy(&DAXFS_I(inode)->ovl_pages);
++	xa_destroy(&DAXFS_I(inode)->base_pfns);
+ 	kmem_cache_free(daxfs_inode_cachep, DAXFS_I(inode));
+ }
+ 
+-- 
+2.56.1
+
