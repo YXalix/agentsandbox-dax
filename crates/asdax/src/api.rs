@@ -22,7 +22,6 @@ use time::format_description::well_known::Rfc3339;
 use tracing::info;
 
 use crate::config::Config;
-use crate::hostexec;
 use crate::proxy;
 use crate::sandbox::{App, ENVD_VERSION, NewSandbox, NotFound, SandboxInfo};
 use crate::template;
@@ -41,11 +40,10 @@ pub async fn serve(cfg: Config, listen: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-/// SIGINT/SIGTERM destroy every sandbox in the usual order (workspace umount
-/// before ublk delete) before the process exits, so `kill <serve>` cannot
-/// strand host daxfs mounts, ublk devices and the ublk daemon the way an
-/// abrupt death does.  SIGKILL still falls back to `cleanup_stale` at the
-/// next start.
+/// SIGINT/SIGTERM destroy every sandbox in the usual order before the
+/// process exits, so `kill <serve>` cannot strand ublk devices and the
+/// ublk daemon the way an abrupt death does.  SIGKILL still falls back to
+/// `cleanup_stale` at the next start.
 async fn shutdown_signal(app: Arc<App>) {
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .expect("install SIGINT handler");
@@ -72,6 +70,8 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+/// Requests naming a sandbox in `E2b-Sandbox-Id` are envd traffic and go to
+/// the per-sandbox envd forward; the rest reach the control-plane routes.
 async fn envd_traffic(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let id = req
         .headers()
@@ -79,7 +79,7 @@ async fn envd_traffic(State(app): State<Arc<App>>, req: Request, next: Next) -> 
         .and_then(|id| id.to_str().ok())
         .map(str::to_string);
     match id {
-        Some(id) => hostexec::handle(&app, req, &id).await,
+        Some(id) => proxy::forward(&app, req, &id).await,
         None => next.run(req).await,
     }
 }
