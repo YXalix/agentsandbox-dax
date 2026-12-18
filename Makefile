@@ -12,7 +12,7 @@ export JOBS
 
 .PHONY: check check-workspace test test-workspace fmt fmt-check build release
 .PHONY: qemu kernel busybox initramfs ublk-daemon regctl erofs daxfs artifacts
-.PHONY: smoke smoke-all
+.PHONY: smoke smoke-all rebuild-templates
 
 check:
 	cd "$(ROOT)" && $(CARGO) check --locked
@@ -77,6 +77,11 @@ smoke:
 # Everything, including root-requiring suites (auto-sudo re-exec inside).
 smoke-all:
 	cd "$(ROOT)" && ./dev/selftest.sh --all
+
+# Rebuild templates whose snapshots are stale after a kernel or QEMU change,
+# replaying each template's own recorded build arguments.
+rebuild-templates:
+	cd "$(ROOT)" && ./dev/rebuild-templates.sh
 
 # A/B-verify the FS-DAX shared vmemmap patches: run the pmem-vmemmap suite
 # against the canonical Image here, and against the baseline from
