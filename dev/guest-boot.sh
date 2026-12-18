@@ -24,11 +24,16 @@ esac
 QEMU="${QEMU:-$P/build/bin/$QEMU_BIN}"
 MACHINE="${MACHINE:-$DEF_MACHINE}"
 ACCEL="${ACCEL:-$DEFAULT_ACCEL}"
-CPU="max"
-if [ "$ACCEL" = kvm ]; then
-    CPU="host"
+# CPU model override via env (e.g. CPU='host,pmu=on' for guest perf profiling);
+# default: host on KVM, max otherwise.
+CPU="${CPU:-}"
+if [ -z "$CPU" ]; then
+    CPU="max"
+    [ "$ACCEL" = kvm ] && CPU="host"
 fi
 set +e
+printf 'cpu=%s accel=%s machine=%s smp=%s\n' "$CPU" "$ACCEL" "$MACHINE" "${SMP:-2}" \
+    > "$W/env.log"
 timeout "$TIMEOUT" "$QEMU" -M "$MACHINE" -accel "$ACCEL" -cpu "$CPU" -smp "${SMP:-2}" \
     -kernel "$IMG" -initrd "$INITRD" -append "$APPEND" -nodefaults \
     -display none -monitor none -serial "file:$W/console.log" -no-reboot \

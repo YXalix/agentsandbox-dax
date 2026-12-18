@@ -89,3 +89,10 @@ rebuild-templates:
 # measures.
 pmem-smoke:
 	cd "$(ROOT)" && ./dev/pmem-smoke.sh
+
+# daxfs performance benchmark: boots the split-mode image and runs the
+# guest-side microbenchmarks (read / fault / write / concurrent write /
+# lookup).  Measurement, not pass/fail — results land in build/bench/ as
+# JSON + console log; tag runs with BENCH_LABEL=<name> for A/B comparison.
+bench-daxfs:
+	cd "$(ROOT)" && ./dev/daxfs-bench.sh
