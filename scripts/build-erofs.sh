@@ -2,8 +2,17 @@
 # Download and build mkfs.erofs without installing host packages.
 set -euo pipefail
 
-VERSION="${EROFS_VERSION:-1.8.9}"
-SHA256="${EROFS_SHA256:-145a6f7fe4941814d30099c3568448d37c819ccd030fc5bfbcaab21134e6176e}"
+VERSION="${EROFS_VERSION:-1.9.4}"
+# Per-version archive digests (recorded from the official GitHub tag
+# archives, cross-checked between the github.com and codeload endpoints).
+# 1.9.4 is the default (adds --xattr-inode-digest for dev/ishare-smoke.sh);
+# 1.8.9 stays pinned for anyone needing the older mkfs via EROFS_VERSION.
+# Unknown versions require EROFS_SHA256 explicitly.
+case "$VERSION" in
+    1.8.9) SHA256="${EROFS_SHA256:-145a6f7fe4941814d30099c3568448d37c819ccd030fc5bfbcaab21134e6176e}" ;;
+    1.9.4) SHA256="${EROFS_SHA256:-7d135aa2550326a5acf20f53c518aea5a8900015ce50700044e40f818c31dd80}" ;;
+    *) SHA256="${EROFS_SHA256:-}" ;;
+esac
 URL="${EROFS_URL:-https://github.com/erofs/erofs-utils/archive/refs/tags/v${VERSION}.tar.gz}"
 JOBS="${JOBS:-4}"
 
@@ -45,6 +54,10 @@ export ACLOCAL_PATH="$LIBTOOL_PREFIX/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH
 if [ ! -f "$ARCHIVE" ]; then
     curl -fsSL -o "$ARCHIVE.download" "$URL"
     mv "$ARCHIVE.download" "$ARCHIVE"
+fi
+if [ -z "$SHA256" ]; then
+    echo "no pinned SHA256 for erofs-utils $VERSION; set EROFS_SHA256 explicitly" >&2
+    exit 1
 fi
 echo "$SHA256  $ARCHIVE" | sha256sum -c -
 
