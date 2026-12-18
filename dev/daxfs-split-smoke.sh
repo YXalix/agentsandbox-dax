@@ -47,7 +47,7 @@ cleanup() {
     fi
     if [ -n "$UBLK_SOCK" ]; then
         python3 "$D/ublkctl.py" "$UBLK_SOCK" shutdown >/dev/null 2>&1 || true
-        pkill -f "asdax-ublk-daemon --socket-path $UBLK_SOCK" 2>/dev/null || true
+        "$P/dev/killproc.sh" "asdax-ublk-daemon --socket-path $UBLK_SOCK" >/dev/null || true
     fi
     [ -n "${SMOKE_KEEP:-}" ] || rm -rf "$D"
 }

@@ -36,7 +36,7 @@ QEMU_PID_B=""
 cleanup() {
     [ -n "$QEMU_PID_A" ] && kill "$QEMU_PID_A" 2>/dev/null || true
     [ -n "$QEMU_PID_B" ] && kill "$QEMU_PID_B" 2>/dev/null || true
-    pkill -f "mem-path=$D/" 2>/dev/null || true
+    "$P/dev/killproc.sh" "mem-path=$D/" >/dev/null || true
     [ -n "${SMOKE_KEEP:-}" ] || rm -rf "$D"
 }
 trap cleanup EXIT
