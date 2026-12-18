@@ -12,54 +12,24 @@
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$P/build/kernel/Image}"
+. "$P/dev/smoke-env.sh"
+smoke_arch_env
+smoke_require_file "$IMG" "build the guest kernel: make kernel"
+smoke_require_file "$P/build/bin/$QEXE" "build QEMU: make qemu"
 D="$(mktemp -d "${SMOKE_DIR:-$P/build}/pmem-smoke.XXXXXX")"
 INITRD="$D/initrd.cpio.gz"
 R="$D/initrd"
-cleanup() { [ -n "${KEEP_SMOKE:-}" ] || rm -rf "$D"; }
+cleanup() { [ -n "${SMOKE_KEEP:-}" ] || rm -rf "$D"; }
 trap cleanup EXIT
-case "${ASDAX_GUEST_ARCH:-$(uname -m)}" in
-    x86_64) BUSYBOX="$P/build/dl/busybox/busybox-amd64"; CONSOLE=ttyS0 ;;
-    aarch64|arm64) BUSYBOX="$P/build/dl/busybox/busybox-arm64"; CONSOLE=ttyAMA0 ;;
-    *) echo "unsupported guest arch" >&2; exit 1 ;;
-esac
 
 # Small static helper: mmap a file and touch every page so the faults go
 # through the FS-DAX fault path (block IO would not materialize vmemmap).
-cat > "$D/faultfile.c" <<'EOF'
-#include <stdio.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-int main(int argc, char **argv)
-{
-	int fd;
-	struct stat st;
-	size_t len, off;
-	char *p;
-	unsigned long sum = 0;
-	if (argc < 2) return 2;
-	fd = open(argv[1], O_RDONLY);
-	if (fd < 0) { perror("open"); return 1; }
-	if (fstat(fd, &st) < 0) { perror("fstat"); return 1; }
-	len = (size_t)st.st_size;
-	p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
-	if (p == MAP_FAILED) { perror("mmap"); return 1; }
-	for (off = 0; off < len; off += 4096) sum += (unsigned char)p[off];
-	munmap(p, len); close(fd);
-	printf("faulted %zu bytes, sum=%lu\n", len, sum);
-	return 0;
-}
-EOF
-gcc -static -O2 -o "$D/faultfile" "$D/faultfile.c"
+smoke_cc_static "$P/dev/c/faultfile.c" "$D/faultfile"
 
 # Guest root: BusyBox plus a PID 1 that runs the measurement sequence.
-mkdir -p "$R"/{bin,dev,proc,sys,tmp,pm}
-cp "$BUSYBOX" "$R/bin/busybox"
-for applet in sh mount mke2fs mkdir grep cat ls head tail dd cp cmp \
-               md5sum sync poweroff dmesg uname seq sleep free cut; do
-    ln -sf busybox "$R/bin/$applet"
-done
+mkdir -p "$R"/{dev,proc,sys,tmp,pm}
+smoke_install_busybox "$R" sh mount mke2fs mkdir grep cat ls head tail dd cp cmp \
+    md5sum sync poweroff dmesg uname seq sleep free cut
 cp "$D/faultfile" "$R/faultfile"
 cat > "$R/init" <<'EOF'
 #!/bin/sh
@@ -98,7 +68,7 @@ poweroff -f
 sleep 100
 EOF
 chmod 755 "$R/init"
-(cd "$R" && find . | cpio -o -H newc --quiet | gzip > "$INITRD")
+smoke_pack_initramfs "$R" "$INITRD"
 
 truncate -s 2G "$D/pmem.raw"
 set +e
@@ -107,3 +77,11 @@ SHOW_RE='^###|^m[0-9] ' "$P/dev/guest-boot.sh" "$D" "$IMG" "$INITRD" \
   -m 1G,slots=4,maxmem=8G \
   -object memory-backend-file,id=pmem0,share=on,mem-path="$D/pmem.raw",size=2G \
   -device virtio-pmem-pci,memdev=pmem0
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then
+    echo "### PMEM-SMOKE-OK"
+    exit 0
+fi
+echo "### PMEM-SMOKE-FAIL"
+exit "$rc"

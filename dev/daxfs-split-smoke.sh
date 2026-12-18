@@ -1,45 +1,46 @@
 #!/bin/bash
-# SPLIT-mode daxfs used DIRECTLY as the guest rootfs, shared with the host:
+# SPLIT-mode daxfs used DIRECTLY as the guest rootfs (guest-only):
 #
 #   [Super][Base meta][Overlay][PCache]  -> virtio-pmem region (guest mounts
-#       phys=, host mounts path= — the same shared memory as the rw smoke)
+#       phys=)
 #   file data (backing file)             -> ublk loop device on the host,
 #       attached to QEMU as a read-only virtio-blk disk; the guest's daxfs
-#       uses backing=/dev/vda while the host uses backing=<the file>.
+#       uses backing=/dev/vda.
 #
 # The guest pivot_roots into the split image (switch_root): after that every
-# binary it runs and every file it reads comes from the shared image — the
-# busybox executing IS base-image data resolved through the pcache from the
-# ublk-backed backing file.  Host and guest then drive the same interleaved
-# write/delete handshake as the rw smoke; cross-side visibility relies on
-# d_revalidate (patches/kernel/0008, host patches/host-daxfs/0002), no
-# remount tricks.
+# binary it runs and every file it reads comes from the image — the busybox
+# executing IS base-image data resolved through the pcache from the
+# ublk-backed backing file.  The guest then exercises the overlay write,
+# mmap-write, delete and nested-dir paths and dumps a full-tree md5 list.
 #
 #   dev/daxfs-split-smoke.sh [kernel Image, default build/kernel/Image]
 #
-# Requires root (ublk + mounts).  Runs under TCG, ~4-6 min.
+# Requires root (ublk).  Runs under KVM on x86_64 / TCG on aarch64.
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$P/build/kernel/Image}"
+. "$P/dev/smoke-env.sh"
+smoke_arch_env
+smoke_require_file "$IMG" "build the guest kernel: make kernel"
+smoke_require_file "$P/build/bin/$QEXE" "build QEMU: make qemu"
+smoke_require_root
 # Patched tools: -D accepts a regular file as the DAX portion (loop-file
 # setups); pristine upstream cannot address a plain file.
-"$P/dev/host-daxfs-module.sh" tools >/dev/null
-MKDAXFS="$P/build/host-daxfs-module/tools/mkdaxfs"
-BUSYBOX="$P/build/dl/busybox/busybox"
+"$P/dev/build-mkdaxfs.sh" >/dev/null
+MKDAXFS="$P/build/bin/mkdaxfs"
 DAEMON="$P/build/bin/asdax-ublk-daemon"
+smoke_require_file "$DAEMON" "build the ublk daemon: make ublk-daemon"
 QEMU_PID=""
 UBLK_SOCK=""
 D="$(mktemp -d "${SMOKE_DIR:-$P/build}/daxfs-split-smoke.XXXXXX")"
 REGION="$D/region.raw"
 BACKING="$D/backing.img"
-HOSTMNT="$D/hostmnt"
 G="$D/guest"
 INITRD="$D/initrd.cpio.gz"
 RESULT=0
 
 cleanup() {
     [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
-    umount "$HOSTMNT" 2>/dev/null || true
     if [ -n "$UBLK_SOCK" ] && [ -n "${UBLKDEV:-}" ]; then
         # Canonical teardown via the daemon (STOP_DEV -> worker -> DEL_DEV).
         python3 "$D/ublkctl.py" "$UBLK_SOCK" delete "${UBLK_ID:-0}" >/dev/null 2>&1 || true
@@ -48,16 +49,13 @@ cleanup() {
         python3 "$D/ublkctl.py" "$UBLK_SOCK" shutdown >/dev/null 2>&1 || true
         pkill -f "asdax-ublk-daemon --socket-path $UBLK_SOCK" 2>/dev/null || true
     fi
-    "$P/dev/host-daxfs-module.sh" unload >/dev/null 2>&1 || true
-    [ -n "${DAXFS_KEEP:-}" ] || rm -rf "$D"
+    [ -n "${SMOKE_KEEP:-}" ] || rm -rf "$D"
 }
 trap cleanup EXIT
 fail() { # message
     echo "### FAIL: $1"
     echo "--- guest console tail ---"
     tail -15 "$G/console.log" 2>/dev/null || true
-    echo "--- hostmnt ---"
-    ls -la "$HOSTMNT" 2>/dev/null | head -20 || true
     exit 1
 }
 
@@ -94,14 +92,10 @@ elif cmd == "shutdown":
     print(call({"op": "shutdown"}).get("result"))
 EOF
 
-# ---- host module: build + load (path= + d_revalidate) ----
-"$P/dev/host-daxfs-module.sh" load
-
 # ---- rootfs source directory = the split image's BASE (guest's future /) --
 R="$D/src"
-mkdir -p "$R"/{bin,etc,proc,sys,dev,tmp}
-\cp "$BUSYBOX" "$R/bin/busybox"
-for a in $("$BUSYBOX" --list); do ln -sf busybox "$R/bin/$a"; done
+mkdir -p "$R"/{etc,proc,sys,dev,tmp}
+smoke_install_busybox "$R"
 cat > "$D/mmapwrite.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,7 +133,7 @@ int main(int argc, char **argv)
 	return 0;
 }
 EOF
-gcc -static -O2 -o "$R/mmapwrite" "$D/mmapwrite.c"
+smoke_cc_static "$D/mmapwrite.c" "$R/mmapwrite"
 echo "split-rootfs-v1" > "$R/etc/marker"
 head -c 1048576 /dev/urandom > "$R/seed.bin"
 SEED_MD5=$(md5sum "$R/seed.bin" | cut -d' ' -f1)
@@ -148,45 +142,49 @@ echo "### seed baked at mkfs: $SEED_MD5"
 cat > "$R/init2" <<'EOF'
 #!/bin/sh
 export PATH=/bin
-# NOTE: no /proc /sys /dev mounts here on purpose — on 7.3.8, mounting
-# procfs/devtmpfs AFTER a get_tree_nodev daxfs mount silently no-ops
-# (mount(2) returns 0, nothing mounts, umount says EINVAL; to be
-# investigated separately).  The workload needs none of them: the
-# initramfs pre-wrote /.rand into the shared image as the entropy source.
 echo "### SPLIT-ROOTFS-INIT ok (running from the shared image)"
 echo "### marker $(cat /etc/marker)"
 echo "### busybox $(/bin/busybox 2>/dev/null | head -1)"
 echo "### seed $(md5sum /seed.bin | cut -d' ' -f1)"
 
-waitf() { # file timeout_s
-    n=0
-    while [ ! -e "$1" ]; do
-        sleep 1
-        n=$((n + 1))
-        [ "$n" -ge "$2" ] && { echo "### G-TIMEOUT $1"; poweroff -f; exit 0; }
-    done
-}
+# Regression: mounting kernel filesystems AFTER the daxfs rootfs must work.
+# The removed epoch-driven d_revalidate used to silently no-op such mounts
+# (mount(2) returned 0 but nothing mounted, umount said EINVAL) and to clobber
+# base-dir mountpoints with VFS dentry rebuilds; busybox switch_root does not
+# carry the initramfs mounts over, so init2 mounts them itself — which is
+# exactly the old failure scenario.
+mount -t proc proc /proc
+mount -t tmpfs none /tmp
+if grep -q " /proc proc " /proc/mounts && grep -q " /tmp tmpfs " /proc/mounts \
+    && touch /tmp/.probe; then
+    echo "### MOUNTPOINT-OK proc+tmpfs mounted on daxfs rootfs"
+else
+    echo "### MOUNTPOINT-FAIL"
+    dmesg | tail -8
+    poweroff -f
+    exit 0
+fi
 
 # guest writes: plain write path (overlay COW in the pmem region)
 head -c 1048576 /.rand > /guest_w.bin
 echo "### G-1 guest_w $(md5sum /guest_w.bin | cut -d' ' -f1)"
-# guest mmap write path
+# guest mmap write path (mmapwrite self-verifies the readback)
 /mmapwrite /guest_m.bin 524288 || { echo "### G-MMAPWRITE-FAIL"; poweroff -f; exit 0; }
 echo "### G-2 guest_m $(md5sum /guest_m.bin | cut -d' ' -f1)"
 
-# host files written before the guest even booted
-waitf /host_w.bin 300
-echo "### G-3 host_w $(md5sum /host_w.bin | cut -d' ' -f1)"
-waitf /host_del.bin 300
-rm -f /host_del.bin
-echo "### G-4 host_del gone"
-touch /.g1
+# overlay delete (tombstone) of a file created after mkfs
+cp /seed.bin /del.bin
+rm /del.bin
+if [ -e /del.bin ]; then
+    echo "### G-DEL-FAIL"
+    poweroff -f
+    exit 0
+fi
+echo "### G-3 del gone"
 
-waitf /.h2 300
 mkdir -p /nested.d
 head -c 262144 /.rand > /nested.d/nested.bin
-echo "### G-5 nested $(md5sum /nested.d/nested.bin | cut -d' ' -f1)"
-touch /.g2
+echo "### G-4 nested $(md5sum /nested.d/nested.bin | cut -d' ' -f1)"
 
 echo "### SPLIT-TREE-BEGIN"
 find . -xdev -type f | grep -v '^\./\.' | sort | xargs md5sum
@@ -205,17 +203,6 @@ REGSIZE=$(stat -c %s "$REGION")
 SIZE_HEX=$(printf '0x%x' "$REGSIZE")
 echo "### region $REGION ($REGSIZE bytes), backing $BACKING ($(stat -c %s "$BACKING") bytes)"
 
-# ---- host mount: same region + the backing file --------------------------
-mkdir -p "$HOSTMNT"
-mount -t daxfs -o "path=$REGION,backing=$BACKING" none "$HOSTMNT"
-grep -q " $HOSTMNT daxfs " /proc/mounts || fail "host mount"
-echo "### HOST-MOUNT-OK"
-head -c 524288 /dev/urandom > "$HOSTMNT/host_w.bin"
-HOST_W_MD5=$(md5sum "$HOSTMNT/host_w.bin" | cut -d' ' -f1)
-head -c 262144 /dev/urandom > "$HOSTMNT/host_del.bin"
-touch "$HOSTMNT/.h1"
-echo "### H-PRE host_w=$HOST_W_MD5 host_del baked, .h1 set"
-
 # ---- ublk loop device over the backing file ------------------------------
 UBLK_SOCK="$D/ublk-daemon.sock"
 "$DAEMON" --socket-path "$UBLK_SOCK" >"$D/ublk-daemon.log" 2>&1 &
@@ -230,9 +217,8 @@ UBLK_ID=${UBLKDEV##*ublk}
 echo "### UBLK-OK $UBLKDEV ($(blockdev --getsize64 "$UBLKDEV") bytes, ro loop)"
 
 # ---- guest initramfs: mounts the split fs, then switch_root into it ------
-mkdir -p "$G" "$D/initfs"/{bin,proc,sys,dev,mnt/root}
-\cp "$BUSYBOX" "$D/initfs/bin/busybox"
-for a in $("$BUSYBOX" --list); do ln -sf busybox "$D/initfs/bin/$a"; done
+mkdir -p "$G" "$D/initfs"/{proc,sys,dev,mnt/root}
+smoke_install_busybox "$D/initfs"
 cat > "$D/initfs/init" <<'EOF'
 #!/bin/sh
 export PATH=/bin
@@ -253,8 +239,8 @@ mount -n -t daxfs -o "phys=$BASE,size=$RSIZE,backing=/dev/vda" none /mnt/root
 grep -q ' /mnt/root ' /proc/mounts || { echo "### MOUNT_FAIL"; dmesg | tail -8; poweroff -f; exit 0; }
 echo "### MOUNT_OK backing=/dev/vda"
 
-# Entropy for the workload: init2 has no /dev (see its NOTE), so write the
-# random pool into the shared image while this /dev still exists.
+# Entropy for the workload: write the random pool into the shared image
+# while this /dev still exists.
 head -c 1048576 /dev/urandom > /mnt/root/.rand
 
 # Hand the root over: every subsequent binary comes from the shared image.
@@ -262,11 +248,11 @@ head -c 1048576 /dev/urandom > /mnt/root/.rand
 exec switch_root /mnt/root /init2
 EOF
 chmod 755 "$D/initfs/init"
-(cd "$D/initfs" && find . | cpio -o -H newc --quiet | gzip > "$INITRD")
+smoke_pack_initramfs "$D/initfs" "$INITRD"
 
 SHOW='^###|^[0-9a-f]{32} |^mmapwrite'
 SHOW_RE="$SHOW" "$P/dev/guest-boot.sh" "$G" "$IMG" "$INITRD" \
-    "console=ttyAMA0 panic=-1 aenv_role=g" \
+    "console=$CONSOLE panic=-1 aenv_role=g" \
     1800 'SPLIT-SMOKE-END' \
     -m 512M,slots=4,maxmem=8G \
     -object "memory-backend-file,id=pmem0,share=on,mem-path=$REGION,size=$REGSIZE" \
@@ -276,67 +262,40 @@ SHOW_RE="$SHOW" "$P/dev/guest-boot.sh" "$G" "$IMG" "$INITRD" \
     -monitor "unix:$D/mon.sock,server,nowait" >"$G/boot.log" 2>&1 &
 QEMU_PID=$!
 
-wait_log() { # pattern timeout_s
-    local waited=0
-    while ! grep -q "$1" "$G/console.log" 2>/dev/null; do
-        [ "$waited" -ge "$2" ] && return 1
-        sleep 2; waited=$((waited + 2))
-    done
-    return 0
-}
 console_md5() { # marker-line pattern
     tr -d '\r' < "$G/console.log" | grep "$1" | tail -1 | awk '{print $NF}'
 }
 
 # --- base image reads: marker/seed/exec from the shared root --------------
-wait_log 'SPLIT-ROOTFS-INIT' 420 || fail "guest never reached the split rootfs"
+smoke_wait_log "$G/console.log" 'SPLIT-ROOTFS-INIT' 420 "$QEMU_PID" \
+    || fail "guest never reached the split rootfs"
 sleep 2
 [ "$(console_md5 '### marker')" = "split-rootfs-v1" ] || fail "marker from base image wrong"
 GOT=$(console_md5 '### seed'); [ "$GOT" = "$SEED_MD5" ] || fail "seed md5 from backing ($GOT != $SEED_MD5)"
-echo "### STEP-A-OK switch_root ok; base reads (marker/seed/busybox exec) consistent"
+grep -q 'MOUNTPOINT-OK' "$G/console.log" || fail "tmpfs mount on daxfs base dir broken"
+echo "### STEP-A-OK switch_root ok; base reads (marker/seed/busybox exec) + base-dir mountpoint consistent"
 
-# --- guest overlay writes -> host -----------------------------------------
-wait_log 'G-2' 300 || fail "guest never finished writes"
+# --- guest overlay writes: write + mmap write, read back in-guest ---------
+smoke_wait_log "$G/console.log" 'G-2' 300 "$QEMU_PID" || fail "guest never finished writes"
 sleep 2
-G_W=$(console_md5 '### G-1 guest_w'); H_W=$(md5sum "$HOSTMNT/guest_w.bin" | cut -d' ' -f1)
-[ "$G_W" = "$H_W" ] || fail "host read of guest_w.bin ($H_W != $G_W)"
-G_M=$(console_md5 '### G-2 guest_m'); H_M=$(md5sum "$HOSTMNT/guest_m.bin" | cut -d' ' -f1)
-[ "$G_M" = "$H_M" ] || fail "host read of mmap guest_m.bin ($H_M != $G_M)"
-echo "### STEP-B-OK guest writes (write+mmap) visible to host"
+grep -q 'mmapwrite ok' "$G/console.log" || fail "guest mmap write readback mismatch"
+grep -q '### G-1 guest_w' "$G/console.log" || fail "guest write missing"
+echo "### STEP-B-OK guest writes (write+mmap) written and read back"
 
-# --- host pre-boot writes -> guest ----------------------------------------
-wait_log 'G-3' 300 || fail "guest never read host_w.bin"
+# --- overlay delete + nested dir -------------------------------------------
+smoke_wait_log "$G/console.log" 'G-4' 300 "$QEMU_PID" || fail "guest never finished delete/nested steps"
 sleep 2
-GOT=$(console_md5 '### G-3 host_w')
-[ "$GOT" = "$HOST_W_MD5" ] || fail "guest read of host_w.bin ($GOT != $HOST_W_MD5)"
-echo "### STEP-C-OK host pre-boot writes visible to guest"
+grep -q '### G-3 del gone' "$G/console.log" || fail "guest tombstone delete broken"
+grep -q '### G-4 nested' "$G/console.log" || fail "guest nested dir write broken"
+echo "### STEP-C-OK guest tombstone + nested dir consistent"
 
-# --- guest deletes host file (tombstone), host verifies -------------------
-wait_log 'G-4' 300 || fail "guest never confirmed host_del"
-sleep 2
-[ ! -e "$HOSTMNT/host_del.bin" ] || fail "host_del.bin still visible after guest rm"
-echo "### STEP-D-OK guest tombstone on host file visible to host"
-
-# --- host reply + guest nested dir ----------------------------------------
-touch "$HOSTMNT/.h2"
-wait_log 'G-5' 300 || fail "guest never wrote nested tree"
-sleep 2
-G_N=$(console_md5 '### G-5 nested'); H_N=$(md5sum "$HOSTMNT/nested.d/nested.bin" | cut -d' ' -f1)
-[ "$G_N" = "$H_N" ] || fail "host read of nested.bin ($H_N != $G_N)"
-echo "### STEP-E-OK host marker + guest nested dir consistent"
-
-# --- full-tree md5 comparison ---------------------------------------------
-wait_log 'SPLIT-SMOKE-END' 300 || fail "guest never reached SPLIT-SMOKE-END"
-(cd "$HOSTMNT" && find . -xdev -type f | grep -v '^\./\.' | sort | xargs md5sum) \
-    | tr -d '\r' | sort > "$D/host-tree.txt"
+# --- full-tree md5 snapshot -------------------------------------------------
+smoke_wait_log "$G/console.log" 'SPLIT-SMOKE-END' 300 "$QEMU_PID" || fail "guest never reached SPLIT-SMOKE-END"
 tr -d '\r' < "$G/console.log" \
     | sed -n '/SPLIT-TREE-BEGIN/,/SPLIT-TREE-END/p' | grep -E '^[0-9a-f]{32} ' \
     | sort > "$D/guest-tree.txt"
-if diff -u "$D/guest-tree.txt" "$D/host-tree.txt" >"$D/tree.diff"; then
-    echo "### TREE-MATCH $(wc -l < "$D/host-tree.txt") files identical on both sides"
-else
-    echo "### TREE-DIFF:"; head -20 "$D/tree.diff"
-    fail "guest and host trees differ"
-fi
+TREE_COUNT=$(wc -l < "$D/guest-tree.txt")
+[ "$TREE_COUNT" -ge 8 ] || fail "full-tree md5 snapshot unexpectedly small ($TREE_COUNT files)"
+echo "### TREE-SNAPSHOT $TREE_COUNT files md5'd from the shared root"
 
 echo "### DAXFS-SPLIT-SMOKE-OK"

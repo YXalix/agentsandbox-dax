@@ -11,7 +11,8 @@ export CARGO_BUILD_JOBS = $(JOBS)
 export JOBS
 
 .PHONY: check check-workspace test test-workspace fmt fmt-check build release
-.PHONY: qemu kernel busybox initramfs ublk-daemon regctl erofs daxfs artifacts pmem-smoke
+.PHONY: qemu kernel busybox initramfs ublk-daemon regctl erofs daxfs artifacts
+.PHONY: smoke smoke-all
 
 check:
 	cd "$(ROOT)" && $(CARGO) check --locked
@@ -69,8 +70,17 @@ regctl:
 
 artifacts: qemu kernel initramfs ublk-daemon regctl erofs daxfs
 
-# A/B-verify the FS-DAX shared vmemmap patches: run against the canonical
-# Image here, and against the baseline from `dev/kernel-ab.sh 0005` to
-# compare.  See dev/pmem-smoke.sh for what it measures.
+# Unified regression entry point (dev/selftest.sh): fast no-root smokes.
+smoke:
+	cd "$(ROOT)" && ./dev/selftest.sh
+
+# Everything, including root-requiring suites (auto-sudo re-exec inside).
+smoke-all:
+	cd "$(ROOT)" && ./dev/selftest.sh --all
+
+# A/B-verify the FS-DAX shared vmemmap patches: run the pmem-vmemmap suite
+# against the canonical Image here, and against the baseline from
+# `dev/kernel-ab.sh 0005` to compare.  See dev/pmem-smoke.sh for what it
+# measures.
 pmem-smoke:
 	cd "$(ROOT)" && ./dev/pmem-smoke.sh

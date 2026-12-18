@@ -8,8 +8,9 @@
 # Requires mkfs.erofs >= v1.9 for `--xattr-inode-digest` (mkfs hashes every
 # regular file with sha256 and records "sha256:<32B>" under the configured
 # fingerprint xattr, default "erofs.fingerprint.v1", and writes the
-# COMPAT_ISHARE_XATTRS feature bit plus its prefix id).  The build lives in
-# build/erofs-utils-1.9.4-install (see EROFS_MKFS below to override).
+# COMPAT_ISHARE_XATTRS feature bit plus its prefix id).  The stock build is
+# 1.9.4 (`make erofs`), which has the feature; the guard below only trips if
+# someone downgraded the tool.
 #
 # Three drives from the SAME source files (sget_dev() reuses one superblock
 # per fs_type+device, so each role needs its own drive):
@@ -22,16 +23,27 @@
 #   - reading vdb/dup_a after vda/dup_a adds ~0 (cross-image share);
 #   - the two plain-mount files add ~2*filesize (no sharing control);
 #   - O_DIRECT works on the plain image but is rejected on shared ones.
-# Runs under TCG, no KVM needed.
+# No root needed.  Runs under KVM on x86_64 / TCG on aarch64.
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$P/build/kernel/Image}"
-MKFS="${EROFS_MKFS:-$P/build/erofs-utils-1.9.4-install/bin/mkfs.erofs}"
-BUSYBOX="$P/build/dl/busybox/busybox"
+MKFS="${EROFS_MKFS:-$P/build/bin/mkfs.erofs}"
+. "$P/dev/smoke-env.sh"
+smoke_arch_env
+smoke_require_file "$IMG" "build the guest kernel: make kernel"
+smoke_require_file "$P/build/bin/$QEXE" "build QEMU: make qemu"
+smoke_require_file "$MKFS" "build mkfs.erofs: make erofs"
+# Guard against a downgraded mkfs.erofs: the stock build is 1.9.4, which has
+# the feature.  Skip with a hint instead of failing if it ever disappears.
+if ! "$MKFS" --help 2>&1 | grep -q xattr-inode-digest; then
+    echo "### SKIP: $MKFS does not support --xattr-inode-digest (need mkfs.erofs >= 1.9)" >&2
+    echo "### HINT: make erofs restores the stock 1.9.4 build (sha pinned in scripts/build-erofs.sh)" >&2
+    exit 97
+fi
 D="$(mktemp -d "${SMOKE_DIR:-$P/build}/ishare-smoke.XXXXXX")"
 INITRD="$D/initrd.cpio.gz"
 R="$D/initrd"
-cleanup() { rm -rf "$D"; }
+cleanup() { [ -n "${SMOKE_KEEP:-}" ] || rm -rf "$D"; }
 trap cleanup EXIT
 
 # ---------------------------------------------------------------- image side
@@ -72,11 +84,8 @@ build_image "$D/erofs3.img" no
 check_sb "$D/erofs1.img"
 
 # ---------------------------------------------------------------- guest side
-mkdir -p "$R"/{bin,dev,proc,sys,tmp}
-cp "$BUSYBOX" "$R/bin/"
-for applet in $($BUSYBOX --list); do
-    ln -sf busybox "$R/bin/$applet"
-done
+mkdir -p "$R"/{dev,proc,sys,tmp}
+smoke_install_busybox "$R"
 cat > "$R/init" <<'EOF'
 #!/bin/sh
 export PATH=/bin
@@ -123,11 +132,11 @@ poweroff -f
 sleep 100
 EOF
 chmod 755 "$R/init"
-(cd "$R" && find . | cpio -o -H newc --quiet | gzip > "$INITRD")
+smoke_pack_initramfs "$R" "$INITRD"
 
 set +e
 SHOW_RE='^###|ishare feature bit' "$P/dev/guest-boot.sh" "$D" "$IMG" "$INITRD" \
-  "console=ttyAMA0 panic=-1" 420 'ISHARE-SMOKE-END' \
+  "console=$CONSOLE panic=-1" 420 'ISHARE-SMOKE-END' \
   -m 1G \
   -drive file="$D/erofs1.img",format=raw,if=none,id=erofs1 \
   -device virtio-blk-pci,drive=erofs1 \
@@ -135,3 +144,11 @@ SHOW_RE='^###|ishare feature bit' "$P/dev/guest-boot.sh" "$D" "$IMG" "$INITRD" \
   -device virtio-blk-pci,drive=erofs2 \
   -drive file="$D/erofs3.img",format=raw,if=none,id=erofs3 \
   -device virtio-blk-pci,drive=erofs3
+rc=$?
+set -e
+if [ "$rc" -eq 0 ] && grep -q 'ISHARE-SMOKE-END' "$D/console.log" 2>/dev/null; then
+    echo "### ISHARE-SMOKE-OK"
+    exit 0
+fi
+echo "### ISHARE-SMOKE-FAIL"
+exit "$rc"
