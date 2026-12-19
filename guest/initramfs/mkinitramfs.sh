@@ -6,15 +6,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 HERE="$ROOT/guest/initramfs"
-GUEST_ARCH="${ASDAX_GUEST_ARCH:-$(uname -m)}"
-case "$GUEST_ARCH" in
-    x86_64) BUSYBOX_ARCH=amd64; GATE_TTY=/dev/ttyS1 ;;
-    aarch64|arm64) BUSYBOX_ARCH=arm64; GATE_TTY=/dev/ttyAMA1 ;;
-    *) echo "unsupported guest arch: $GUEST_ARCH" >&2; exit 1 ;;
-esac
-BUSYBOX="${BUSYBOX:-$ROOT/build/dl/busybox/busybox-$BUSYBOX_ARCH}"
-ENVD="${ENVD:-$ROOT/build/bin/envd-$BUSYBOX_ARCH}"
-AGENT="${AGENT:-$ROOT/build/bin/agent-$BUSYBOX_ARCH}"
+. "$ROOT/scripts/arch.sh"
+BUSYBOX="${BUSYBOX:-$ROOT/build/dl/busybox/busybox-$ARCH_VARIANT}"
+ENVD="${ENVD:-$ROOT/build/bin/envd-$ARCH_VARIANT}"
+AGENT="${AGENT:-$ROOT/build/bin/agent-$ARCH_VARIANT}"
 
 [ -x "$BUSYBOX" ] || { echo "busybox not found at $BUSYBOX (run make busybox)" >&2; exit 1; }
 [ -x "$ENVD" ] || { echo "envd not found at $ENVD (run make envd)" >&2; exit 1; }

@@ -1,10 +1,11 @@
 #!/bin/bash
-# Shared guest boot driver for the dev/* smoke scripts.
+# Boot one guest straight from a kernel + initramfs for manual debugging
+# (also the inner boot driver of dev/nested-kvm.sh).
 #
 #   dev/guest-boot.sh <workdir> <image> <initrd> <append> <timeout> <marker-regex> \
 #       [extra qemu args...]
 #
-# Boots one guest (machine/accel follow the host arch: x86_64 runs `-M pc`
+# Boots one guest (machine/accel follow the guest arch: x86_64 runs `-M pc`
 # with ACCEL=kvm only, aarch64 runs `-M virt` with ACCEL=tcg default; kvm
 # needs /dev/kvm and CPU=host), writes console.log / qemu.log into <workdir>,
 # prints the console lines matching SHOW_RE (defaults to <marker-regex>), and
@@ -15,15 +16,12 @@ set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
 W="$1"; IMG="$2"; INITRD="$3"; APPEND="$4"; TIMEOUT="$5"; MARKER="$6"
 shift 6
-GUEST_ARCH="${ASDAX_GUEST_ARCH:-$(uname -m)}"
-case "$GUEST_ARCH" in
-    x86_64) QEMU_BIN=qemu-system-x86_64; DEF_MACHINE=pc; DEFAULT_ACCEL=kvm ;;
-    aarch64|arm64) QEMU_BIN=qemu-system-aarch64; DEF_MACHINE=virt; DEFAULT_ACCEL=tcg ;;
-    *) echo "unsupported guest arch: $GUEST_ARCH" >&2; exit 1 ;;
-esac
-QEMU="${QEMU:-$P/build/bin/$QEMU_BIN}"
-MACHINE="${MACHINE:-$DEF_MACHINE}"
-ACCEL="${ACCEL:-$DEFAULT_ACCEL}"
+. "$P/scripts/arch.sh"
+QEMU="${QEMU:-$P/build/bin/$QEMU_EXE}"
+MACHINE="${MACHINE:-$GUEST_MACHINE}"
+# x86_64 guests only ever run under KVM; virt defaults to TCG so the command
+# also works on a KVM-less host (ACCEL=kvm opts in explicitly).
+ACCEL="${ACCEL:-$([ "$KVM_ONLY" = 1 ] && echo kvm || echo tcg)}"
 # CPU model override via env (e.g. CPU='host,pmu=on' for guest perf profiling);
 # default: host on KVM, max otherwise.
 CPU="${CPU:-}"

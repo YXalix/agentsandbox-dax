@@ -8,12 +8,8 @@ ENVD_COMMIT="${ENVD_COMMIT:-56ac610509952ca559404450e65a002f8ac8d6fd}"
 ENVD_SHA256="${ENVD_SHA256:-efe31032954bbec8a2afb9c23ae401c8777eb7f6f3cf23a6f05e2a215ac40b9e}"
 ENVD_VERSION="${ENVD_VERSION:-0.6.1}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-GUEST_ARCH="${ASDAX_GUEST_ARCH:-$(uname -m)}"
-case "$GUEST_ARCH" in
-    x86_64) ENVD_GOARCH=amd64 ;;
-    aarch64 | arm64) ENVD_GOARCH=arm64 ;;
-    *) echo "unsupported guest arch: $GUEST_ARCH" >&2; exit 1 ;;
-esac
+. "$ROOT/scripts/arch.sh"
+ENVD_GOARCH="$ARCH_VARIANT"
 ARCHIVE="$ROOT/build/dl/envd/infra-$ENVD_COMMIT.tar.gz"
 SRC="$ROOT/build/envd-infra-$ENVD_COMMIT"
 OUT="$ROOT/build/bin/envd-$ENVD_GOARCH"

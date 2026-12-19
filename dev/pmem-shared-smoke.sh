@@ -32,7 +32,7 @@ if [ ! -x "$P/target/release/asdax" ]; then
     echo "missing $ASDAX; run make release" >&2
     exit 1
 fi
-"$P/dev/mk-testroot.sh" "$W/rootfs"
+"$P/scripts/mk-testroot.sh" "$W/rootfs"
 mkdir -p "$W/rootfs/data"
 head -c 32M /dev/urandom >"$W/rootfs/data/f1.bin"
 head -c 32M /dev/urandom >"$W/rootfs/data/f2.bin"

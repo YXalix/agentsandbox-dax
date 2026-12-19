@@ -37,7 +37,7 @@ daxfs 是**纯 guest 单写者**模型：每个沙箱持有自己的 region（CO
 
 面向 OSWorld 这类大型桌面 rootfs（约 36 万 inode、18 GiB 数据），guest 内核侧 `kernel/daxfs/`（`pcache.c`）与 `patches/mkdaxfs/0002` 解除了 split 模式的 4 GiB 上限并优化了构建扩展性：pcache tag 从 `(ino << 20) | pgoff20` 扩为 `(ino << 32) | pgoff32`（backing 上限 4 GiB → 16 TiB，ino 支持 64M-1，槽位磁盘布局不变；overlay 单文件 DATA key 仍用 per-file pgoff）；`mkdaxfs` 修复 `ALIGN` 32 位掩码截断 ≥4 GiB 文件的问题，用路径/硬链接哈希索引和按 inode 子项链表替换 O(N²) 链表扫描，backing 写出改为 `ftruncate` + 1 MiB 分块 `pread/pwrite`（不再对 18 GiB `MAP_SHARED` 做 `memset` 制造双倍脏页写回）。
 
-`mkdaxfs` 由 `dev/build-mkdaxfs.sh` 构建：`build/dl/daxfs` 缺失时自动从 GitHub 浅拉取固定 commit `4831cfde`（可用 `DAXFS_REPO=<镜像地址>` 覆盖，走标准 `https_proxy` / git 代理配置）并打 `pristine` tag，`build/daxfs-tools` 是它的 git worktree，经 `scripts/apply-patches.sh` 叠加 `patches/mkdaxfs/0001..0005`，与内核/QEMU 共用同一套 stamp 校验与 reset+重放机制，`cmp -s` 幂等安装为 `build/bin/mkdaxfs`（无需宿主内核头文件）。mkdaxfs 的 `include/daxfs_format.h` 与 guest 内置 `fs/daxfs` 的 `daxfs_format.h`（源码在 `kernel/daxfs/`）是同一盘上布局的两份拷贝，格式字段需保持一致。
+`mkdaxfs` 由 `scripts/build-mkdaxfs.sh` 构建：`build/dl/daxfs` 缺失时自动从 GitHub 浅拉取固定 commit `4831cfde`（可用 `DAXFS_REPO=<镜像地址>` 覆盖，走标准 `https_proxy` / git 代理配置）并打 `pristine` tag，`build/daxfs-tools` 是它的 git worktree，经 `scripts/apply-patches.sh` 叠加 `patches/mkdaxfs/0001..0005`，与内核/QEMU 共用同一套 stamp 校验与 reset+重放机制，`cmp -s` 幂等安装为 `build/bin/mkdaxfs`（无需宿主内核头文件）。mkdaxfs 的 `include/daxfs_format.h` 与 guest 内置 `fs/daxfs` 的 `daxfs_format.h`（源码在 `kernel/daxfs/`）是同一盘上布局的两份拷贝，格式字段需保持一致。
 
 验证：
 - `dev/daxfs-split-smoke.sh`：split 镜像直接作 guest rootfs（ublk loop → 只读 virtio-blk `backing=/dev/vda`），`switch_root` 后 base 读（marker/seed/busybox exec）正确，guest 内 write/mmap 写、tombstone 删、嵌套目录一致，并回归 daxfs base 目录上叠挂 tmpfs（`MOUNTPOINT-OK`）。
@@ -99,7 +99,7 @@ build/initramfs.cpio.gz
 build/bin/mkdaxfs
 ```
 
-其中 `mkdaxfs` 由 `make daxfs`（`dev/build-mkdaxfs.sh`）生成——patched 上游 daxfs 工具树，与宿主内核版本无关。
+其中 `mkdaxfs` 由 `make daxfs`（`scripts/build-mkdaxfs.sh`）生成——patched 上游 daxfs 工具树，与宿主内核版本无关。
 
 内核源码树 `build/linux-7.3.8` 由 `linux-7.3.8` tarball 解压后叠加 `patches/kernel/`（上游 FS-DAX 共享 vmemmap 系列与两行 daxfs 挂接）构成。daxfs 文件系统本身是仓库内的真实源码 `kernel/daxfs/`（vendor 自上游 DAXFS 并持续修改），`scripts/build-kernel.sh` 每次构建把它按内容比较拷进源码树的 `fs/daxfs/`：要改 daxfs 直接改 `kernel/daxfs/` 再 `make kernel`，不要改源码树里的副本（下次构建会被覆盖），也不要为它出补丁。
 
@@ -128,7 +128,7 @@ make fmt-check
 ### 1. 构建 BusyBox 测试模板
 
 ```bash
-dev/mk-testroot.sh
+scripts/mk-testroot.sh
 
 target/release/asdax template build \
   --rootfs build/testroot --name test-pmem-up \
@@ -261,7 +261,7 @@ curl --noproxy '*' http://127.0.0.1:8000/health
 
 验证需要 QEMU 侧有 virtio-pmem 设备：`patches/qemu/0001-arm-virt-select-virtio-pmem-supported.patch` 给 `virt` 机器补上 `VIRTIO_PMEM_SUPPORTED`（上游只有 i386/pc 选了它），否则 aarch64-softmmu 编不出 `virtio-pmem-pci`。改完跑 `make qemu` 重建。
 
-用 `make pmem-smoke`（= `dev/pmem-smoke.sh`，TCG 即可）对比：guest 挂 2 GiB virtio-pmem，mkfs 后 `-o dax` 挂载 ext2（busybox 无 ext4 mkfs；内核 `EXT4_USE_FOR_EXT2` 让 ext4 驱动接管），先量注册后的 `MemFree`，再用 mmap 触发 256 MiB 的 DAX 缺页（块 IO 不走 fault 路径，不物化 vmemmap）。TCG 实测：共享内核注册后比经典内核多出约 32 MiB 空闲内存（等于 2 GiB pmem 的 struct page 全量 vmemmap），256 MiB 缺页时共享内核额外付出约 4 MiB 元数据物化加页表（缺页 64 MiB 时 dmesg 可见 256 次 `materialized`，物化粒度 256 KiB/页），基线为 0；两个内核的 256 MiB 读写 md5 一致，无内核告警。`MemFree` 净值会被并发回写/回收噪声抵消，做定量时建议配合 `dmesg` 物化计数。基线内核用 `dev/kernel-ab.sh 0005` 一键生成（存于 `build/ab/0005-*/Image`，随后自动还原规范内核）。收益取决于工作集稀疏程度：不缺页的部分不付 struct page 成本，每 guest 最多省 16 KiB/MiB × pmem 大小。
+用 `make pmem-smoke`（= `python3 -m lab.tests.pmem_vmemmap`，TCG 即可）对比：guest 挂 2 GiB virtio-pmem，mkfs 后 `-o dax` 挂载 ext2（busybox 无 ext4 mkfs；内核 `EXT4_USE_FOR_EXT2` 让 ext4 驱动接管），先量注册后的 `MemFree`，再用 mmap 触发 256 MiB 的 DAX 缺页（块 IO 不走 fault 路径，不物化 vmemmap）。TCG 实测：共享内核注册后比经典内核多出约 32 MiB 空闲内存（等于 2 GiB pmem 的 struct page 全量 vmemmap），256 MiB 缺页时共享内核额外付出约 4 MiB 元数据物化加页表（缺页 64 MiB 时 dmesg 可见 256 次 `materialized`，物化粒度 256 KiB/页），基线为 0；两个内核的 256 MiB 读写 md5 一致，无内核告警。`MemFree` 净值会被并发回写/回收噪声抵消，做定量时建议配合 `dmesg` 物化计数。基线内核用 `scripts/kernel-ab.sh 0005` 一键生成（存于 `build/ab/0005-*/Image`，随后自动还原规范内核）。收益取决于工作集稀疏程度：不缺页的部分不付 struct page 成本，每 guest 最多省 16 KiB/MiB × pmem 大小。
 
 ## 模板和运行状态
 
@@ -334,11 +334,11 @@ python -m benchmark.agent_replay.runner developer bench \
 
 ## 开发工具
 
-- **回归测试统一入口**：`make smoke`（免 root 快集：pmem-vmemmap / erofs-ishare / erofs-daxfs-share / daxfs-share / daxfs-backing-pmem）与 `make smoke-all`（追加 root 集：daxfs-split-rootfs / product-cow-isolation / product-agent，非 root 调用时对 root 集自动 `sudo -n -E` 重跑）。底层是 `dev/selftest.sh`：`--list` 自描述，`--keep` 保留现场（`SMOKE_KEEP=1`），每套日志落在 `build/selftest/last/<suite>.log`，判定只看退出码（约定 `0`=通过、`97`=前置缺失跳过并打印 HINT、其余=失败），不做任何输出解析。osworld、pmem-shared、sdk-smoke 前置在仓库之外，列为 external 手工运行。
+- **回归测试统一入口**：`make smoke`（免 root 快集：pmem-vmemmap / erofs-ishare / erofs-daxfs-share / daxfs-share / daxfs-backing-pmem）与 `make smoke-all`（追加 root 集：daxfs-split-rootfs / product-cow-isolation / product-agent，非 root 调用时对 root 集自动 `sudo -n -E` 重跑）。底层是 `python3 -m lab test`：`--list` 自描述，单套 `python3 -m lab test <name> -- --keep` 保留失败现场（`SMOKE_KEEP=1`），每套日志落在 `build/selftest/last/<suite>.log`，判定只看退出码（约定 `0`=通过、`97`=前置缺失跳过并打印 HINT、其余=失败），不做任何输出解析。osworld、pmem-shared、sdk-smoke 前置在仓库之外，列为 external 手工运行。
 - **`lab`**（Python 包，仅标准库）：不经模板和快照直接起一台 guest，再通过 guest agent 执行命令、取文件——冒烟与基准的统一 harness。`python3 -m lab up --name t --pmem 镜像:ro --disk 磁盘.raw --append 'aenv_root=ublk'`，然后 `python3 -m lab exec t -- md5sum /file`、`python3 -m lab get t /out/result.json .`、`python3 -m lab console t`、`python3 -m lab down t`；Python 测试里 `from lab.vm import Vm`。
 - `dev/osworld-smoke.py <suite目录> <OSWorld镜像>`：OSWorld 单/多轨迹回放、guest/host/pagecache 采样、HTML 报告与 summary；`--stage check|build|mock|replay|bench|ab|report|all` 支持分阶段执行，`--mode {pmem,ublk,daxfs}` 选择 rootfs 模式，结果按 `<输出根目录>/<mode>/` 隔离；`ab` 默认跑 ublk/pmem 同参数多沙箱 A/B，加 `--ab-modes pmem,daxfs` 可对比 pmem 与 daxfs（`--backing-pmem`）并输出内存节省对比图；`ab` 会校验并复用配置匹配且未旧于当前内核/QEMU 的模板（支持先单模式 `--stage replay` 冒烟再直接跑 `ab`），`--force` 仅重跑 bench，`--rebuild` 强制重建模板，详见脚本头部说明和 `docs/osworld-single-trace.md`。注意 OSWorld 轨迹全是 GUI 桌面操作，且 TCG 下 daxfs 冷启动 GNOME 超过镜像内 `start-desktop.sh` 写死的 40 s 等待上限会导致 `osworld-desktop.service` 重启循环，桌面性能对比建议在 KVM 上进行。
-- `make rebuild-templates`（`dev/rebuild-templates.sh`）：内核或 QEMU 变更后重建过期模板——每个模板的 `meta.json` 记录着自己完整的构建 argv（`asdax template build` 自动写入），重建即原参数重放；`--check` 只查快照新鲜度，`--all` 全量，需要 root。
-- `dev/kernel-ab.sh`：生成 A/B 基线内核——移除某个补丁（`dev/kernel-ab.sh 0005`）或换用另一个 git ref 的 `kernel/daxfs/`（`dev/kernel-ab.sh daxfs:<ref>`）来构建，基线落 `build/ab/<slug>/Image`，随后自动还原规范内核。
+- `make rebuild-templates`（`scripts/rebuild-templates.sh`）：内核或 QEMU 变更后重建过期模板——每个模板的 `meta.json` 记录着自己完整的构建 argv（`asdax template build` 自动写入），重建即原参数重放；`--check` 只查快照新鲜度，`--all` 全量，需要 root。
+- `scripts/kernel-ab.sh`：生成 A/B 基线内核——移除某个补丁（`scripts/kernel-ab.sh 0005`）或换用另一个 git ref 的 `kernel/daxfs/`（`scripts/kernel-ab.sh daxfs:<ref>`）来构建，基线落 `build/ab/<slug>/Image`，随后自动还原规范内核。
 - `dev/sdk-smoke.py`：E2B SDK 端到端冒烟。
 - `dev/tools/coredump_peek.py`：aarch64 guest coredump 摘要工具。
 - `plans/handoffs/`：历史调查和交接记录，其中旧 `blk` 名称对应当前 `ublk` 模式，命令应以本 README 和当前 `--help` 为准。

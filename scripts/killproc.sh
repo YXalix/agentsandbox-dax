@@ -8,7 +8,7 @@
 # signals any of them, so a pattern like "daxfs-smoke" only hits the
 # processes it was meant to hit.
 #
-#   dev/killproc.sh [-9] <pattern>     # SIGTERM (default) or SIGKILL matches
+#   scripts/killproc.sh [-9] <pattern>     # SIGTERM (default) or SIGKILL matches
 #
 # Exit codes: 0 = signalled or nothing matched, 1 = usage, 2 = a target
 # survived the signal.

@@ -6,7 +6,7 @@
 # every template from its own metadata instead of rediscovering the source
 # image and flags:
 #
-#   dev/rebuild-templates.sh [--check] [--all] [name...]
+#   scripts/rebuild-templates.sh [--check] [--all] [name...]
 #     --check   report snapshot freshness only (snapshot.vmstate vs the
 #               current kernel and QEMU mtimes); no rebuild
 #     --all     rebuild every template, not just stale ones

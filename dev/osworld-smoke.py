@@ -11,7 +11,7 @@ OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
 * 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip、zstd、gcc；
   首次全量构建还需要内核/QEMU 的常规编译依赖。
 * daxfs 模式额外需要 mkdaxfs：make artifacts（含 daxfs 目标）会构建并安装到
-  build/bin/mkdaxfs（dev/build-mkdaxfs.sh，无需宿主内核头文件）。
+  build/bin/mkdaxfs（scripts/build-mkdaxfs.sh，无需宿主内核头文件）。
 * 私有 registry 凭据沿用 Docker 配置。report 阶段只读已有结果，不需要 root、
   模板、服务或网络。
 * 有 /dev/kvm 时自动使用 KVM，否则使用 TCG。TCG 仅用于功能与内存结构验证，

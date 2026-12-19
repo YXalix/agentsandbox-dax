@@ -3,16 +3,13 @@
 # applet linked, a /bin/sh-backed bash entry for the E2B SDK, the accounts
 # envd cares about, and a PID 1 that stays alive.
 #
-#   dev/mk-testroot.sh [target-dir]
+#   scripts/mk-testroot.sh [target-dir]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${1:-$ROOT/build/testroot}"
-case "${ASDAX_GUEST_ARCH:-$(uname -m)}" in
-    x86_64) BUSYBOX="$ROOT/build/dl/busybox/busybox-amd64" ;;
-    aarch64 | arm64) BUSYBOX="$ROOT/build/dl/busybox/busybox-arm64" ;;
-    *) echo "unsupported guest arch" >&2; exit 1 ;;
-esac
+. "$ROOT/scripts/arch.sh"
+BUSYBOX="$ROOT/build/dl/busybox/busybox-$ARCH_VARIANT"
 
 rm -rf "$TARGET"
 mkdir -p "$TARGET"/{bin,sbin,usr/bin,usr/sbin,etc,home/user,root,tmp,var/tmp,var/log/agentenv,proc,dev,sys,run}

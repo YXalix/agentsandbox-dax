@@ -43,7 +43,7 @@ pub(crate) const PMEM_ALIGN: u64 = 128 << 20;
 
 /// How a template was built: the exact `template build` argument vector a
 /// rebuild needs.  Recorded so a kernel or QEMU change can rebuild every
-/// template from its own metadata (dev/rebuild-templates.sh) instead of
+/// template from its own metadata (scripts/rebuild-templates.sh) instead of
 /// rediscovering the source image and flags.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuildRecord {
@@ -330,7 +330,7 @@ fn build_record(args: &BuildArgs) -> BuildRecord {
         argv.push(value.to_string());
     }
     // The full subcommand path, so replaying the argv against the binary
-    // works verbatim (dev/rebuild-templates.sh).
+    // works verbatim (scripts/rebuild-templates.sh).
     let mut argv = vec![
         "template".to_string(),
         "build".to_string(),
@@ -725,7 +725,7 @@ async fn format_daxfs_split(
 ) -> Result<u64> {
     anyhow::ensure!(
         cfg.mkdaxfs.is_file(),
-        "mkdaxfs not found at {} (run make daxfs or dev/build-mkdaxfs.sh)",
+        "mkdaxfs not found at {} (run make daxfs or scripts/build-mkdaxfs.sh)",
         cfg.mkdaxfs.display()
     );
     std::fs::File::create(region)?;

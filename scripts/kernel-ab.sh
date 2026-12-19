@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build a baseline kernel, then restore the canonical one.
 #
-#   dev/kernel-ab.sh <patch name or number prefix, e.g. 0005> [--keep-baseline]
-#   dev/kernel-ab.sh daxfs:<git ref> [--keep-baseline]
+#   scripts/kernel-ab.sh <patch name or number prefix, e.g. 0005> [--keep-baseline]
+#   scripts/kernel-ab.sh daxfs:<git ref> [--keep-baseline]
 #
 # The baseline Image lands in build/ab/<slug>/Image.  Without
 # --keep-baseline the canonical kernel is rebuilt afterwards, so
@@ -18,7 +18,7 @@
 # daxfs change under test.
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
-DROP="${1:?usage: dev/kernel-ab.sh <patch, e.g. 0005 | daxfs:<git ref>> [--keep-baseline]}"
+DROP="${1:?usage: scripts/kernel-ab.sh <patch, e.g. 0005 | daxfs:<git ref>> [--keep-baseline]}"
 KEEP="${2:-}"
 JOBS="${JOBS:-8}"
 export JOBS

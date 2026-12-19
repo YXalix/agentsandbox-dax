@@ -66,7 +66,7 @@ erofs:
 # Patched mkdaxfs image builder, installed as build/bin/mkdaxfs (no host
 # kernel headers needed).
 daxfs:
-	cd "$(ROOT)" && ./dev/build-mkdaxfs.sh
+	cd "$(ROOT)" && ./scripts/build-mkdaxfs.sh
 
 ublk-daemon:
 	cd "$(ROOT)" && $(CARGO) build -p asdax-ublk --locked
@@ -92,11 +92,11 @@ smoke-all:
 # Rebuild templates whose snapshots are stale after a kernel or QEMU change,
 # replaying each template's own recorded build arguments.
 rebuild-templates:
-	cd "$(ROOT)" && ./dev/rebuild-templates.sh
+	cd "$(ROOT)" && ./scripts/rebuild-templates.sh
 
 # The FS-DAX shared vmemmap measurement alone.  PMEM_ARGS="--baseline
 # <Image>" compares against a kernel built without the patches
-# (`dev/kernel-ab.sh 0005`).
+# (`scripts/kernel-ab.sh 0005`).
 pmem-smoke:
 	cd "$(ROOT)" && python3 -m lab.tests.pmem_vmemmap $(PMEM_ARGS)
 

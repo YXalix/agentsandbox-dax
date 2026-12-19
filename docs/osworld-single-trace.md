@@ -500,7 +500,7 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
   七个目标（`daxfs` 为 patched 用户态 `mkdaxfs`，无需宿主内核头文件），
   `make release` 出 `target/release/asdax`；首次构建含内核 + QEMU 全量编译。
 - 快速自检：`make check-workspace && make test-workspace`。
-- `dev/mk-testroot.sh` 的 BusyBox 根只在做最小冒烟时才需要，OSWorld 流程用不到。
+- `scripts/mk-testroot.sh` 的 BusyBox 根只在做最小冒烟时才需要，OSWorld 流程用不到。
 - 用 `make -C <agentsandbox-dax 根目录> <target>` 从任意目录调用；在子目录裸跑
   `make` 会报 no rule（内核源码树里更会调到内核自己的 Makefile）。
 
@@ -693,7 +693,7 @@ asdax 侧的并发约束：
 - **vmemmap 物化计数**（内核 `patches/kernel/0002–0005`，pmem 共享 vmemmap）：
   `dmesg | grep -c materialized`——共享模式下 DAX 缺页按 256 KiB/次物化私有
   struct page 元数据；「缺页字节数 ÷ 256 KiB」应与计数一致，经典内核恒为 0。
-- 对照基线的 A/B 生成用 `dev/kernel-ab.sh 0005`（基线 Image 存
+- 对照基线的 A/B 生成用 `scripts/kernel-ab.sh 0005`（基线 Image 存
   `build/ab/0005-*/Image`，跑完自动还原规范内核）；TCG 即可做功能级 A/B，数字上
   KVM 机器复测。
 

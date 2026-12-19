@@ -1,8 +1,8 @@
 """Guest facts that follow the guest architecture.
 
-One place for what the shell scripts spell out with `case` blocks: the QEMU
-binary, the machine, the console and where the busybox and agent binaries of
-each guest architecture live.
+The Python counterpart of scripts/arch.sh: the QEMU binary, the machine, the
+console and where the busybox and agent binaries of each guest architecture
+live.
 """
 
 import os

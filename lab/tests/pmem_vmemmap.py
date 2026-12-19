@@ -15,7 +15,7 @@ so only the mmap path shows this cost.
     python3 -m lab.tests.pmem_vmemmap [Image] [--baseline Image]
 
 `--baseline` runs the first measurement on another kernel as well (one
-built without the shared-vmemmap patches, see `dev/kernel-ab.sh`) and
+built without the shared-vmemmap patches, see `scripts/kernel-ab.sh`) and
 compares the two.
 
 MemFree is read once it has stopped moving: a burst of buffered block

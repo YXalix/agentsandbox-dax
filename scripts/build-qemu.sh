@@ -10,24 +10,13 @@ QEMU_URL="${QEMU_URL:-https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz}"
 JOBS="${JOBS:-4}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-GUEST_ARCH="${ASDAX_GUEST_ARCH:-$(uname -m)}"
+. "$ROOT/scripts/arch.sh"
+QEMU_BIN="$QEMU_EXE"
+# The pc machine needs the full SeaBIOS / linuxboot firmware set for
+# `-kernel` direct boot, not just the .rom option ROMs.
 case "$GUEST_ARCH" in
-    x86_64)
-        # The asdax guest runs `-M pc` under KVM; x86 needs the full SeaBIOS
-        # / linuxboot firmware set, not just the .rom option ROMs.
-        QEMU_TARGET=x86_64-softmmu
-        QEMU_BIN=qemu-system-x86_64
-        INSTALL_FIRMWARE=all
-        ;;
-    aarch64|arm64)
-        QEMU_TARGET=aarch64-softmmu
-        QEMU_BIN=qemu-system-aarch64
-        INSTALL_FIRMWARE=roms
-        ;;
-    *)
-        echo "unsupported guest arch: $GUEST_ARCH (ASDAX_GUEST_ARCH=aarch64|x86_64)" >&2
-        exit 1
-        ;;
+    x86_64) QEMU_TARGET=x86_64-softmmu; INSTALL_FIRMWARE=all ;;
+    aarch64) QEMU_TARGET=aarch64-softmmu; INSTALL_FIRMWARE=roms ;;
 esac
 ARCHIVE="$ROOT/build/dl/qemu-$QEMU_VERSION.tar.xz"
 SRC="$ROOT/build/qemu-$QEMU_VERSION"

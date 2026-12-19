@@ -12,7 +12,8 @@ JOBS="${JOBS:-4}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build/linux-$KERNEL_VERSION-build"
-GUEST_ARCH="${ASDAX_GUEST_ARCH:-$(uname -m)}"
+. "$ROOT/scripts/arch.sh"
+# The kernel's own ARCH spellings differ from the canonical guest arch.
 case "$GUEST_ARCH" in
     x86_64)
         KERNEL_ARCH=x86_64
@@ -20,22 +21,18 @@ case "$GUEST_ARCH" in
         KERNEL_TARGET=bzImage
         KERNEL_BIN="$OUT/arch/x86/boot/bzImage"
         ;;
-    aarch64|arm64)
+    aarch64)
         KERNEL_ARCH=arm64
         KERNEL_CONFIG="$ROOT/kernel/aarch64-dax.config"
         KERNEL_TARGET=Image
         KERNEL_BIN="$OUT/arch/arm64/boot/Image"
-        ;;
-    *)
-        echo "unsupported guest arch: $GUEST_ARCH (ASDAX_GUEST_ARCH=aarch64|x86_64)" >&2
-        exit 1
         ;;
 esac
 ARCHIVE="$ROOT/build/dl/linux-$KERNEL_VERSION.tar.xz"
 SRC="$ROOT/build/linux-$KERNEL_VERSION"
 # The daxfs filesystem is real source in this repo (kernel/daxfs/), not a
 # patch: it is copied into fs/daxfs/ of the patched tree after the patch set.
-# ASDAX_DAXFS_SRC points the build at another copy (dev/kernel-ab.sh daxfs:<ref>).
+# ASDAX_DAXFS_SRC points the build at another copy (scripts/kernel-ab.sh daxfs:<ref>).
 DAXFS_SRC="${ASDAX_DAXFS_SRC:-$ROOT/kernel/daxfs}"
 [ -f "$DAXFS_SRC/Makefile" ] || { echo "daxfs sources not found at $DAXFS_SRC" >&2; exit 1; }
 DAXFS_SRC="$(cd "$DAXFS_SRC" && pwd)"

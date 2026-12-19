@@ -7,15 +7,8 @@ set -euo pipefail
 
 IMAGE_DIGEST="${BUSYBOX_IMAGE_DIGEST:-sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-GUEST_ARCH="${ASDAX_GUEST_ARCH:-$(uname -m)}"
-case "$GUEST_ARCH" in
-    x86_64) BUSYBOX_ARCH=amd64 ;;
-    aarch64|arm64) BUSYBOX_ARCH=arm64 ;;
-    *)
-        echo "unsupported guest arch: $GUEST_ARCH (ASDAX_GUEST_ARCH=aarch64|x86_64)" >&2
-        exit 1
-        ;;
-esac
+. "$ROOT/scripts/arch.sh"
+BUSYBOX_ARCH="$ARCH_VARIANT"
 OUT="$ROOT/build/dl/busybox/busybox-$BUSYBOX_ARCH"
 
 [ -x "$OUT" ] && exit 0
