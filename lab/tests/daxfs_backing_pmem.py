@@ -1,0 +1,171 @@
+"""DAXFS split image with both halves in virtio-pmem: reads cost no page cache.
+
+    pmem0  region.raw    super + base metadata + overlay + pcache (per guest)
+    pmem1  backing.img   the base files' data, one read-only copy for everyone
+
+The guest mounts `phys=<pmem0>,backing_phys=<pmem1>`: a base-file read that
+misses the pcache is copied straight out of the second pmem mapping, so
+the guest's own page cache stays flat however much is read — through
+read() and through mmap — and nothing is written on the COW path either.
+Checked here:
+
+  - 80 MiB read + a 16 MiB mmap + binaries executed from the image leave
+    Cached, Buffers, nr_file_pages and MemFree where they were;
+  - the image still holds the bytes mkdaxfs baked (66 base files);
+  - a writable MAP_PRIVATE mapping of a base file takes a private copy
+    and leaves the file alone;
+  - an unaligned partial-page write to a base file is seeded from the
+    backing and read back right;
+  - a tmpfs stacked on a base-image directory (/etc) survives overlay
+    writes and unmounts cleanly; utimensat on a base file returns;
+  - writes into a fresh directory land and read back.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+
+from lab import tools
+from lab.host import digest, md5_table
+from lab.tests.common import (
+    Work, drop_caches, guest, meminfo, need, pmem_namespaces, prerequisites, vmstat,
+)
+
+NAME = "daxfs-backing-pmem"
+MIB = 1024
+REGION = 256 << 20
+MARKER = "backing-pmem-v1"
+COW_TEXT = "DIRECT-BACKING-COW-OK"
+
+
+def build(work: Work) -> dict:
+    """The source tree, its split image and the digests baked into it."""
+    src = work.path("src")
+    tools.busybox_tree(src)
+    for sub in ("etc", "proc", "sys", "dev", "tmp", "data"):
+        os.makedirs(os.path.join(src, sub))
+    with open(os.path.join(src, "etc", "marker"), "w") as out:
+        out.write(MARKER + "\n")
+    # The COW check runs with the image as root, so its helper is part of it.
+    shutil.copy2(tools.helper("privcow"), os.path.join(src, "privcow"))
+    with open("/dev/urandom", "rb") as random:
+        for index in range(64):
+            with open(os.path.join(src, "data", f"f{index:02}.bin"), "wb") as out:
+                out.write(random.read(1 << 20))
+        with open(os.path.join(src, "data", "big.bin"), "wb") as out:
+            out.write(random.read(16 << 20))
+    baked = {
+        f"{sub}/{name}": digest(os.path.join(src, sub, name))
+        for sub in ("data", "etc")
+        for name in sorted(os.listdir(os.path.join(src, sub)))
+    }
+    region, backing = work.path("region.raw"), work.path("backing.img")
+    with open(region, "wb") as f:
+        f.truncate(REGION)
+    subprocess.run(
+        [tools.tool("mkdaxfs"), "-d", src, "-D", region, "-s", str(REGION), "-o", backing],
+        check=True, capture_output=True,
+    )
+    # Padded to 128 MiB like asdax does, for the shared FS-DAX vmemmap.
+    with open(backing, "r+b") as f:
+        size = f.seek(0, os.SEEK_END)
+        need(size > 0, "mkdaxfs produced no backing file")
+        f.truncate(-(-size // (128 << 20) * (128 << 20)))
+    return {"region": region, "backing": backing, "baked": baked}
+
+
+def memory(agent) -> dict:
+    info = meminfo(agent)
+    return {
+        "MemFree": info["MemFree"],
+        "Cached": info["Cached"],
+        "Buffers": info["Buffers"],
+        "nr_file_pages": vmstat(agent, "nr_file_pages") * 4,
+    }
+
+
+def run(argv=None) -> None:
+    prerequisites(extra=[(tools.tool("mkdaxfs"), "make daxfs")])
+    with Work(NAME) as work:
+        built = build(work)
+        files = {f"/{name}": tools.helper(name) for name in ("faultfile", "privcow")}
+        with guest(
+            NAME, memory="512M", files=files,
+            pmem=[(built["region"], False), (built["backing"], True)],
+        ) as vm:
+            agent = vm.agent
+
+            def inside(*command, **options):
+                """Run with the image as root, the way a sandbox's processes do."""
+                return agent.check(*command, root="/mnt/root", **options)
+
+            (base, size), (data, data_size) = pmem_namespaces(agent)
+            agent.check("mkdir", "-p", "/mnt/root")
+            agent.check(
+                "mount", "-t", "daxfs",
+                "-o", f"phys={base},size={size},backing_phys={data},backing_size={data_size}",
+                "none", "/mnt/root",
+            )
+            got = agent.check("cat", "/mnt/root/etc/marker").text()
+            need(got == MARKER + "\n", f"the marker reads {got!r}")
+            agent.check("sh", "-c", "head -c 1048576 /dev/urandom > /mnt/root/.rand")
+            # What the image needs mounted so commands can run inside it.
+            agent.check("mkdir", "-p", "/mnt/root/proc", "/mnt/root/dev", "/mnt/root/sys")
+            agent.check("mount", "-t", "proc", "proc", "/mnt/root/proc")
+            agent.check("mount", "-o", "bind", "/dev", "/mnt/root/dev")
+            agent.check("mount", "-o", "bind", "/sys", "/mnt/root/sys")
+
+            drop_caches(agent)
+            before = memory(agent)
+            # Arguments are never globbed by the agent: a pattern goes through sh.
+            table = md5_table(agent.check("sh", "-c", "md5sum /mnt/root/data/*.bin /mnt/root/etc/marker").text())
+            agent.check("sh", "-c", "cat /mnt/root/data/big.bin > /dev/null")
+            after_read = memory(agent)
+            agent.check("/faultfile", "/mnt/root/data/big.bin")
+            after_mmap = memory(agent)
+            inside("/bin/busybox", "--list")
+            after_exec = memory(agent)
+            for name, point in (("read", after_read), ("mmap", after_mmap), ("exec", after_exec)):
+                print(f"### after {name}: " + " ".join(f"{key} {value - before[key]:+d} kB" for key, value in point.items()))
+            limits = {"Cached": 8192, "Buffers": 1024, "nr_file_pages": 2048}
+            for name, point in (("read", after_read), ("mmap", after_mmap), ("exec", after_exec)):
+                for key, limit in limits.items():
+                    grew = point[key] - before[key]
+                    need(grew < limit, f"{key} grew by {grew} kB after reading the image through {name}")
+                dropped = before["MemFree"] - point["MemFree"]
+                need(dropped < 4096, f"MemFree dropped {dropped} kB: reads allocated more than a page table's worth")
+
+            for path, want in built["baked"].items():
+                got = table.get("/mnt/root/" + path)
+                need(got == want, f"{path} reads {got}, mkdaxfs baked {want}")
+            print(f"### {len(built['baked'])} base files read back through backing_phys with their baked bytes")
+
+            need(inside("/privcow", "/etc/marker").text().strip() == "PRIVATE-COW-OK", "MAP_PRIVATE write was not private")
+            inside("touch", "-c", "/etc/marker", timeout=30)  # utimensat used to deadlock in ->setattr
+            agent.check("sh", "-c", "head -c 524288 /mnt/root/.rand > /mnt/root/guest_w.bin; wc -c < /mnt/root/guest_w.bin")
+            got = inside(
+                "sh", "-c",
+                f"printf {COW_TEXT} | dd of=/data/f00.bin bs=1 seek=100 conv=notrunc 2>/dev/null; "
+                "dd if=/data/f00.bin bs=1 skip=100 count=21 2>/dev/null; echo",
+            ).text().strip()
+            need(got == COW_TEXT, f"the unaligned partial overwrite read back {got!r}")
+
+            # A tmpfs on a base-image directory must survive overlay writes and unmount cleanly.
+            agent.check("sh", "-c", "echo x > /mnt/root/overlay-probe")
+            inside("mount", "-t", "tmpfs", "tmpfs", "/etc")
+            inside("sh", "-c", "echo in-tmpfs > /etc/mntprobe")
+            need(inside("cat", "/etc/mntprobe").text() == "in-tmpfs\n", "the tmpfs over /etc lost its file")
+            inside("grep", "-q", " /etc tmpfs ", "/proc/mounts")
+            inside("umount", "/etc")
+            need(inside("cat", "/etc/marker").text() == MARKER + "\n", "/etc did not come back after the tmpfs was unmounted")
+            inside("mkdir", "-p", "/nested.d")
+            inside("sh", "-c", "head -c 262144 /.rand > /nested.d/nested.bin; md5sum /nested.d/nested.bin")
+            tree = md5_table(inside("sh", "-c", "find / -xdev -type f ! -path '/.*' | sort | xargs md5sum").text())
+            need(len(tree) >= len(built["baked"]), f"the image lists {len(tree)} files, fewer than it was built with")
+
+
+if __name__ == "__main__":
+    from lab.tests.common import standalone
+
+    sys.exit(standalone(NAME, run))

@@ -1,7 +1,6 @@
-/* Shared guest helper for the dev/* smokes: mmap a file and touch every
- * page so the reads go through the mmap fault path (read() alone would not
- * exercise PFN insert / FS-DAX vmemmap materialization).  One copy instead
- * of the three near-identical heredocs the smokes used to embed. */
+/* Lab helper: mmap a file and touch every page so the reads go through
+ * the mmap fault path (read() alone does not exercise PFN insert or FS-DAX
+ * vmemmap materialization). */
 #include <stdio.h>
 #include <fcntl.h>
 #include <sys/mman.h>
