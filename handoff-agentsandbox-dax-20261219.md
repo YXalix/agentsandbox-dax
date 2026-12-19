@@ -1,10 +1,11 @@
-# Handoff: agentsandbox-dax 架构重整（阶段 0–2 完成，阶段 3–5 待做）
+# Handoff: agentsandbox-dax 架构重整（阶段 0–5 全部完成）
 
 - 写于 2026-12-19 13:02 CST；仓库 `/home/nashzhou/code/agentsandbox-dax`，分支 `daxfs-source-tree`。
 - **2026-12-19 更新：阶段 0–1 的全部改动已按逻辑分组提交**（见下「提交记录」）；`file`/`tmp` 空残渣已删，`.gitignore` 加了 `__pycache__/`。接手前仍先核实当前状态（git status / 测试是否仍绿）。
 - **2026-12-19 二更：阶段 2 完成**（bench 走 lab/agent `d6b6b6a`；osworld 拆包 `7a8a430`，见下「阶段 2 提交与遗留」）。用户全程用中文；回复用中文。
 - **2026-12-19 三更：阶段 3 完成**（`5bd13af` scripts 挪位 + `scripts/arch.sh` 单一架构来源，见下「阶段 3 提交与要点」）。
 - **2026-12-19 四更：阶段 4 完成**（`fd7bf8e` vendored crate 并入 asdax-ublk，见下「阶段 4 提交与要点」）。workspace 只剩 `asdax` + `asdax-ublk` 两个 crate。
+- **2026-12-19 五更：阶段 5 完成**（AGENTS.md/README 重写各 ≤150 行 + docs 外移，见下「阶段 5 提交与要点」）。架构重整五个阶段全部收尾。
 
 ## 用户目标与已确认的决策
 
@@ -38,6 +39,20 @@
 3. 落地细节：`setup_tracing` 默认 filter 从 `uvm_ublk=` 改 `asdax_ublk=`（并入后 tracing target 变了，不改则 RUST_LOG 未设时 merged 代码日志被滤掉）；nix 需要 `fs,feature,mman,process` 四个 feature（sysconf 在 `feature` 后面）；`override_sqe!` 去掉 `#[macro_export]` 改模块内使用；`TlsRing` 随 `spawn_io_ring_worker` 从 facade 导出（否则 private_bounds 警告）。对外 API 不变：asdax 只用 `asdax_ublk::{UblkDaemonClient, LoopDeviceInfo}`。README 第 80 行 vendoring 说明同步改写。
 4. 验证：`cargo check --workspace --all-targets` 零警告；`cargo test -p asdax-ublk` 12/12（含 cow 两个真 IO 测试）+ `cargo test --bin asdax` 45/45；**`make smoke` 5/5、`make smoke-all` 8/8 全绿**（product-cow-isolation / product-agent 端到端跑的就是并入后的 daemon），零 root 残留。
 
+## 阶段 5 提交与要点（2026-12-19）
+
+1. **AGENTS.md 重写为 143 行**（≤150）：保留「环境事实 / 构建与补丁机制 / 已踩过的坑 / 模板约束」四节高频事实，新增「验证入口」两行指针；「验证 playbook」整节外移。换行统一为 ~104 显示列（CJK 计两列），全程由 `/tmp/stage5/gen_agents.py`（临时脚本，未入库）从单行逻辑文本生成——机械重排曾两次污染文本（CJK 接缝被塞空格、反引号 span 被拆断），最终以干净源稿一次性重排并程序化校验（反引号配对、CJK 内无空格、行宽 ≤108）。
+2. **README 重写为 150 行**（≤150）：保留定位、工作模式表、能力/环境、构建、快速开始（模板/服务/CLI/SDK）、状态目录、测试与基准；阶段 3 留下的旧账（`dev/daxfs-split-smoke.sh`、`dev/daxfs-backing-pmem-smoke.sh`、`dev/daxfs-smoke.sh`、`plans/handoffs/` 等指向已删套件的段落）全部清除，验证口径换成 `lab/tests` 对应模块。
+3. **docs 外移**（内容逐字保留、仅更新失效引用）：
+   - `docs/verification-playbook.md` ← AGENTS.md 验证 playbook（各套断言、lab 写法、daxfs bench + profiling kit、SWE-bench、OSWorld ab 口径）；
+   - `docs/modes.md` ← README 工作模式的机制段落（权限模型、pmem erofs/128 MiB 约束、`--upper-pmem`、模板 RAM 共享池）；
+   - `docs/design/daxfs-mode.md` ← README daxfs 节 + AGENTS daxfs 模式 bullet（双 pmem 拓扑、pcache 不共享的原因、`ovl_lock`/哈希桶/回收、验证入口）；
+   - `docs/kernel-patches.md` ← README 的 vmemmap 系列/DAX invalidate 两节 + AGENTS 的补丁工作流（重做流程、格式要求）与 QEMU 0001/0002 说明；
+   - `docs/swebench-replay.md` ← README swebench e2e 示例（外部套件路径，指向 `traces/swe-bench/` 自闭环路径）；
+   - `docs/osworld-memory-bench.md` ← README「OSWorld 内存对比实验」（多沙箱 bench 协议）；
+   - `docs/troubleshooting.md` ← README「排查创建卡住」+ 模板删除残留。
+4. 验证：两文件行数达标（150/143）；新旧文档互链全部解析（程序化检查）；引用的脚本/产物路径逐个存在（`dev/osworld-customize-rootfs.sh` 在 `dev/` 不在 `scripts/`）；`make smoke`/`smoke-all` 结果见提交前记录。
+
 ## 分阶段计划与当前进度
 
 - 阶段 0 ✅ guest agent + vsock + 服务中继 + CLI + lab 包（详见下）
@@ -45,7 +60,7 @@
 - 阶段 2 ✅（2026-12-19 二更）daxfs bench 改走 lab+agent；`dev/osworld-smoke.py` 拆为 `dev/osworld/` 包。遗留一项见「阶段 2 提交与遗留」
 - 阶段 3 ✅（2026-12-19 三更）scripts 挪位 + `scripts/arch.sh` 单一架构来源，见「阶段 3 提交与要点」
 - 阶段 4 ✅（2026-12-19 四更）vendored crate 并入 `asdax-ublk` 并裁剪，见「阶段 4 提交与要点」
-- 阶段 5 ⬜ 重写 AGENTS.md/README（各 ≤150 行），playbook/报告外移 `docs/`
+- 阶段 5 ✅（2026-12-19 五更）AGENTS.md/README 重写各 ≤150 行、docs 外移，见「阶段 5 提交与要点」
 
 ## 阶段 2 提交与遗留（2026-12-19）
 
@@ -81,11 +96,11 @@
 
 `rm`/`cp` 被 alias `-i` → 一律 `rm -f`/`\cp -f`；`make -C <仓库根> <目标>`；杀进程只用 `dev/killproc.sh`（裸 `pkill -f` 会杀掉自己）；冒烟只看退出码，不接管道 tail；root 跑完留意 `build/state/ublk-daemon.{sock,pid}` 残留；Unix socket 路径要短。内核/daxfs 改动流程、模板重建约束见 AGENTS.md 对应节。
 
-## 建议的下一步（阶段 5 起点）
+## 建议的下一步（架构重整已收尾，以下为可选后续）
 
-1. 阶段 5：AGENTS.md/README 重写（各 ≤150 行）、docs 外移；顺带清掉 README 里指向已删套件的旧段落（见「阶段 3 提交与要点」#3）。
-2. 每完成一个阶段跑一次 `make smoke-all`。
-3. 若在 arm64+KVM 机器上：补做阶段 2 遗留（OSWorld 采样/产物抽取走 agent，见「阶段 2 提交与遗留」#3）。
+1. 若在 arm64+KVM 机器上：补做阶段 2 遗留（OSWorld 采样/产物抽取走 agent，见「阶段 2 提交与遗留」#3）。
+2. AGENTS.md 现在是 ~104 列换行的 143 行版本；后续编辑建议保持行宽一致（生成/校验思路见「阶段 5 提交与要点」#1，临时脚本未入库，直接手改即可）。
+3. 内容级维护规则：高频事实进 AGENTS.md（≤150 行），操作手册进 `docs/`（playbook / modes / kernel-patches / daxfs-mode / swebench-replay / osworld 系列 / troubleshooting），README 只留定位 + 快速开始 + 指针。
 
 ## Suggested skills
 
@@ -94,7 +109,7 @@
 
 ## 关键文件索引
 
-- 设计与决策：本文件 + AGENTS.md（已更新为 lab 口径，但验证 playbook 一节的改写在本次会话末刚做完、未经完整复读校对）
+- 设计与决策：本文件 + AGENTS.md（阶段 5 重写为 143 行精简版）+ README.md（150 行）+ `docs/`（playbook/modes/kernel-patches/daxfs-mode/swebench-replay/osworld-memory-bench/troubleshooting/osworld-single-trace + design 图）
 - lab：`lab/{arch,agent,vm,host,ublk,tools,cli,bench}.py`、`lab/tests/{__init__,runner,common}.py` + 8 个套件模块
 - OSWorld：`dev/osworld/{common,sampler,report,stages,smoke}.py` + `dev/osworld-smoke.py` 薄壳（使用手册在薄壳 docstring）；微基准 `guest/helpers/daxfs-bench.c`
 - agent 三端协议：`guest/agent.c` / `crates/asdax/src/agent.rs`（单测 45 全过）/ `lab/agent.py`

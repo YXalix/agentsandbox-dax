@@ -1,64 +1,143 @@
 # AGENTS.md
 
-面向在本仓库工作的 AI agent。只记"高频、稳定、能省一次探索"的事实；用户流程和设计看 README.md。
+面向在本仓库工作的 AI agent。只记“高频、稳定、能省一次探索”的事实；用户流程与设计看 README.md，回归/基准
+手册（各套断言、bench、OSWorld ab、SWE-bench 回放）看 `docs/verification-playbook.md`，补丁工作流细则看
+`docs/kernel-patches.md`。
 
 ## 环境事实
-
-- **双架构**：guest 架构默认跟随宿主（`ASDAX_GUEST_ARCH` 可覆盖为 `aarch64|x86_64`）。本仓库开发机是 **x86_64 + /dev/kvm（kvm_intel）**：x86_64 guest 原生构建、**只支持 `--accel kvm`**（模板校验直接拒绝 tcg）；强制 `ASDAX_GUEST_ARCH=aarch64` 走 Bootlin 交叉工具链 + TCG（aarch64 宿主上 KVM 也可）。快照与 machine/cpu/arch 绑定，换架构/加速器必须重建模板。
-- **x86_64 guest 的 QEMU 形状**（`GuestArch`，`crates/asdax/src/qemu.rs`）：`-M pc` + **`-nodefaults`** + 串口 `console=ttyS0`（gate 读 `ttyS1`，mkinitramfs 按架构把设备名写进 stage 的 `/agentenv/gate-tty`）+ PCI 槽位整体上移 `net=0x2, root=0x3, secondary=0x4, daxfs backing=0x5, agent vsock=0x6`——pc 的默认 VGA 占 slot 2、PIIX3 芯片组占 slot 1，不加 `-nodefaults`/不移槽位会报 `PCI: slot N not available`；aarch64 仍是 `-M virt`、`ttyAMA0/ttyAMA1`、槽位 `0x1..0x5`（命令行不变，快照兼容）。`meta.json` 的 `arch` 字段缺省按 aarch64 读。
-- 内核 config：`kernel/x86_64-dax.config` 从 Firecracker `microvm-kernel-ci-x86_64-6.18.config` 种子 + 增量（EROFS(+page-cache-share)/DAXFS_FS/8250 UART×4），已按 7.3.8 olddefconfig 收敛回填；x86 与 arm64 的 `SECTION_SIZE_BITS` 都是 27（128 MiB `MIN_MEMORY_BLOCK_SIZE`，`PMEM_ALIGN` 不变通用；x86 只有 RAM≥64 GiB 才会变 2 GiB 块，沙箱场景无关）。x86 的 `ARCH_SUPPORTS_VMEMMAP_REMAP` 由补丁 0002 内置 `select ... if X86_64` 打开，0004/0005 共享 vmemmap 在 x86 全通用。
-- 产物按架构命名：`build/bin/qemu-system-{x86_64,aarch64}`（config.rs 默认值按宿主 arch 推导）、`build/bin/envd-{amd64,arm64}`、`build/bin/agent-{amd64,arm64}`、`build/dl/busybox/busybox-{amd64,arm64}`；`build/kernel/Image` 只有当前架构一份（build dir 有 `.asdax-arch` marker，换架构自动清空重建）。`build-qemu.sh` 对 x86 安装**整个 pc-bios 顶层固件集**（SeaBIOS/`linuxboot_dma.bin`/`kvmvapic.bin`——`-kernel` 直启必需），arm 仍只装 `*.rom`。
-- `dev/guest-boot.sh` 按宿主架构选 QEMU/机型/accel（x86 默认 `ACCEL=kvm`，aarch64 默认 tcg），`MACHINE=`/`QEMU=` 可覆盖。**guest 架构推导的单一来源是 `scripts/arch.sh`**（source 后得 `GUEST_ARCH`（已归一 `arm64`→`aarch64`）/`ARCH_VARIANT`（amd64|arm64）/`QEMU_EXE`/`GUEST_MACHINE`/`CONSOLE`/`GATE_TTY`/`KVM_ONLY`），Python 侧对应 `lab/arch.py`；所有 build/initramfs/dev 脚本都 source 它，不要再复制 case 块。
-- **guest agent（`guest/agent.c`）**：initramfs 里的 `/agentenv/agent`（`scripts/build-agent.sh` → `build/bin/agent-<arch>`，静态链接；initramfs 三件套在 `guest/initramfs/`），`pivot-init` 用 runsv 拉起，监听 virtio-vsock 端口 1024。每台 VM 带 `vhost-vsock-pci,id=vsock0,guest-cid=<envd 端口>`（cid 宿主唯一 = 已分配的 hostfwd 端口，模板 VM 占一个临时端口；快照恢复出 N 份仍成立），`/dev/vhost-vsock` 缺失时 `Vm::start` 直接报错。服务把 `POST /sandboxes/{id}/agent` 的请求体原样写进 vsock、应答流式返回（`crates/asdax/src/agent.rs`）；CLI `asdax sandbox exec|pull|push`（退出码透传、非 TTY 的 stdin 转给命令、超时 kill 进程组回 124）。host 侧 connect 用 libc `sockaddr_vm`，**`svm_port` 是主机字节序**（转成网络序报 Connection reset by peer）。协议：一行文本声明随后的原始字节数（`EXEC`/`GET`/`PUT`/`PING`/`POWEROFF` ↔ `RC`/`FILE…END`/`OK`/`PONG`/`BYE`/`ERR`），文件内容不需转义。`lab/`（Python 包，`python3 -m lab up|exec|get|put|console|down`）用同一协议直连 guest 起临时 VM，不经模板和快照——冒烟/基准的统一 harness。
+- **双架构**：guest 架构默认跟随宿主（`ASDAX_GUEST_ARCH` 可覆盖为 `aarch64|x86_64`）。本仓库开发机是
+  x86_64 + /dev/kvm（kvm_intel）：x86_64 guest 原生构建、**只支持 `--accel kvm`**（模板校验直接拒绝 tcg）；
+  强制 aarch64 走 Bootlin 交叉工具链 + TCG。快照与 machine/cpu/arch 绑定，换架构/加速器必须重建模板。
+- **x86_64 guest 的 QEMU 形状**（`GuestArch`，`crates/asdax/src/qemu.rs`）：`-M pc` + **`-nodefaults`**
+  + 串口 `console=ttyS0`（gate 读 `ttyS1`，mkinitramfs 按架构把设备名写进 stage 的 `/agentenv/gate-tty`）
+  + PCI 槽位整体上移 `net=0x2, root=0x3, secondary=0x4, daxfs backing=0x5, agent vsock=0x6`——pc 的默认
+  VGA 占 slot 2、PIIX3 占 slot 1，不加 `-nodefaults`/不移槽位会报 `PCI: slot N not available`；aarch64
+  仍是 `-M virt`、`ttyAMA0/ttyAMA1`、槽位 `0x1..0x5`。`meta.json` 的 `arch` 字段缺省按 aarch64 读。
+- 内核 config：`kernel/x86_64-dax.config` 从 Firecracker `microvm-kernel-ci-x86_64-6.18.config` 种子 +
+  增量（EROFS(+page-cache-share)/DAXFS_FS/8250 UART×4），已按 7.3.8 olddefconfig 收敛回填；x86 与 arm64
+  的 `SECTION_SIZE_BITS` 都是 27（128 MiB `MIN_MEMORY_BLOCK_SIZE`，`PMEM_ALIGN` 不变通用）。x86 的
+  `ARCH_SUPPORTS_VMEMMAP_REMAP` 由补丁 0002 内置 `select ... if X86_64` 打开，0004/0005 共享 vmemmap 在
+  x86 全通用。
+- 产物按架构命名：`build/bin/qemu-system-{x86_64,aarch64}`（config.rs 默认值按宿主 arch 推导）、
+  `envd-{amd64,arm64}`、`agent-{amd64,arm64}`、`build/dl/busybox/busybox-{amd64,arm64}`；
+  `build/kernel/Image` 只有当前架构一份（build dir 有 `.asdax-arch` marker，换架构自动清空重建）。
+  `build-qemu.sh` 对 x86 安装**整个 pc-bios 顶层固件集**（SeaBIOS/`linuxboot_dma.bin`/`kvmvapic.bin`——
+  `-kernel` 直启必需），arm 仍只装 `*.rom`。产物位置：源码树 `build/linux-7.3.8{,-build}`、
+  `build/qemu-11.1.4{,-build}`，tarball/busybox 在 `build/dl/`。
+- `dev/guest-boot.sh` 按宿主架构选 QEMU/机型/accel（x86 默认 `ACCEL=kvm`，aarch64 默认 tcg），`MACHINE=`
+  /`QEMU=` 可覆盖。**guest 架构推导的单一来源是 `scripts/arch.sh`**（source 后得 `GUEST_ARCH`（已归一
+  `arm64`→`aarch64`）/`ARCH_VARIANT`/`QEMU_EXE`/`GUEST_MACHINE`/`CONSOLE`/`GATE_TTY`/`KVM_ONLY`），
+  Python 侧对应 `lab/arch.py`；所有 build/initramfs/dev 脚本都 source 它，不要再复制 case 块。
+- **guest agent（`guest/agent.c`）**：initramfs 里的 `/agentenv/agent`（`scripts/build-agent.sh` →
+  `build/bin/agent-<arch>`，静态链接；initramfs 三件套在 `guest/initramfs/`），`pivot-init` 用 runsv 拉
+  起，监听 virtio-vsock 端口 1024。每台 VM 带 `vhost-vsock-pci,guest-cid=<envd 端口>`（cid 宿主唯一 = 已
+  分配的 hostfwd 端口，模板 VM 占临时端口；恢复出 N 份仍成立），`/dev/vhost-vsock` 缺失时 `Vm::start` 直
+  接报错。服务把 `POST /sandboxes/{id}/agent` 的请求体原样写进 vsock、应答流式返回（
+  `crates/asdax/src/agent.rs`）；CLI `asdax sandbox exec|pull|push`（退出码透传、超时 kill 进程组回 124）。
+  host 侧 connect 用 libc `sockaddr_vm`，**`svm_port` 是主机字节序**（转网络序报 Connection reset）。协
+  议：一行文本声明随后的原始字节数（`EXEC`/`GET`/`PUT`/`PING`/`POWEROFF` ↔ `RC`/`FILE…END`/`OK`/`PONG`/
+  `BYE`/`ERR`），文件内容不需转义。`lab/`（Python 包，`python3 -m lab up|exec|get|put|console|down`）用
+  同一协议直连 guest 起临时 VM，不经模板和快照——冒烟/基准的统一 harness。
 - shell 中 `rm`/`cp` 被 alias 成 `-i`：脚本与自动化一律 `rm -f` / `\cp -f`，否则会静默卡在交互确认。
-- `make` 用 `make -C <仓库根> <目标>` 从任意目录调用（recipe 已带 ROOT 防护）；GNU make 不向上搜 Makefile——在无 Makefile 的子目录里裸跑 `make <目标>` 会报 no rule，在 `build/linux-7.3.8` 里裸跑会调到内核自己的 Makefile（报 `.config not found`），都不要做。
-- 产物位置：`build/kernel/Image`、`build/bin/{qemu-system-x86_64|aarch64,envd-amd64|arm64,asdax-ublk-daemon,mkfs.erofs,mkdaxfs,regctl}`、源码树 `build/linux-7.3.8{,-build}`、`build/qemu-11.1.4{,-build}`、tarball/busybox 在 `build/dl/`。
-- 所有 asdax loop/COW 设备由单个 `asdax-ublk-daemon` 管理；serve/template build 自动启动或复用 `build/state/ublk-daemon.sock`。删除顺序固定为 STOP_DEV → 等 queue worker → 关闭 ublkc/ring → DEL_DEV，不再调用外部 `ublk add/del`，也不要恢复 `Device::drop` 后台删除。serve 收到 SIGINT/SIGTERM 会按 `App::kill` 的顺序先销毁全部沙箱再退出（QEMU → ublk 删除 → 关闭自己拉起的 daemon），`kill <pid>`/测试脚本的 terminate 不再是硬杀；只有 SIGKILL 才纯靠下次 serve 的 `cleanup_stale` 兜底。复用 daemon 前比对 `ublk-daemon.pid` 指向进程的 `/proc/<pid>/exe` 与当前二进制：不同 build 走 shutdown → 等 socket 消失 → 拉新 daemon（30 s 上限），pid 不可识别时照旧复用；daemon 退出时也只有 socket 无人才 unlink，防旧进程删掉新 daemon 的 socket。server 池共享 loop 设备的 id 落盘 `build/state/ublk-pool/<id>`（删除成功才清记录），SIGKILL 残留的记录由 `cleanup_stale` 删设备清记录（删失败保留记录供重试）。
-- `asdax template build --image` 不走 Docker：`regctl` 直拉 OCI blob，lower 按 manifest digest + 模式 scope 缓存在 `build/state/cache/`（普通文件，可整目录删除）；`--lower erofs` 用 `mkfs.erofs -Enoinline_data`（避免 `FLAT_INLINE` 丢失 `S_DAX` 导致大文件进 guest page cache），缓存 scope 带 `-noinline` 后缀；默认仍是 ext4。pmem lower/upper 镜像统一按 128 MiB（`PMEM_ALIGN`）补齐，保证 guest 共享 FS-DAX vmemmap（要求 128 MiB `MIN_MEMORY_BLOCK_SIZE` 对齐）生效。
+  `make` 用 `make -C <仓库根> <目标>` 从任意目录调用；GNU make 不向上搜 Makefile——在无 Makefile 的子目录
+  裸跑会报 no rule，在 `build/linux-7.3.8` 里裸跑会调到内核自己的 Makefile，都不要做。
+- 所有 asdax loop/COW 设备由单个 `asdax-ublk-daemon` 管理；serve/template build 自动启动或复用
+  `build/state/ublk-daemon.sock`。删除顺序固定为 STOP_DEV → 等 queue worker → 关闭 ublkc/ring → DEL_DEV，
+  不调用外部 `ublk add/del`。serve 收到 SIGINT/SIGTERM 按 `App::kill` 先销毁全部沙箱再退出（QEMU → ublk
+  → 自己拉起的 daemon）；只有 SIGKILL 才靠下次 serve 的 `cleanup_stale` 兜底。复用 daemon 前比对
+  `ublk-daemon.pid` 进程的 `/proc/<pid>/exe` 与当前二进制：不同 build 走 shutdown → 等 socket 消失 → 拉
+  新 daemon（30 s 上限），pid 不可识别时照旧复用；daemon 退出只在 socket 无人才 unlink。server 池共享
+  loop 设备 id 落盘 `build/state/ublk-pool/<id>`，SIGKILL 残留记录由 `cleanup_stale` 删设备清记录。
+- `asdax template build --image` 不走 Docker：`regctl` 直拉 OCI blob，lower 按 manifest digest + 模式
+  scope 缓存在 `build/state/cache/`（普通文件，可整目录删除）；`--lower erofs` 用
+  `mkfs.erofs -Enoinline_data`（避免 `FLAT_INLINE` 丢失 `S_DAX` 导致大文件进 guest page cache），缓存
+  scope 带 `-noinline` 后缀；默认 ext4。pmem lower/upper 镜像统一按 128 MiB（`PMEM_ALIGN`）补齐，保证
+  guest 共享 FS-DAX vmemmap 生效。
 
 ## 构建与补丁机制
-
-- **daxfs 文件系统的源码是仓库内真实目录 `kernel/daxfs/`，不是补丁**（vendor 自上游 multikernel/daxfs `4831cfde`，GPL-2.0，之后持续修改）：改 daxfs 直接改这里再 `make -C <仓库根> kernel`；不要在 build 树里改 `fs/daxfs/` 副本（下次构建按内容比较覆盖回去，`compile_commands.json`/clangd 指向的也是副本），也不要为 daxfs 出补丁。`patches/kernel/` 只剩上游系列 0001–0005 加两行挂接 `0006`（`fs/Kconfig` + `fs/Makefile`）。迁移前各 daxfs 改动的提交说明（backing_phys、`ovl_lock`、哈希桶、回收等的设计依据）留在 git 历史：`git log --oneline -- patches/kernel`，用 `git show <commit>:patches/kernel/<文件>` 取回。
-- guest 内核源码树是本地 git 仓库：`linux-7.3.8` pristine tarball 解压后提交为 `pristine` tag，`patches/kernel/*.patch` 按文件名顺序 `git am` 叠加。补丁统一直走 `scripts/apply-patches.sh <src> <patches-dir> <stamp-file> [overlay-dir...]`，QEMU（qemu-11.1.4）同机制（stamp 在 `build/.kernel-patch-stamp` / `build/.qemu-patch-stamp`，两字段「补丁集 sha256（文件内容+路径）+ 上次同步后的 HEAD sha」）：补丁集一致 + HEAD 等于记录值 + 树 `git status --porcelain` 干净 → 静默跳过；否则打一行原因、`git am --abort` + 清 `.git/rebase-{apply,merge}` 残留 + `reset --hard pristine` + `clean -fdq` + 全量重放并写 stamp。HEAD 字段保证重放半途失败（HEAD 停在中间）、外部手工 reset、手改脏树都不会被误判为「一致」而跳过。改补丁、删补丁（含其新增文件）触发 reset 被无条件抹平；重放中 `git am` 失败 = 补丁对系列 stale，带文件名报错退出且**不写 stamp**（下次构建自动重试）。`compile_commands.json` 与 `.clangd` 已被 helper 写进源码树 `.git/info/exclude`，不算脏、不会被 clean 删掉（内核 `.clangd` 由 `build-kernel.sh` 从 `kernel/clangd.config` 同步）；可选的 overlay-dir（目前只有内核树的 `fs/daxfs`）是调用方在补丁之后铺上去的生成目录，同样不算脏、不被 clean 删，但重放前先清空。`build-kernel.sh` / `build-qemu.sh` 安装 `Image` / `qemu-system-aarch64` 时按内容比较（`cmp -s`），未重编不刷新目标 mtime，避免空跑 `make artifacts` 导致 `osworld-smoke.py --stage ab` 误判模板快照过期。核心内核改动（`kernel/daxfs/` 之外的 `mm/`、`fs/dax.c`、`drivers/nvdimm` 等）才出补丁：源码树里 `git commit` 后 `git format-patch` 到 `patches/<kernel|qemu>/`（下次构建 stamp 变化即重放生效），或直接 `git diff pristine` 查看。
-- `mkdaxfs` 从上游 daxfs 树构建并走 `scripts/apply-patches.sh`：`build/dl/daxfs` 缺失或缺 commit 时由 `scripts/build-mkdaxfs.sh` 自动 `git fetch --depth=1` 拉取（默认 `https://github.com/multikernel/daxfs`，可用 `DAXFS_REPO=<镜像>` 覆盖，走标准 git/http_proxy 代理配置），固定 commit `4831cfde` 打 `pristine` tag → git worktree 检出到 `build/daxfs-tools`（全程持 `build/.mkdaxfs.lock` 的 flock 防并发竞争），叠加 `patches/mkdaxfs/0001..0005`（0001 `-D` 接受普通文件、0002 format header 的 pcache tag 位宽、0003 超 4 GiB/10 万 inode 扩展、0004 overlay 版本 bump 到 3 配合 guest 侧 `kernel/daxfs/overlay.c` 的哈希桶下标、0005 版本 bump 到 4（2-bit 状态 + DELETED tombstone）配合 guest 侧 `kernel/daxfs/` 的回收并修 mkfs root 条目放置，与 guest 侧 `kernel/daxfs/daxfs_format.h` 共享同一盘上布局（两份拷贝，手工同步）；stamp 在 `build/.mkdaxfs-patch-stamp`），`cmp -s` 幂等安装到 `build/bin/mkdaxfs`。改补丁在 worktree 里 `git commit` 后 `git format-patch` 到 `patches/mkdaxfs/`。**host 侧 daxfs 内核模块已整体移除**（guest 用 in-tree `fs/daxfs`，宿主不再挂载 daxfs）：`patches/host-daxfs/` 目录已删除，`make artifacts` 不再需要 `/lib/modules/$(uname -r)/build` 宿主头文件。
-- x86_64 宿主交叉构建 arm64 guest：`build-kernel.sh` 无 `CROSS_COMPILE`/`aarch64-linux-gnu-gcc` 时自动拉 Bootlin `aarch64--glibc--stable-2025.08-1` 到 `build/toolchain/aarch64`（注意 kbuild 不要命令行传 `CROSS_COMPILE=` 覆盖脚本内的 export，缺 `bc` 时自动编 `build/toolchain/bc`）；`build-envd.sh` 缺 `go` 时拉 `go1.26.12` 到 `build/toolchain/go`，交叉构建用 `go version -m` 校验 `GOARCH=arm64` 而非执行目标二进制；`mkinitramfs.sh` 在无法执行 arm64 busybox（无 binfmt）时从 ELF 的 `applet_names` 表提取 applet 列表，非 root 用 `fakeroot` 打 `/dev/console` 与 `root:root` cpio；`fetch-regctl.sh` 按 `uname -m` 分别校验 amd64/arm64 SHA256；宿主无 `libslirp` 时 QEMU 用自带 slirp 子项目（RUNPATH 为 `$ORIGIN/subprojects/slirp`），`build-qemu.sh` 将其装到 `build/lib/qemu/` 并在 `$OUT/qemu-system-aarch64` 上原槽位改写 `.dynstr` 为 `$ORIGIN/../lib/qemu`（保持 `cmp -s` 幂等、不动 mtime）。
-- **做 A/B 基线内核用 `scripts/kernel-ab.sh <补丁号>`**（如 `scripts/kernel-ab.sh 0005`）：自动移补丁、重建（补丁集变化 → stamp 失配 → reset+全量重放，被移补丁的改动真正消失）、把基线存到 `build/ab/<slug>/Image`、再还原规范内核。daxfs 不走补丁：**`scripts/kernel-ab.sh daxfs:<git ref>`** 改用该 ref 的 `kernel/daxfs/`（经 `ASDAX_DAXFS_SRC`）构建，基线落 `build/ab/daxfs-<sha>/Image`，同样收尾还原规范内核。不要手工搬补丁文件——曾因"移除补丁不回退已应用改动"浪费过一轮构建。
-- 重做系列中间/末尾补丁的固定流程（删 0007/0010 时验证过；daxfs 已不在补丁系列里，现在只用于核心内核补丁与 `patches/mkdaxfs`）：把要重做的补丁移出补丁目录 → `apply-patches.sh` 全量重放 → 在源码树手工重表达改动（`patch -p1 --fuzz=3 < 旧补丁` 能自动落位大部分 hunk，但 **fuzz 命中的 hunk 必须逐个核对落点**——曾把前向声明块插进 lookup 函数体内部）→ 源码树 `git commit` 后 `format-patch` 生成新补丁 → 再跑一次 `apply-patches.sh` 验证 stamp 全量重放。`patches/mkdaxfs` 改的 `include/daxfs_format.h` 与 guest 侧 `kernel/daxfs/daxfs_format.h` 是同一盘上布局的两份拷贝：位宽/字段改动两处同步；删「host 模块专属」补丁前确认没有共享 hunk（曾因旧 0005 的 header hunk 被当模块专属删掉而编不过，`DAXFS_PCACHE_MAX_PGOFF` 未定义）。
-- `scripts/apply-patches.sh` 接受相对路径（内部归一化）：`git -C "$SRC" am` 按 SRC 解析补丁路径，脚本不归一化就会报 `could not open 'patches/...'`。
-- 同源码重复构建 Image md5 也会变（UTS_VERSION 时间戳）；只有 md5 **相同**才能断言源码没变。
-- `kernel/aarch64-dax.config` 是完整 config：olddefconfig 新增的符号要手工补回该文件（对照 `build/linux-7.3.8-build/.config`），保持可复现。新 Kconfig 符号在里面 grep 确认。
-- 补丁文件格式：`From:` / `Subject: [PATCH n/m] 标题` / 正文（对 7.3.8 的适配点写在正文末尾）/ `---` / diff（可选 diffstat）——即 format-patch 格式，脚本用 `git am` 消费，diff 必须是 `git apply` 能严格接受的完整 hunk（上下文行数与 `@@` 声明一致，GNU `patch` 的宽容不适用）；命名 `NNNN-slug.patch`。上游系列来源附 patchwork 链接。
+- **daxfs 文件系统的源码是仓库内真实目录 `kernel/daxfs/`，不是补丁**（vendor 自上游 multikernel/daxfs
+  `4831cfde`，GPL-2.0，之后持续修改）：改 daxfs 直接改这里再 `make kernel`；不要在 build 树里改
+  `fs/daxfs/` 副本（下次构建按内容比较覆盖回去，clangd 指向的也是副本），也不要为 daxfs 出补丁。
+  `patches/kernel/` 只剩上游系列 0001–0005 加两行挂接 `0006`。迁移前各 daxfs 改动的提交说明留在 git 历史：
+  `git log --oneline -- patches/kernel`。
+- guest 内核源码树是本地 git 仓库：`linux-7.3.8` pristine tarball 提交为 `pristine` tag，
+  `patches/kernel/*.patch` 按文件名顺序 `git am` 叠加。补丁统一直走
+  `scripts/apply-patches.sh <src> <patches-dir> <stamp-file> [overlay-dir...]`，QEMU（qemu-11.1.4）同机
+  制（stamp 在 `build/.kernel-patch-stamp` / `.qemu-patch-stamp`，两字段「补丁集 sha256 + 上次同步后的
+  HEAD sha」）：补丁集一致 + HEAD 匹配 + 树干净 → 静默跳过；否则 `reset --hard pristine` + `clean -fdq`
+  + 全量重放并写 stamp。改/删补丁（含其新增文件）触发 reset 被无条件抹平；重放中 `git am` 失败 = 补丁
+  stale，报错退出且**不写 stamp**（下次构建自动重试）。`compile_commands.json` 与 `.clangd` 写进源码树
+  `.git/info/exclude`，不算脏、不被 clean 删；overlay-dir（内核树的 `fs/daxfs`）是补丁之后铺的生成目录，
+  同样不算脏，重放前先清空。`build-kernel.sh`/`build-qemu.sh` 安装 Image/QEMU 按内容比较（`cmp -s`），未
+  重编不刷新 mtime，避免空跑 `make artifacts` 误判模板快照过期。核心内核改动（`kernel/daxfs/` 之外的
+  `mm/`、`fs/dax.c`、`drivers/nvdimm` 等）才出补丁：源码树 `git commit` 后 `format-patch` 到
+  `patches/<kernel|qemu>/`。
+- `mkdaxfs` 从上游 daxfs 树构建并走同一 apply-patches 机制：`scripts/build-mkdaxfs.sh` 自动浅拉固定
+  commit `4831cfde`（`DAXFS_REPO=` 可覆盖）打 `pristine` tag → git worktree 检出到 `build/daxfs-tools`（
+  持 `build/.mkdaxfs.lock`），叠加 `patches/mkdaxfs/0001..0005`（0001 `-D` 接受普通文件、0002 pcache tag
+  位宽、0003 超 4 GiB/10 万 inode、0004 overlay v3 哈希桶、0005 overlay v4 回收，与 guest 侧共享同一盘上
+  布局），stamp 在 `build/.mkdaxfs-patch-stamp`，`cmp -s` 幂等安装到 `build/bin/mkdaxfs`。**host 侧
+  daxfs 内核模块已整体移除**（`patches/host-daxfs/` 已删），`make artifacts` 不再需要宿主内核头文件。
+- x86_64 宿主交叉构建 arm64 guest：`build-kernel.sh` 无 aarch64 gcc 时自动拉 Bootlin 到
+  `build/toolchain/aarch64`（kbuild 不要命令行传 `CROSS_COMPILE=` 覆盖脚本内 export；缺 `bc` 自动编）；
+  `build-envd.sh` 缺 `go` 拉 `go1.26.12`，交叉构建用 `go version -m` 校验；`mkinitramfs.sh` 无法执行
+  arm64 busybox 时从 ELF `applet_names` 提取列表、非 root 用 `fakeroot`；宿主无 `libslirp` 时 QEMU 用自
+  带 slirp 子项目（装到 `build/lib/qemu/`，原槽位改写 `.dynstr` 的 RUNPATH）。
+- **做 A/B 基线内核用 `scripts/kernel-ab.sh <补丁号>`**（如 `scripts/kernel-ab.sh 0005`）：自动移补丁、
+  重建（补丁集变化 → 全量重放，改动真正消失）、基线存 `build/ab/<slug>/Image`、还原规范内核。daxfs 不走
+  补丁：`scripts/kernel-ab.sh daxfs:<git ref>` 改用该 ref 的 `kernel/daxfs/`。不要手工搬补丁文件——曾因「
+  移除补丁不回退已应用改动」浪费过一轮构建。
+- `scripts/apply-patches.sh` 接受相对路径（内部归一化）。同源码重复构建 Image md5 也会变（UTS_VERSION 时
+  间戳）；只有 md5 **相同**才能断言源码没变。补丁格式与重做系列补丁的固定流程见 `docs/kernel-patches.md`。
 
 ## 已踩过的坑（一次性教训，勿重复探索）
-
-- 自建 QEMU 的 option ROM 由 build-qemu.sh 装在 `build/share/qemu/`（QEMU 以可执行文件位置推算 datadir），默认设备不再报 `failed to find romfile`；手写命令行仍建议 `-nodefaults`（显式设备）或让 `dev/guest-boot.sh` 代劳。
-- guest 挂 memory device（virtio-pmem 等）需要 `-m 1G,slots=4,maxmem=8G`。
-- BusyBox 的 `mke2fs` 不支持 `-t ext4`，只建 ext2；guest 内核 `EXT4_USE_FOR_EXT2=y`，用 `-t ext2 -o dax` 挂载即可走 FS-DAX。
-- virtio-pmem 在 aarch64 可用靠 `patches/qemu/0001`（上游只给 i386/pc select 了 `VIRTIO_PMEM_SUPPORTED`）；`nvdimm` 设备走 ACPI NFIT，`-kernel` 直启（无 UEFI）用不了。上游 virtio-pmem 没注册 vmstate（`patches/qemu/0002` 补上）：快照恢复后第一次 DAX flush 必然 `virtio pmem device needs a reset` + 写 EIO——只读 erofs 挂载永不 flush 所以旧模板发现不了；诊断时手动复现 restore 要三件事齐备：`migrate-set-capabilities x-ignore-shared` → `migrate-incoming` → RAM backend 文件必须预填模板 `memory.raw` 内容（x-ignore-shared 会跳过迁移流里的共享页，空文件直接 FPAC Oops）。
-- 测内存增量：`MemFree` 净值会被回写/回收噪声抵消；读数前 `sync; echo 3 > /proc/sys/vm/drop_caches`，定量结论用 dmesg 计数（如 vmemmap `materialized` 条数）。块 IO 不走 fault 路径，验证 FS-DAX 物化必须 mmap 触发。`/proc/meminfo` 的 `Cached` **不含块设备 page cache**（`si_meminfo` 减掉了 `bufferram`/`NR_BLOCK_DEVICE_PAGES`）：`kernel_read("/dev/vda")` 或 `kernel_read("/dev/pmem1")` 的缓存要同时看 `Buffers`、`MemFree` 与 `/proc/vmstat` 的 `nr_file_pages`；guest 常驻 `Cached` 大头是 initramfs tmpfs（`/agentenv/envd` ~15 MiB + busybox）。
-- 在仓库子目录（如 `build/` 下的普通拷贝目录）里跑 `git apply` 会按仓库根解析补丁路径、目标不存在时**静默跳过**并返回 0（`--verbose` 才显示 `Skipped patch`）。临时打补丁要带 `GIT_CEILING_DIRECTORIES=<仓库根>`；需要长期维护补丁的树（如 `build/daxfs-tools`）直接用 git worktree + `scripts/apply-patches.sh`（stamp 与 `.git/info/exclude` 均兼容 worktree），不要用普通拷贝目录 + `git apply`。
-- 杀进程一律用 **`scripts/killproc.sh [-9] <pattern>`**（pkill -f 的安全替代：自动排除自身与祖先链，裸 `pkill -f` 曾两次把调用者自己的包装 shell 杀掉）；查进程同理，ps/pipe 里用 `[x]` 括号模式或按 `/proc/<pid>/exe` 识别。跑冒烟不要用管道接 `tail`/`head`（退出码被吞，失败会报 0）：自动化一律 `> log 2>&1; rc=$?` 再看 log。
-- sudo 跑 root 冒烟（product-cow-isolation / daxfs-split-rootfs 等）后，`asdax-ublk-daemon` 是 `template build` CLI 拉起的（serve 只复用），serve 退出**不会**关它：留下 root 属主的 `build/state/ublk-daemon.sock`，普通用户 serve 连不上（socket 无写权限）。Rust 版 product-cow-isolation 的 cleanup 已 kill pid file 并清 socket；手工调试后记得 `sudo kill $(cat build/state/ublk-daemon.pid)`。
-- daxfs 的 `->setattr` 不能取 `inode_lock`：7.3.8 上游 `vfs_utimes()` 已持 i_rwsem 再调 `notify_change`，再取即自死锁（对 daxfs 文件的 `utimensat`——跨设备 `mv`、`touch` 已有文件、`cp -p`——永久 D 状态；`pivot-init` 的 `mv /run/agentenv-resolv.conf /etc/resolv.conf` 曾让所有 daxfs 沙箱卡在启动：表现为 `create` 120 s 超时、serve 日志只在轮询 envd、console 停在 `mounted read-write`）。尺寸类 setattr 的调用者本来就持 i_rwsem，写者之间靠 i_rwsem、与 setattr 之间靠 `ovl_lock`。排查产品路径 guest 启动卡死：asdax 独占 `qmp.sock`（第二个 QMP 客户端收不到 greeting），改用临时加 `set -x` 的 pivot-init 重建 initramfs+模板看 console，再对卡住的进程 `cat /proc/<pid>/{stat,syscall,wchan,stack}`（280 = utimensat）。
-- busybox 装进 initramfs/rootfs 必须显式目标名 `bin/busybox`（lab 侧统一走 `lab.tools` 的 busybox 树构建；shell 侧见 `scripts/mk-testroot.sh`、`guest/initramfs/mkinitramfs.sh`）：`cp busybox-amd64 <dir>/bin/` 会落成 `bin/busybox-amd64`，全部 applet 符号链接和 `#!/bin/sh` 悬空，guest 报 `Failed to execute /init (error -2)`。
+- 自建 QEMU 的 option ROM 装在 `build/share/qemu/`（QEMU 按可执行文件位置推算 datadir）；手写命令行仍建
+  议 `-nodefaults` 或让 `dev/guest-boot.sh` 代劳。guest 挂 memory device（virtio-pmem 等）需要
+  `-m 1G,slots=4,maxmem=8G`。
+- BusyBox 的 `mke2fs` 不支持 `-t ext4`，只建 ext2；guest 内核 `EXT4_USE_FOR_EXT2=y`，用 `-t ext2 -o dax`
+  挂载即可走 FS-DAX。
+- virtio-pmem 在 aarch64 可用靠 `patches/qemu/0001`；`nvdimm` 走 ACPI NFIT，`-kernel` 直启（无 UEFI）用
+  不了。上游 virtio-pmem 没注册 vmstate（`patches/qemu/0002` 补上）：快照恢复后第一次 DAX flush 必然
+  `virtio pmem device needs a reset` + 写 EIO——只读 erofs 永不 flush 所以旧模板发现不了。手动复现
+  restore 要三件事齐备：`x-ignore-shared` capability → `migrate-incoming` → RAM backend 预填模板
+  `memory.raw` 内容（空文件直接 FPAC Oops）。
+- 测内存增量：`MemFree` 净值会被回写/回收噪声抵消；读数前 `sync; echo 3 > /proc/sys/vm/drop_caches`，定
+  量结论用 dmesg 计数（如 vmemmap `materialized` 条数）。块 IO 不走 fault 路径，验证 FS-DAX 物化必须
+  mmap 触发。`/proc/meminfo` 的 `Cached` **不含块设备 page cache**：buffered 块读要同时看 `Buffers`、
+  `MemFree` 与 `/proc/vmstat` 的 `nr_file_pages`；guest 常驻 `Cached` 大头是 initramfs tmpfs（
+  `/agentenv/envd` ~15 MiB + busybox）。
+- 在仓库子目录（如 `build/` 下的普通拷贝目录）里跑 `git apply` 会按仓库根解析补丁路径、目标不存在时**静
+  默跳过**并返回 0。临时打补丁要带 `GIT_CEILING_DIRECTORIES=<仓库根>`；长期维护补丁的树用 git worktree +
+  apply-patches.sh。
+- 杀进程一律用 **`scripts/killproc.sh [-9] <pattern>`**（自动排除自身与祖先链，裸 `pkill -f` 曾两次把调
+  用者自己的包装 shell 杀掉）；查进程用 `[x]` 括号模式或按 `/proc/<pid>/exe` 识别。跑冒烟不要用管道接
+  `tail`/`head`（退出码被吞，失败会报 0）：`> log 2>&1; rc=$?` 再看 log。
+- sudo 跑 root 冒烟后，`asdax-ublk-daemon` 若是 `template build` CLI 拉起的（serve 只复用），serve 退出
+  **不会**关它：留下 root 属主的 `build/state/ublk-daemon.sock`，普通用户 serve 连不上。Rust 版
+  product-cow-isolation 的 cleanup 已处理；手工调试后记得 `sudo kill $(cat build/state/ublk-daemon.pid)`。
+- daxfs 的 `->setattr` 不能取 `inode_lock`：上游 `vfs_utimes()` 已持 i_rwsem 再调 `notify_change`，再取
+  即自死锁（对 daxfs 文件的 `utimensat`——跨设备 `mv`、`touch`、`cp -p`——永久 D 状态；`pivot-init` 的
+  `mv resolv.conf` 曾让所有 daxfs 沙箱卡启动）。排查启动卡死：asdax 独占 `qmp.sock`，改用临时加 `set -x`
+  的 pivot-init 重建模板看 console，对卡住的进程 `cat /proc/<pid>/{stat,syscall,wchan,stack}`（280 =
+  utimensat）。
+- busybox 装进 initramfs/rootfs 必须显式目标名 `bin/busybox`（lab/`mk-testroot.sh`/`mkinitramfs.sh` 都已
+  处理）：`cp busybox-amd64 <dir>/bin/` 会落成 `bin/busybox-amd64`，applet 符号链接全悬空，guest 报
+  `Failed to execute /init (error -2)`。
 
 ## 模板约束
+- 模板快照绑定内核 Image 与 QEMU 参数：内核或 QEMU 变更后模板必须 `--force` 重建，旧快照不可复用。
+  `asdax template build` 把完整构建 argv 写进 meta.json 的 `build` 字段；**`make rebuild-templates`**（
+  `scripts/rebuild-templates.sh`）读取各模板自己的记录重放原参数：`--check` 只报新鲜度，默认只重建过期的，
+  `--all` 全量，root 运行。旧模板（无 `build` 字段）需先 `--force` 重建一次落记录；x86 测试模板的 rootfs
+  固定在 `build/testroot/rootfs`（保留不删），其 argv 重放永远可用。
+- `asdax template build --image ... --customize <脚本>` 在解层后、`mkfs` 前对暂存 rootfs 执行（`$1` 为
+  rootfs 路径；脚本路径+内容纳入 lower 缓存键）。OSWorld 镜像自带 4.4 GiB `/swapfile`：pmem overlayfs 下
+  `swapon` 会全量 copy-up 进 upper 堵死启动，`dev/osworld-smoke.py` 默认用
+  `dev/osworld-customize-rootfs.sh` 去 swap、mask `swapfile.swap`、放宽桌面/prepare 等待到 300 s。
 
-- 模板快照绑定内核 Image 与 QEMU 参数：内核或 QEMU 变更后模板必须 `--force` 重建，旧快照不可复用。`asdax template build` 把完整构建 argv 写进 meta.json 的 `build` 字段（含子命令与 `--force`，另有 `source` 简注来源）；**`make rebuild-templates`**（`scripts/rebuild-templates.sh`）读取各模板自己的记录重放原参数：`--check` 只报新鲜度（snapshot vs Image/QEMU mtime），默认只重建过期的，`--all` 全量，root 运行、收尾清理 daemon。旧模板（无 `build` 字段）需先用原参数 `--force` 重建一次落记录；x86 测试模板的 rootfs 固定在 `build/testroot/rootfs`（`scripts/mk-testroot.sh` 生成，保留不删），这样其 argv 重放永远可用。
-- `asdax template build --image ... --customize <脚本>` 在解层后、`mkfs` 前对暂存 rootfs 执行脚本（`$1` 为 rootfs 路径；脚本路径+内容纳入 lower 缓存键）。OSWorld 镜像是从 VM 安装盘打包的，自带 4.4 GiB `/swapfile`：在 pmem overlayfs 下 `swapon` 会全量 copy-up 进 upper 堵死启动，`dev/osworld-smoke.py` 默认用 `dev/osworld-customize-rootfs.sh` 去 swap、mask `swapfile.swap` 并把桌面/prepare 等待放宽到 300 s，同时把 prepare 步缺少 `OSWORLD_TASK_PREPARED` 判为失败。
-
-## 验证 playbook
-
-- **统一回归入口**：`make smoke`（免 root 快集）/ `make smoke-all`（追加 root 集）= `python3 -m lab test [--all]`。每套是 `lab/tests/<name>.py` 的 `run(argv)`，runner 把它当独立进程跑、**只看退出码**（`0`=过、`97`=前置缺失 SKIP+HINT、其余=FAIL），日志在 `build/selftest/last/<suite>.log`；root 套件由 runner 自动 `sudo -n -E` 重入并把 `target/debug`、`build/lab`、`build/selftest` 属主改回调用者。单套：`python3 -m lab test <name> [-- --keep]`（失败时保留 guest 供 `python3 -m lab console|exec <name>` 查看），或直接 `python3 -m lab.tests.<module> [参数]`。`--list` 自描述；注册表在 `lab/tests/__init__.py`（新增套件 = 新模块 + 一行 `Suite`）。guest 侧 C 小工具在 `guest/helpers/*.c`（`lab.tools.helper(name)` 按 guest arch 静态编译到 `build/lab/helpers/<arch>/`）。
-- lab 测试写法：`with guest(name, memory=…, pmem=[(path, ro)], disks=[…], files={…}) as vm` 起临时 VM（busybox+agent initramfs），guest 内一律 `vm.agent.check(...)`（参数不做 glob，要 shell 特性就传 `sh -c`；以镜像为 root 用 `root=`），host 侧证明用 `lab.host`（`resident` = mincore 驻留字节数；`sharing` = 两个 QEMU 的 pagemap PFN 交集，本机内核隐藏 PFN 时退回「两边 smaps Rss 之和远大于文件单份驻留」），ublk 设备用 `lab.ublk.UblkDaemon`。测量不符抛 `Failure`，前置缺失抛 `Skip(what, hint)`；各套断言与阈值见模块 docstring。
-- SWE-bench 真实轨迹的自闭环验证已入仓库：轨迹在 `traces/swe-bench/`（`manifest.json` 绑定轨迹 → 模板对/OCI 镜像/overlay-pool），驱动器 `dev/replay.py`（e2b SDK 2.46 经 `uv run --with e2b==2.46.0`，root 运行）：`sudo -E uv run --with e2b==2.46.0 python3 dev/replay.py --trajectory vaskoz__dailycodingproblem-go-763`——同轨迹在 ublk 基线与 daxfs 各跑一遍逐步对拍（rc/stdout/stderr），输出 `build/replay/runs/<轨迹>-<时间戳>/<mode>/replay-result.json` + `compare.csv`；模板缺失时按 manifest 自动构建（模板自身 build 记录见模板约束）。
-- pmem 共享 vmemmap（`pmem_vmemmap.py`）：同一内核下 2 GiB vs 6 GiB pmem 的 MemFree 差 = 每 GiB struct page 开销（共享内核 ≈0，经典 16 KiB/MiB）；再量 DAX mmap 缺页 256 MiB 的按需物化（≈4 MiB，二次缺页 ≈0）。基线内核用 `scripts/kernel-ab.sh 0005` 生成后 `make pmem-smoke PMEM_ARGS="--baseline <Image>"`。
-- erofs 页缓存共享（`erofs_ishare.py`）：三块同内容盘（vda/vdb 带 `--xattr-inode-digest`、`inode_share,domain_id=t1` 挂载；vdc 无 digest 普通挂载作对照），看 drop_caches 后的 `Cached` 增量：单文件 ≈8 MiB、同挂载第二份 ≈0、跨镜像 ≈0、普通挂载两份 ≈16 MiB；O_DIRECT 在共享挂载被拒、普通挂载可用；各挂载 md5 与 host 一致。需要 mkfs.erofs ≥ 1.9（`make erofs`）。
-- 两 guest 共享只读 lower（`daxfs_share.py [erofs|daxfs]`）：两台 VM 映射同一 virtio-pmem 文件各读 80 MiB + mmap 48 MiB；断言 host 单份驻留、`sharing()` 成立、guest `Cached` 不涨、md5 与 host 一致。EROFS FS-DAX 会物化 vmemmap、DAXFS 不会——这项成本只打印不断言。
-- daxfs 双 pmem（`daxfs_backing_pmem.py`）：pmem0=region、pmem1=backing.img，`backing_phys=` 直读——读 80 MiB + mmap + 从镜像执行程序后 `Cached`/`Buffers`/`nr_file_pages` 增量为 0、MemFree 掉幅 <4 MiB；并回归烤前 md5 对拍、`MAP_PRIVATE` COW 隔离、非对齐部分页写的 COW 播种、base 目录 `/etc` 上叠挂 tmpfs、`utimensat`（setattr 自死锁回归）。
-- daxfs split 作 guest 根（`daxfs_split_rootfs.py`，root）：pmem0=region + `/dev/vda`（`lab.ublk` 起私有 daemon，建只读 O_DIRECT loop over backing.img），命令全部以镜像为 root；验证 base 读（marker/seed/busybox）、daxfs 根上挂 proc 与 tmpfs、write()/mmap 写/删除/嵌套目录（guest 报告的 md5 vs `agent.get` 拉回后 host 算的 md5）、全树 md5 列表。
-- 产品路径（root）：`crates/asdax/tests/{cow_isolation_smoke,agent_smoke}.rs`（`#[ignore]`，runner 以 `cargo test … --ignored` 跑；共用脚手架 `crates/asdax/tests/common/`：私有 state/runtime、`Env` 的 `Drop` 兜底防 panic 泄漏 root 进程）。cow：COW 隔离、直接写 `/dev/pmem0` 投毒不污染模板与邻沙箱、teardown 零 STOP_DEV 超时。agent：模板带 vsock 设备、恢复 VM 的 cid=端口、中继+404、exec/push/pull、超时、双沙箱互不串线。
-- 测试 rootfs：`scripts/mk-testroot.sh`（busybox 全 applet + PID 1）；initramfs 入口解析 `aenv_root=|aenv_gate=`（缺省 `pmem`）。
-- daxfs 模板/沙箱模式（`--mode daxfs`）：模板支持 `--rootfs <dir>` 与 `--image <OCI>`（`--image` 构建/复用与 pmem 共享的 `pmem-noinline` EROFS 缓存，只读 loop 挂载后跑 `mkdaxfs -d <tree> -D region.raw -o backing.img`，不再解包第二份 rootfs；省略 `-s` 时 region 按实际元数据+overlay+pcache 分配，再 `pad_for_pmem` 稀疏对齐 128 MiB；`--backing-pmem` 额外传 `-C 16384` 限制 pcache 为 64 MiB，避免大 rootfs 按 backing_pages 自动分出数 GiB 槽位；guest 侧 `kernel/daxfs/`（`pcache.c`）+ `patches/mkdaxfs/0002` 把 pcache tag 扩为 `(ino << 32) | pgoff32` 解除 4 GiB backing 上限，并修复 `mkdaxfs` `ALIGN` 32 位截断与 `find_by_path`/`find_hardlink`/子目录扫描的 O(N²) 问题，backing 写出用 `ftruncate` + 1 MiB 分块 `pread/pwrite` 替代 `MAP_SHARED` 全量 `memset`）。默认模式沙箱拷贝 region + server 池共享 direct-I/O 只读 ublk loop over backing.img（guest 只读 virtio-blk /dev/vda，`guest/initramfs/init` 的 `aenv_root=daxfs` 挂 rootfs）。加 `--backing-pmem` 时用两块 ublk 后端 virtio-pmem：pmem0 每沙箱 COW ublk（region.raw，overlay+pcache 私有，模板只读防直接写攻击）、pmem1 共享只读 loop（backing.img，`aenv_daxfs_backing=pmem` → `backing_phys=`，guest 侧 `kernel/daxfs/` 直接从 `backing_mem` 拷到用户态并支持 PFN 直插，跳过 pcache、零 COW 读放大、不经 guest page cache）；只把 `backing=` 指到 `/dev/pmem1` 仍会因 `kernel_read()` buffered 块读产生 guest page cache。daxfs overlay 替换 baked 符号链接会丢条目（模板布局用真目录规避）。`kernel/daxfs/` 给 overlay 的非事务多字序列（pool freelist pop/push、hash insert、alloc→publish 链、目录删除链）加了每-superblock 互斥锁 `ovl_lock`，按路径分锁粒度：目录 op（create/mkdir/unlink/rmdir/rename/symlink/link）与 `->setattr` 整段持锁，`write()` 用 `inode_lock`(i_rwsem) 串行化同文件写、只在 pool alloc 与 publish 两窄段持 `ovl_lock`（memcpy/COW 在锁外，跨文件写并行），页故障 copy-up（`daxfs_dax_fault` 写故障与 `->pfn_mkwrite`，原先完全无锁）同样持窄段；rmdir/rename 经 `__daxfs_unlink` 复用不重入（曾因加锁 wrapper 套 wrapper 自死锁）。单内核并发 copy-up 下无锁 freelist 曾被文件内容污染（pop 把数据当偏移解引用 → oops/挂死，呈间歇性）。`kernel/daxfs/overlay.c` + `patches/mkdaxfs/0004`（overlay 版本 2→3，旧镜像挂载显式拒绝）：桶下标从 key 恒等映射改为 `hash_64` 混布——`DAXFS_OVL_KEY_DATA` 把 per-file pgoff 放低位，恒等映射使每个文件的 page0 都撞 bucket 0、顺序页挤满同一条簇，而 unlink 只 tombstone 不回收 hash 条目/pool 页，后续文件每次插入都线性扫过前序文件的簇（二次方退化：seqwrite 迭代 995→295→172 MiB/s、statwalk 9.4K ops/s）；修复后 seqwrite 持平 ~493 MiB/s、statwalk ~1.2M ops/s。`kernel/daxfs/` + `patches/mkdaxfs/0005`（overlay 版本 4）加了回收：桶状态扩 2 bit 加 `DELETED` tombstone（开放寻址不能直接置 FREE——lookup 在 FREE 终止，会把探测链穿过的存活条目判死并静默回落 base 旧数据；tombstone 保持链可走、lookup 跳过、insert 可复用），键缩到 62 bit；回收挂在 `->destroy_inode`（VFS 对 nlink==0 的 inode 最后一个引用 drop 即 evict，POSIX open-fd 语义保住）+ `->setattr` 收缩释放高位页，tombstone DATA/INODE 条目并把 pool 页推回 freelist。mkdaxfs 0005 还修了 mkfs 时 root INODE 条目仍按恒等下标放置、与 guest 侧哈希放置不匹配导致挂载后找不到的问题（放置必须复刻 kernel `hash_64` 黄金比例乘法）。回收使 concwrite 降 ~40%（purge 串行扫页进了 unlink 路径，可接受）。guest 侧 `kernel/daxfs/dir.c` 的 readdir 对 copy-up 的 base 条目遮蔽（否则同名吐两次，go build 报 "case-insensitive file name collision"）。SWE-bench 轨迹回放见验证 playbook（`traces/swe-bench/` + `dev/replay.py`，已入仓库）。
-- OSWorld 模式对比：`dev/osworld-smoke.py --stage ab --ab-modes pmem,daxfs ...`（代码在 `dev/osworld/` 包：common/sampler/report/stages/smoke 五模块，`dev/osworld-smoke.py` 是薄壳入口兼使用手册，ab 子阶段也经它重入；report 半边 ReportMixin 只读产物可独立复用） 支持 `pmem|ublk|daxfs` 任意两种模式同参数 A/B（`--ab-modes 基线,实验组`，默认 `ublk,pmem`；节省 = 基线 − 实验组），自动写 `<输出根>/ab-config.json` 供 `--stage report` 离线重算；`ab` 默认复用配置匹配且 `snapshot.vmstate` 未旧于 `build/kernel/Image` 与 `build/bin/qemu-system-aarch64` 的模板（先单模式 `build`+`replay` 冒烟后可直接跑 `ab` 不再重建），`--force` 只重跑 bench，`--rebuild` 强制重建模板并连带清理旧 bench。采样口径：QEMU `id=pmem` 归入 `pmem_lower`（daxfs 下为 pmem0 region），`id=daxdata` 归入 `pmem_backing`（daxfs pmem1 共享 backing），`qemu_pmem_pss = lower + upper + backing`；daxfs `backing.img` 走 daemon `O_DIRECT`，host 文件 `fincore` 恒近 0，共享驻留看 `pmem_backing` VMA PSS；`region-cow.raw` 为 buffered COW，fincore 反映元数据+overlay+pcache 驻留。注意全部 18 条 OSWorld ARM 轨迹都是 `prepare.sh` + `runuser ... python3 pyautogui` GUI 操作。TCG 下 OSWorld GUI 镜像在 daxfs rootfs 上能进 systemd/GNOME，但 `gnome-shell` 冷启动到 `"GNOME Shell started at "` 需 50–80s（pmem 约 13s），会撞 `/opt/osworld/start-desktop.sh` 内写死的 `timeout 40`（exit 124 触发服务反复重启）；单轨迹实测 daxfs guest `mem_cache` 峰值约 90 MiB（pmem 约 1043 MiB、ublk 约 2301 MiB），`mem_used` 峰值约 1215 MiB（pmem 约 1581 MiB）。另：`mm/memory.c` 的 `vmf_insert_pfn_prot` 有 `BUG_ON((VM_PFNMAP) && vma_is_cow_mapping)`，**不能**给 `MAP_PRIVATE` 文件映射直插 PFN；`cleanup_stale` 会先 `umount` 残留挂载再 `delete_stale_devices`，否则挂载句柄会让 `STOP_DEV` 每次阻塞 15s。
-- daxfs 性能基准：`make bench-daxfs`（= `python3 -m lab bench`，`lab/bench.py` 驱动；`BENCH_LABEL=<名字>`/`--label` 打标签，`BENCH_MODE`/`--mode` = `backing-pmem|ublk|ublk-rootfs` 选形态，结果写 `build/bench/daxfs-bench-<label>-<ts>.{json,log}`，JSON schema 与旧 bash 驱动一致）。`backing-pmem` 免 root（daxfs 双 pmem 直映射）；`ublk` 需 root（daxfs，backing 走 lab `UblkDaemon` 只读 O_DIRECT loop → virtio-blk `/dev/vda` + pcache/kernel_read）；`ublk-rootfs` 需 root（**产品 ublk 基线**：单层可写 ext4 根直接挂 /dev/vda，无 daxfs 无 pmem，`mkfs.ext4 -d` 灌树、daemon `create_loop read_only:false`）。三模式同 workload 同测试直接对拍。镜像构建在 host 侧（busybox 树 + 数据 + `mkdaxfs`/`mkfs.ext4`），guest 用 lab `Vm` 启动后 image 挂 `/mnt/root`、bench 经 agent 以 `root=/mnt/root` chroot 执行；`### BENCH` 输出走 vsock 流回并解析，console 不再是传输介质（dmesg 戳串行问题消失）。guest 端微基准在 `guest/helpers/daxfs-bench.c`（经 `lab.tools.helper` 编译，helper 已加 `-pthread`）：seqread（base read()）、mmapread/mmappriv（MAP_SHARED PFN 直插 vs MAP_PRIVATE 每故障拷贝的 faults/s）、seqwrite（新文件 copy-up）、overwrite（base 文件写覆盖）、concwrite（多线程写不同文件 + 读回校验，`BENCH_CONC_THREADS`/`--conc-threads` 可调）、recycle（6 轮建/写/删同一池预算，无回收会 ENOSPC）、statwalk（open+fstat+close），并采样读后 guest page cache 增量。**判定只看退出码**（缺数据/命令失败/verify 失败才失败），数值是测量不是断言；对比时注意 ext4 基线的读写大数字是 guest page cache 现象（稳态读要常驻 cache、写延迟回写，memory 代价见读后增量采样），daxfs 的数字是零缓存直通的真实代价。**profiling kit**：`BENCH_PERF=1`/`--perf` 把宿主 perf 二进制+依赖库带进镜像（guest arch 随宿主，二进制直接可用；perf 从 guest 全局命名空间跑、指向 `/mnt/root` 下路径，perf 输出不落在被测文件系统里），跑完常规指标后对写/读故障路径做 `perf stat`（无 PMU 时回退 `cpu-clock,context-switches,page-faults`）+ `perf record -g` + ftrace `function_graph`（过滤 `daxfs_*`，先预热清缓冲再采，避开 exec 自身的缺页流量），热点表打进日志（`### PSTAT/PREPORT/FTRACE`），`perf.data` 经 `agent.get` 拉回 `build/bench/perf-<tag>.data`。内核侧已开 `CONFIG_FTRACE/DYNAMIC_FTRACE/FUNCTION_GRAPH_TRACER/KPROBES/KPROBE_EVENTS/UPROBE_EVENTS`（x86_64-dax.config 已回填）。**宿主注意**：vPMU 需 `kvm` 模块参数 `enable_pmu=1`（默认 N、sysfs 0444 只能改后重载：`modprobe -r kvm_intel kvm && modprobe kvm enable_pmu=1 && modprobe kvm_intel`，重启失效）；且混合架构 CPU（Alder/Raptor Lake，`X86_FEATURE_HYBRID_CPU`）被内核**无条件强制关 vPMU**（`kvm_init_pmu_capability`），此时只能用软件事件采样——cpu-clock + callchain 足够做热点归因。已有结论：写路径 ~83% 时间在 overlay 结构操作（unlink 回收 43%、publish 17%、lookup 10%、alloc 10%，拷贝仅 16%）；`daxfs_write_prealloc` 超 256 页直接跳过批量化（大写全退化逐页）；读故障 41.7% 在 `overlay_lookup`（base 页无 PFN 缓存层）。已知约束：concwrite 的墙钟聚合在 pthread create 前后取时间（按线程时长差算会虚高）；vCPU 数默认 4，与线程数匹配，否则量的是 KVM futex 交接不是内核锁。
+## 验证入口
+- `make smoke`（免 root 快集）/ `make smoke-all`（追加 root 集）= `python3 -m lab test [--all]`；单套
+  `python3 -m lab test <name> [-- --keep]`。runner **只看退出码**（`0`=过、`97`=前置缺失 SKIP+HINT、其余
+  =FAIL），日志在 `build/selftest/last/<suite>.log`。
+- 各套断言与阈值、lab 测试写法、daxfs bench（`make bench-daxfs`）、OSWorld 模式 ab、SWE-bench 轨迹回放（
+  `traces/swe-bench/` + `dev/replay.py`）的完整手册：**`docs/verification-playbook.md`**。

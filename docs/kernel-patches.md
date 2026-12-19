@@ -1,0 +1,46 @@
+# 内核与 QEMU 补丁说明
+
+`patches/kernel/`（上游系列 0001–0005 + daxfs 挂接 0006）与 `patches/qemu/` 的内容、适配点与验证方法。补丁机制本身（stamp、reset+重放、格式要求）见 AGENTS.md「构建与补丁机制」。
+
+## FS-DAX pmem 共享 vmemmap（上游系列 1157080）
+
+`patches/kernel/0002` 到 `0005` 是上游系列 “mm: Reduce struct page overhead for FS-DAX pmem”（Muchun Song, [patchwork 1157080](https://patchwork.kernel.org/series/1157080/)），面向 `VIRTIO_PMEM + FS_DAX` 的 pmem 设备：注册时把整段 vmemmap 映到一页共享只读元数据（`0004`，含把 `ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP` 改名为 `ARCH_SUPPORTS_VMEMMAP_REMAP` 的 `0002`），DAX 缺页时再把命中的元数据页物化成私有可写副本（`0005`），`0003` 则避免干净页上无意义的 PG_hwpoison 原子清位。struct page 开销因此从“整个 pmem 设备”变为“实际缺页的工作集”。
+
+对 7.3.8 的适配点：arm64 原本没有 vmemmap 运行时 remap 的 opt-in，`0002` 额外让 arm64 select `ARCH_SUPPORTS_VMEMMAP_REMAP`（否则共享模式在 guest 上静默不生效）；`pmem_attach_disk()` 的 nd_pfn 命名空间分支也打开 `PGMAP_VMEMMAP_OPTIMIZATION`（virtio-pmem 走的就是这条路径）。副作用是 arm64 的 HugeTLB vmemmap 优化随同一依赖变为可用——沙箱 guest 不使用 hugetlbfs，仅编译可见。范围未按 memory block 对齐时自动回退到经典模式。
+
+x86_64 侧：`0002` 内置 `select ARCH_SUPPORTS_VMEMMAP_REMAP if X86_64`，`0004`/`0005` 共享 vmemmap 在 x86 全通用（x86 与 arm64 的 `SECTION_SIZE_BITS` 都是 27，128 MiB memory block 对齐满足）。
+
+### 验证
+
+需要 QEMU 侧有 virtio-pmem 设备：`patches/qemu/0001-arm-virt-select-virtio-pmem-supported.patch` 给 `virt` 机器补上 `VIRTIO_PMEM_SUPPORTED`（上游只有 i386/pc 选了它），否则 aarch64-softmmu 编不出 `virtio-pmem-pci`。改完跑 `make qemu` 重建。
+
+用 `make pmem-smoke`（= `python3 -m lab.tests.pmem_vmemmap`，TCG 即可）对比：guest 挂 2 GiB virtio-pmem，mkfs 后 `-o dax` 挂载 ext2（busybox 无 ext4 mkfs；内核 `EXT4_USE_FOR_EXT2` 让 ext4 驱动接管），先量注册后的 `MemFree`，再用 mmap 触发 256 MiB 的 DAX 缺页（块 IO 不走 fault 路径，不物化 vmemmap）。TCG 实测：共享内核注册后比经典内核多出约 32 MiB 空闲内存（等于 2 GiB pmem 的 struct page 全量 vmemmap），256 MiB 缺页时共享内核额外付出约 4 MiB 元数据物化加页表（缺页 64 MiB 时 dmesg 可见 256 次 `materialized`，物化粒度 256 KiB/页），基线为 0；两个内核的 256 MiB 读写 md5 一致，无内核告警。`MemFree` 净值会被并发回写/回收噪声抵消，做定量时建议配合 `dmesg` 物化计数。基线内核用 `scripts/kernel-ab.sh 0005` 一键生成（存于 `build/ab/0005-*/Image`，随后自动还原规范内核）。收益取决于工作集稀疏程度：不缺页的部分不付 struct page 成本，每 guest 最多省 16 KiB/MiB × pmem 大小。
+
+## DAX invalidate refcount 告警
+
+如果 guest 在执行 DAX 映射的文件时打印 `WARNING: fs/dax.c:452 at dax_disassociate_entry`，这是 DAX 页引用计数改造（`fs/dax: properly refcount fs dax pages`）的已知排序问题：`invalidate_inode_pages2_range()` 先失效 DAX entry、之后才 unmap PTE，而失效最后一个关联会拆分/释放 folio。`invalidate_inode_pages2()` 在截断/失效路径上被调用时，可能在文件仍被执行映射时触发它。PTE 场景只是误报，PMD DAX folio 场景还可能破坏原 tail page 元数据。
+
+`patches/kernel/0001-mm-truncate-unmap-dax-entries-before-invalidating.patch` 是上游修复（Zi Yan, `mm/truncate: unmap DAX entries before invalidating them`）：先 unmap DAX 范围，再失效 entry；若仍有并发引用则跳过并返回 `-EBUSY`，交由调用方重试。
+
+## QEMU 补丁
+
+- `patches/qemu/0001`：aarch64 `virt` 机型 select `VIRTIO_PMEM_SUPPORTED`（见上）。
+- `patches/qemu/0002`：上游 virtio-pmem 没有注册 vmstate，补上——快照恢复后第一次 DAX flush 否则会因 vring 序号失配报 `virtio pmem device needs a reset` + 写 EIO。只读 erofs 挂载永不 flush，所以旧模板（`pmem` 只读 lower）发现不了这个问题；`--upper-pmem` 与 daxfs COW region 这类可写 pmem 必须依赖它。改完 QEMU 后所有模板必须 `--force` 重建。
+- 诊断时手动复现 restore 要三件事齐备：`migrate-set-capabilities x-ignore-shared` → `migrate-incoming` → RAM backend 文件必须预填模板 `memory.raw` 内容（x-ignore-shared 会跳过迁移流里的共享页，空文件直接 FPAC Oops）。
+
+## 补丁工作流（重做系列补丁、文件格式）
+
+重做系列中间/末尾补丁的固定流程（删 0007/0010 时验证过；daxfs 已不在补丁系列里，只用于核心内核
+补丁与 `patches/mkdaxfs`）：
+
+1. 把要重做的补丁移出补丁目录 → `apply-patches.sh` 全量重放；
+2. 在源码树手工重表达改动：`patch -p1 --fuzz=3 < 旧补丁` 能自动落位大部分 hunk，但 **fuzz 命中的
+   hunk 必须逐个核对落点**——曾把前向声明块插进 lookup 函数体内部；
+3. 源码树 `git commit` 后 `git format-patch` 生成新补丁；
+4. 再跑一次 `apply-patches.sh` 验证 stamp 全量重放。
+
+补丁文件格式：`From:` / `Subject: [PATCH n/m] 标题` / 正文（对 7.3.8 的适配点写在正文末尾）/
+`---` / diff（可选 diffstat）——即 format-patch 格式，脚本用 `git am` 消费，diff 必须是
+`git apply` 能严格接受的完整 hunk（上下文行数与 `@@` 声明一致，GNU `patch` 的宽容不适用）；命名
+`NNNN-slug.patch`，上游系列来源附 patchwork 链接。`kernel/aarch64-dax.config` 是完整 config：
+olddefconfig 新增的符号要手工补回该文件（对照 `build/linux-7.3.8-build/.config`），保持可复现。
