@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use io_uring::{squeue::EntryMarker as SQEMarker, IoUring};
+use io_uring::{IoUring, squeue::EntryMarker as SQEMarker};
 use slab::Slab;
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
@@ -8,9 +8,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::rc::Rc;
 use tokio::io::unix::AsyncFd;
 
-use super::IoUringSubmitter;
-use super::IoUringSubmitterBox;
-use crate::ReloadableIDAllocator;
+use super::id_allocator::ReloadableIDAllocator;
 
 #[derive(Debug)]
 pub struct RingFutureData {
@@ -332,11 +330,6 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
         }
     }
 
-    /// The number of requests that has been submitted, but not completed.
-    pub fn inflight_req(&self) -> usize {
-        self.inner.inflight.get()
-    }
-
     /// Register a buffer into the ring at runtime, returned the corresponding index.
     pub fn register_buffer(&self, buf: &mut [u8]) -> Result<u32> {
         let Some(nr) = self.inner.nr_sparse_buffer else {
@@ -450,51 +443,6 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
             .submitter()
             .register_files_update(idx, &[-1])
             .context("unregister_fd_sync")?;
-        self.inner.sparse_file_id_allocator.recycle(idx);
-        Ok(())
-    }
-}
-
-impl IoUringSubmitterBox for AsyncIoRing<io_uring::squeue::Entry> {
-    fn submit_box<'a>(
-        &'a self,
-        entry: io_uring::squeue::Entry,
-    ) -> std::pin::Pin<Box<dyn std::prelude::rust_2024::Future<Output = std::io::Result<i32>> + 'a>>
-    {
-        Box::pin(async {
-            let fut = self.send(entry)?;
-            Ok(fut.await)
-        })
-    }
-}
-
-impl IoUringSubmitter for AsyncIoRing<io_uring::squeue::Entry> {
-    async fn submit(&self, entry: io_uring::squeue::Entry) -> std::io::Result<i32> {
-        let fut = self.send(entry)?;
-        Ok(fut.await)
-    }
-}
-
-impl AsyncIoRing<io_uring::squeue::Entry> {
-    /// Unregister a single fd registered by [register_buffers][Self::register_fds].
-    ///
-    /// The arguments is the index returned by [register_buffers][Self::register_fds].
-    pub async fn unregister_fd(&self, idx: u32) -> Result<()> {
-        if self.inner.sparse_file_id_allocator.is_free(idx) {
-            bail!("try to unregister an unused file with id {idx}");
-        }
-        let fds = [-1];
-        let entry = io_uring::opcode::FilesUpdate::new(fds.as_ptr(), 1)
-            .offset(idx as i32)
-            .build();
-        let fut = self.send(entry).context("send FilesUpdate to uring")?;
-        let res = fut.await;
-        if res < 0 {
-            bail!(
-                "unregister_fd {idx} failed: {:?}",
-                std::io::Error::from_raw_os_error(-res)
-            );
-        }
         self.inner.sparse_file_id_allocator.recycle(idx);
         Ok(())
     }

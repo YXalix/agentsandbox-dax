@@ -7,8 +7,9 @@ use std::thread;
 use tokio::sync::oneshot;
 use tokio::time::Duration;
 
-use crate::{AutoRegBuffer, IOBuffer, UVMUblkCtrl, UVMUblkQueue, UserBuffer, UBLK_QUEUE_URING};
-use storage_util::io_ring::AsyncIoRing;
+use super::{AutoRegBuffer, IOBuffer, UVMUblkCtrl, UVMUblkQueue, UserBuffer};
+use super::queue::UBLK_QUEUE_URING;
+use crate::uring::AsyncIoRing;
 
 pub struct UVMUblkDevBuilder<T: UVMUblkTarget> {
     ctrl: UVMUblkCtrl,

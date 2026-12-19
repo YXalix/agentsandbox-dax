@@ -77,7 +77,7 @@ guest 内置的 `fs/daxfs` 把上游 [DAXFS](https://github.com/multikernel/daxf
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
 - `make artifacts`（含 `daxfs` 目标）无需宿主内核头文件：`daxfs` 目标只构建 `mkdaxfs` 用户态工具（host 侧 daxfs 内核模块已移除）。
 - 使用 `--image` 构建模板不需要 Docker：`regctl` 直接从 registry 拉取 OCI blob（认证沿用 docker 的凭据配置）；使用 `--rootfs` 时不需要网络。
-- Rust 构建所需的源码均在本仓库内，不依赖相邻目录。`crates/storage-util` 和 `crates/uvm-ublk` 内置自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f`，仅保留 COW 所需模块；MIT 许可证随各 crate 附带。
+- Rust 构建所需的源码均在本仓库内，不依赖相邻目录。ublk/io_uring 支撑代码内置于 `crates/asdax-ublk`（`src/ublk/`、`src/uring/`、`src/aligned_buffer.rs`，裁剪自 AgentENV 提交 `92e094ba170f79eb87ded87e52a88c93ad99751f` 的 `uvm-ublk`/`storage-util`）；MIT 许可证见 `crates/asdax-ublk/LICENSE`。
 
 ## 构建
 

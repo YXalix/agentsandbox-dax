@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
-use uvm_ublk::{
+use crate::ublk::{
     UVMUblkCtrlBuilder, UVMUblkDev, UVMUblkDevBuilder, UVMUblkTarget, delete_dev, wait_for_ublk_dev,
 };
 
@@ -20,7 +20,7 @@ const COW_QUEUE_DEPTH: u16 = 16;
 const COW_IO_BUF_SIZE_KB: u32 = 256;
 const COW_CHUNK_SIZE_KB: u32 = 64;
 
-type ControlRing = storage_util::io_ring::IoRingHandle<io_uring::squeue::Entry128>;
+type ControlRing = crate::uring::IoRingHandle<io_uring::squeue::Entry128>;
 
 enum ManagedDevice {
     Loop(UVMUblkDev<LoopTarget>),
@@ -344,7 +344,7 @@ mod tests {
             .unwrap();
 
         let (ctrl_ring, _worker) =
-            storage_util::io_ring::spawn_io_ring_worker::<io_uring::squeue::Entry128>(0);
+            crate::uring::spawn_io_ring_worker::<io_uring::squeue::Entry128>(0);
         let server = std::sync::Arc::new(UblkDaemonServer::new(socket_path.clone(), ctrl_ring));
         let server_task = {
             let server = Arc::clone(&server);

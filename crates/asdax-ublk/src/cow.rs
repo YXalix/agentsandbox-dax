@@ -9,11 +9,11 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
-use storage_util::AlignedBuffer;
+use crate::AlignedBuffer;
 use tokio::sync::Notify;
 
-use storage_util::io_ring::AsyncIoRing;
-use uvm_ublk::{IOBuffer, UVMUblkTarget, UblkDescOperation};
+use crate::ublk::{IOBuffer, UVMUblkTarget, UblkDescOperation};
+use crate::uring::AsyncIoRing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -843,9 +843,9 @@ mod test {
     use ublk_sys::ublksrv_io_desc;
 
     use crate::{BasicCowConfig, BasicCowTarget};
-    use storage_util::io_ring::{AsyncIoRing, AsyncIoRingBuilder};
+    use crate::uring::{AsyncIoRing, AsyncIoRingBuilder};
+    use crate::ublk::{IOBuffer, UVMUblkTarget, UserBuffer, setup_tracing};
     use tracing_log::log::LevelFilter;
-    use uvm_ublk::{IOBuffer, UVMUblkTarget, UserBuffer, setup_tracing};
 
     const IO_BUF_SIZE_KB: usize = 128;
 

@@ -1,17 +1,18 @@
 /// The original ublkqueue from libublk is not flexible for our use case,
 /// we try to build our own.
+/// Vendored from the AgentENV `uvm-ublk` crate (MIT, see crate LICENSE).
 use anyhow::{anyhow, bail, Context, Result};
 use io_uring::{opcode::UringCmd16, types::Fixed};
-use nix::sys::mman::{mmap, munmap, MapFlags, ProtFlags};
+use nix::sys::mman::{MapFlags, ProtFlags, mmap, munmap};
 use std::os::fd::AsFd;
 use std::{cell::OnceCell, ops::Deref};
 use ublk_sys::ublk_auto_buf_reg_to_sqe_addr;
 
-use crate::IOBuffer;
-use storage_util::io_ring::{AsyncIoRing, AsyncIoRingBuilder, RingFuture};
+use super::IOBuffer;
+use crate::uring::{AsyncIoRing, AsyncIoRingBuilder, RingFuture};
 
 thread_local! {
-    pub(crate) static UBLK_QUEUE_URING: OnceCell<AsyncIoRing> = const { OnceCell:: new() };
+    pub(crate) static UBLK_QUEUE_URING: OnceCell<AsyncIoRing> = const { OnceCell::new() };
 }
 
 // NOTE: Copy from [libublk](https://github.com/ublk-org/libublk-rs)
@@ -35,13 +36,12 @@ pub struct RawSqe {
     __pad2: u32,
 }
 
-#[macro_export]
 macro_rules! override_sqe {
     ($entry:expr, $field:ident, $value:expr) => {
         let entry = $entry;
         let value = $value;
         unsafe {
-            let sqe: &mut $crate::queue::RawSqe = std::mem::transmute(entry);
+            let sqe: &mut RawSqe = std::mem::transmute(entry);
             sqe.$field = value;
         }
     };
@@ -49,7 +49,7 @@ macro_rules! override_sqe {
         let entry = $entry;
         let value = $value;
         unsafe {
-            let sqe: &mut $crate::queue::RawSqe = std::mem::transmute(entry);
+            let sqe: &mut RawSqe = std::mem::transmute(entry);
             sqe.$field |= value;
         }
     };
@@ -247,7 +247,6 @@ impl UVMUblkQueue {
     /// (i.e., send UBLK_U_IO_REGISTER_IO_BUF).
     /// - `tag`: a slot within the the queue (corresponding to the depth).
     /// - `buf`: the IO buffer used for next fetched IO rquest.
-    /// - `extra_bufs`: the extra IO buffer for this slot.
     pub fn prep_slot(&self, tag: u16, buf: &IOBuffer) -> std::io::Result<RingFuture> {
         // register the buf for io uring
         let io_cmd = ublk_sys::ublksrv_io_cmd {

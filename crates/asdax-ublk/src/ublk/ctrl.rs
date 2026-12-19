@@ -4,9 +4,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use storage_util::io_ring::IoRingHandle;
-
-use crate::ublk_caps;
+use crate::uring::IoRingHandle;
 
 const CTRL_PATH: &str = "/dev/ublk-control";
 const UBLK_MODULE_PATH: &str = "/sys/module/ublk_drv";
@@ -16,22 +14,8 @@ const MODPROBE_ATTEMPTS: &[(&str, &[&str])] = &[
 ];
 
 /// Returns `true` if the `ublk_drv` kernel module is currently loaded.
-pub fn ublk_module_loaded() -> bool {
+fn ublk_module_loaded() -> bool {
     Path::new(UBLK_MODULE_PATH).exists()
-}
-
-/// Returns `true` if ublk is usable: the module is loaded (or can be loaded)
-/// and the control device is accessible.
-pub fn ublk_available() -> bool {
-    if !ublk_module_loaded() {
-        // Best-effort silent load attempt
-        for &(prog, args) in MODPROBE_ATTEMPTS {
-            if run_command(prog, args) && ublk_module_loaded() {
-                break;
-            }
-        }
-    }
-    ublk_module_loaded() && Path::new(CTRL_PATH).exists()
 }
 
 fn run_command(program: &str, args: &[&str]) -> bool {
@@ -59,7 +43,7 @@ fn run_command(program: &str, args: &[&str]) -> bool {
 /// Ensure the `ublk_drv` kernel module is loaded, attempting `modprobe` if not.
 ///
 /// Tries in order: bare `modprobe`, then non-interactive `sudo -n modprobe`.
-pub fn load_ublk_module() -> Result<()> {
+fn load_ublk_module() -> Result<()> {
     if ublk_module_loaded() {
         return Ok(());
     }
@@ -74,7 +58,7 @@ pub fn load_ublk_module() -> Result<()> {
 
     anyhow::bail!(
         "ublk kernel module is not loaded and automatic loading failed. \
-         Try `sudo modprobe ublk_drv` or rerun `cargo run --bin server -- --setup-only`.",
+         Try `sudo modprobe ublk_drv`."
     )
 }
 
@@ -82,15 +66,15 @@ fn ctrl_open_error(err: std::io::Error) -> Error {
     let message = match err.kind() {
         std::io::ErrorKind::NotFound if !ublk_module_loaded() => format!(
             "failed to open {CTRL_PATH}: ublk kernel module may not be loaded. \
-               Try `sudo modprobe ublk_drv` or rerun `cargo run --bin server -- --setup-only`"
+               Try `sudo modprobe ublk_drv`"
         ),
         std::io::ErrorKind::NotFound => format!(
             "failed to open {CTRL_PATH}: the ublk control device is missing. \
-               Ensure the ublk device node is present and rerun `cargo run --bin server -- --setup-only` if needed"
+               Ensure the ublk device node is present"
         ),
         std::io::ErrorKind::PermissionDenied => format!(
             "failed to open {CTRL_PATH}: permission denied. Ensure the current user has access \
-               to the ublk control device, or rerun `cargo run --bin server -- --setup-only` to refresh permissions"
+               to the ublk control device"
         ),
         _ => format!("failed to open {CTRL_PATH}"),
     };
@@ -210,70 +194,6 @@ union CtrlCmd {
 }
 
 impl UVMUblkCtrl {
-    /// UBLK_U_CMD_GET_FEATURES
-    pub async fn get_features(&self) -> Result<u64> {
-        let mut features = 0u64;
-        let cmd = CtrlCmd {
-            cmd: ublk_sys::ublksrv_ctrl_cmd {
-                addr: (&raw mut features) as u64,
-                len: std::mem::size_of::<u64>() as u16,
-                queue_id: u16::MAX,
-                ..Default::default()
-            },
-        };
-        let sqe = UringCmd80::new(
-            types::Fd(self.ctrl_file.as_raw_fd()),
-            ublk_sys::UBLK_U_CMD_GET_FEATURES,
-        )
-        .cmd(unsafe { cmd.data })
-        .build();
-
-        let res = self
-            .ring
-            .send_io(sqe)
-            .await
-            .context("send get_features ctrl cmd to ring")?;
-        if res != 0 {
-            return Err(std::io::Error::from_raw_os_error(-res))
-                .context("get_features ctrl request");
-        }
-        Ok(features)
-    }
-
-    /// UBLK_U_CMD_UPDATE_SIZE
-    pub fn update_size(
-        &self,
-        new_sectors: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-        let dev_id = self.dev_info.dev_id;
-        let fd = self.ctrl_file.as_raw_fd();
-        let ring = self.ring.clone();
-
-        async move {
-            let cmd = CtrlCmd {
-                cmd: ublk_sys::ublksrv_ctrl_cmd {
-                    dev_id,
-                    queue_id: u16::MAX,
-                    data: [new_sectors],
-                    ..Default::default()
-                },
-            };
-            let sqe = UringCmd80::new(types::Fd(fd), ublk_caps::UBLK_U_CMD_UPDATE_SIZE)
-                .cmd(unsafe { cmd.data })
-                .build();
-
-            let res = ring
-                .send_io(sqe)
-                .await
-                .context("send update_size ctrl cmd to ring")?;
-            if res != 0 {
-                return Err(std::io::Error::from_raw_os_error(-res))
-                    .context("update_size ctrl request");
-            }
-            Ok(())
-        }
-    }
-
     /// UBLK_U_CMD_ADD_DEV
     pub async fn add_dev(&mut self) -> Result<()> {
         // The ADD_DEV command needs: dev_info.dev_id == ublksrv_ctrl_cmd.dev_id.

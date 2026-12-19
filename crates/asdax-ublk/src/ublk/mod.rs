@@ -1,40 +1,29 @@
+//! ublk control-plane and queue plumbing, vendored from the AgentENV
+//! `uvm-ublk` crate (MIT, see crate LICENSE) and trimmed down to what this
+//! daemon needs.
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
-use tracing_log::{log::LevelFilter, LogTracer};
+use tracing_log::{LogTracer, log::LevelFilter};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{fmt, EnvFilter, Layer};
+use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 mod ctrl;
 mod dev;
 mod io_buffer;
 mod queue;
-pub mod ublk_caps;
 
-pub use ctrl::{
-    load_ublk_module, ublk_available, ublk_module_loaded, UVMUblkCtrl, UVMUblkCtrlBuilder,
-};
+pub use ctrl::{UVMUblkCtrl, UVMUblkCtrlBuilder};
 pub use dev::{UVMUblkDev, UVMUblkDevBuilder, UVMUblkTarget};
-pub use io_buffer::{AutoRegBuffer, IOBuffer, IOBufferView, UserBuffer};
-use queue::UBLK_QUEUE_URING;
-pub use queue::{UVMUblkQueue, UblkDescOperation};
-use storage_util::io_ring::IoRingHandle;
-
-/// Spawn a dedicated io_uring worker thread for data-plane I/O and return
-/// an [`IoRingHandle`] that can be used cross-thread.
-///
-/// The returned `JoinHandle` keeps the worker thread alive; dropping it will
-/// cause the worker to exit once all outstanding requests complete.
-pub fn spawn_data_io_ring_worker(worker_id: usize) -> (IoRingHandle, std::thread::JoinHandle<()>) {
-    storage_util::io_ring::spawn_io_ring_worker::<io_uring::squeue::Entry>(worker_id)
-}
+pub use io_buffer::{AutoRegBuffer, IOBuffer, UserBuffer};
+pub use queue::{UblkDescOperation, UVMUblkQueue};
 
 pub async fn delete_dev(
-    ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
+    ctrl_ring: crate::uring::IoRingHandle<io_uring::squeue::Entry128>,
     dev_id: u32,
 ) -> Result<()> {
     let mut ctrl = UVMUblkCtrlBuilder::new()
@@ -124,10 +113,7 @@ pub fn setup_tracing(dst: Option<PathBuf>, level: LevelFilter) -> Result<()> {
     // take ownership of `log::` operations
     LogTracer::init().context("add log to tracing")?;
 
-    let default_filter = format!(
-        "agentenv=info,envd=info,uvm_ublk={}",
-        level.to_string().to_ascii_lowercase()
-    );
+    let default_filter = format!("asdax_ublk={}", level.to_string().to_ascii_lowercase());
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
 

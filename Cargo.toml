@@ -1,10 +1,5 @@
 [workspace]
-members = [
-    "crates/asdax",
-    "crates/asdax-ublk",
-    "crates/storage-util",
-    "crates/uvm-ublk",
-]
+members = ["crates/asdax", "crates/asdax-ublk"]
 default-members = ["crates/asdax"]
 resolver = "3"
 

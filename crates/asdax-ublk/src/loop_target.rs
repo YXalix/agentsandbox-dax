@@ -2,8 +2,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::sync::Arc;
-use storage_util::io_ring::AsyncIoRing;
-use uvm_ublk::{IOBuffer, UVMUblkTarget, UblkDescOperation};
+use crate::ublk::{IOBuffer, UVMUblkTarget, UblkDescOperation};
+use crate::uring::AsyncIoRing;
 
 use crate::{BasicCowConfig, BasicCowTarget};
 

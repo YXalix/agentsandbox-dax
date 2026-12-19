@@ -1,3 +1,4 @@
+//! Vendored from the AgentENV `storage-util` crate (MIT, see crate LICENSE).
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 
@@ -59,6 +60,7 @@ impl ReloadableIDAllocator {
     /// Tell allocator that `id` has been occupied. Typically
     /// used when reloading. If the `id` is not free, this function
     /// will panic.
+    #[allow(dead_code)]
     pub fn occupy_idx(&self, id: u32) {
         // id should not be too big
         assert!(id <= MAX_RELOADED_ID, "try occupy big id {id}");
@@ -98,11 +100,6 @@ impl ReloadableIDAllocator {
             return true;
         }
         id >= inner.next_id
-    }
-
-    /// Check whether `id` is occupied (has already been allocated).
-    pub fn is_occupied(&self, id: u32) -> bool {
-        !self.is_free(id)
     }
 }
 

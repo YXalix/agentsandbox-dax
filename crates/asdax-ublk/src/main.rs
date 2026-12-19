@@ -3,7 +3,7 @@ use clap::Parser;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-use storage_util::io_ring::spawn_io_ring_worker;
+use asdax_ublk::uring::spawn_io_ring_worker;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tracing_log::log::LevelFilter;
@@ -17,7 +17,7 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    uvm_ublk::setup_tracing(None, LevelFilter::Info)?;
+    asdax_ublk::ublk::setup_tracing(None, LevelFilter::Info)?;
     let parent_pid = nix::unistd::getppid();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
