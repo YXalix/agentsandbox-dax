@@ -3,6 +3,7 @@
 - 写于 2026-12-19 13:02 CST；仓库 `/home/nashzhou/code/agentsandbox-dax`，分支 `daxfs-source-tree`。
 - **2026-12-19 更新：阶段 0–1 的全部改动已按逻辑分组提交**（见下「提交记录」）；`file`/`tmp` 空残渣已删，`.gitignore` 加了 `__pycache__/`。接手前仍先核实当前状态（git status / 测试是否仍绿）。
 - **2026-12-19 二更：阶段 2 完成**（bench 走 lab/agent `d6b6b6a`；osworld 拆包 `7a8a430`，见下「阶段 2 提交与遗留」）。用户全程用中文；回复用中文。
+- **2026-12-19 三更：阶段 3 完成**（`5bd13af` scripts 挪位 + `scripts/arch.sh` 单一架构来源，见下「阶段 3 提交与要点」）。
 
 ## 用户目标与已确认的决策
 
@@ -23,12 +24,18 @@
 
 提交前核实：`cargo test --bin asdax` 45/45 过；`python3 -m lab test --list` 注册表正常。`make smoke-all` 8/8 是上一会话末的结果，落库后未重跑（改动仅是提交本身）。
 
+## 阶段 3 提交与要点（2026-12-19）
+
+1. `5bd13af` scripts: single arch source; build/maintenance scripts move out of dev/ —— `dev/{build-mkdaxfs,kernel-ab,rebuild-templates,mk-testroot,killproc}.sh` → `scripts/`，`dev/` 只剩手工调试工具（guest-boot/nested-kvm/osworld/sdk·pmem-shared smokes/replay/tools）；新增 **`scripts/arch.sh`**（`lab/arch.py` 的 shell 对应物）：source 后得 `GUEST_ARCH`（归一 `arm64`→`aarch64`）/`ARCH_VARIANT`（amd64|arm64）/`QEMU_EXE`/`GUEST_MACHINE`/`CONSOLE`/`GATE_TTY`/`KVM_ONLY`，8 个原来各带 case 块的脚本（build-agent/qemu/kernel/envd/fetch-busybox、mkinitramfs、mk-testroot、dev/guest-boot.sh）全部改为 source 它；删除 `dev/smoke-env.sh`（阶段 1 删掉 bash 冒烟引擎后已无人 source）；Makefile/AGENTS.md/README.md/docs/、`template.rs` 注释、lab docstring 的路径引用同步更新。
+2. 验证：`bash -n` 全过；arch.sh 矩阵（host 跟随/强制 x86_64/aarch64/arm64 归一/未支持 exit 1）与 `lab/arch.py` 逐字段对拍一致；build-agent/fetch-busybox/build-envd 幂等早退路径、killproc 自保护、rebuild-templates --check 97 SKIP、mk-testroot 实跑、`make daxfs`（新路径 no-op 重建）、guest-boot fail-fast（`kvm/pc` 推导正确）全部实机过；`cargo check` 干净；**`make smoke` 5/5、`make smoke-all` 8/8 全绿，零 root 残留**。
+3. **留给阶段 5 的 README 旧账（本次未动）**：README 的 `dev/daxfs-split-smoke.sh`/`dev/daxfs-backing-pmem-smoke.sh`/`dev/daxfs-smoke.sh`/`plans/handoffs/` 等段落仍指向阶段 1 已删的套件（描述的断言已由 `lab/tests/` 对应模块接管，但段落文本还是旧口径）——全量重写 README（≤150 行）时一并处理。
+
 ## 分阶段计划与当前进度
 
 - 阶段 0 ✅ guest agent + vsock + 服务中继 + CLI + lab 包（详见下）
 - 阶段 1 ✅ 8 个冒烟套件全部迁到 `lab/tests/`，旧 bash 引擎已删，`make smoke`/`smoke-all` 全绿
 - 阶段 2 ✅（2026-12-19 二更）daxfs bench 改走 lab+agent；`dev/osworld-smoke.py` 拆为 `dev/osworld/` 包。遗留一项见「阶段 2 提交与遗留」
-- 阶段 3 ⬜ scripts 合并、`arch.sh` 单一架构来源；`dev/build-mkdaxfs.sh`、`kernel-ab.sh`、`rebuild-templates.sh`、`mk-testroot.sh`、`killproc.sh` 挪位（`dev/c/*.c` 已随阶段 2 挪进 `guest/helpers/`，dev/c 已空）
+- 阶段 3 ✅（2026-12-19 三更）scripts 挪位 + `scripts/arch.sh` 单一架构来源，见「阶段 3 提交与要点」
 - 阶段 4 ⬜ vendored crate（`uvm-ublk`、`storage-util`）把用到部分并入 `asdax-ublk`，删 ~681 行死代码
 - 阶段 5 ⬜ 重写 AGENTS.md/README（各 ≤150 行），playbook/报告外移 `docs/`
 
@@ -66,13 +73,12 @@
 
 `rm`/`cp` 被 alias `-i` → 一律 `rm -f`/`\cp -f`；`make -C <仓库根> <目标>`；杀进程只用 `dev/killproc.sh`（裸 `pkill -f` 会杀掉自己）；冒烟只看退出码，不接管道 tail；root 跑完留意 `build/state/ublk-daemon.{sock,pid}` 残留；Unix socket 路径要短。内核/daxfs 改动流程、模板重建约束见 AGENTS.md 对应节。
 
-## 建议的下一步（阶段 2 起点）
+## 建议的下一步（阶段 4 起点）
 
-1. 阶段 3：scripts 合并与挪位（`dev/build-mkdaxfs.sh`、`kernel-ab.sh`、`rebuild-templates.sh`、`mk-testroot.sh`、`killproc.sh`；`dev/c/` 已空可删）、`arch.sh` 单一架构来源（lab 已有 `lab/arch.py`，shell 侧仍有 `dev/smoke-env.sh` 的 case 块——注意阶段 1 后 dev 冒烟大多已删，先盘点还有谁在 source 它）。
-2. 阶段 4：vendored crate 并入 `asdax-ublk`。
-3. 阶段 5：AGENTS.md/README 重写（各 ≤150 行）、docs 外移。
-4. 每完成一个阶段跑一次 `make smoke-all`。
-5. 若在 arm64+KVM 机器上：补做阶段 2 遗留（OSWorld 采样/产物抽取走 agent，见「阶段 2 提交与遗留」#3）。
+1. 阶段 4：vendored crate（`uvm-ublk`、`storage-util`）把用到部分并入 `asdax-ublk`，删 ~681 行死代码。
+2. 阶段 5：AGENTS.md/README 重写（各 ≤150 行）、docs 外移；顺带清掉 README 里指向已删套件的旧段落（见「阶段 3 提交与要点」#3）。
+3. 每完成一个阶段跑一次 `make smoke-all`。
+4. 若在 arm64+KVM 机器上：补做阶段 2 遗留（OSWorld 采样/产物抽取走 agent，见「阶段 2 提交与遗留」#3）。
 
 ## Suggested skills
 
