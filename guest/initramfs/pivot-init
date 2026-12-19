@@ -3,8 +3,9 @@
 # Runs inside the user's filesystem after pivot_root.
 # /agentenv/ is a bind-mount of the tools drive.
 #
-# Copied from AgentENV tools-image/pivot-init with two changes: envd is started
-# with -isnotfc, and images without bash get a /bin/sh fallback for the SDK.
+# Copied from AgentENV tools-image/pivot-init with three changes: envd is
+# started with -isnotfc, images without bash get a /bin/sh fallback for the
+# SDK, and the asdax guest agent is supervised next to envd.
 # On Firecracker, envd asks the VMM's metadata service at
 # 169.254.169.254 for the sandbox's identity and access token hash; QEMU has
 # no such service and envd would wait 20 s for it on every /init.  -isnotfc
@@ -143,7 +144,7 @@ fi
 
 # Prepare remaining runtime directories envd and the guest init commonly
 # expect (/run is already mounted above as a tmpfs).
-$BB mkdir -p /var/run /tmp /var/log/agentenv/envd /run/sv/envd/log
+$BB mkdir -p /var/run /tmp /var/log/agentenv/envd /run/sv/envd/log /run/sv/agent
 
 # Populate /etc/resolv.conf from the kernel's ip=... boot parameter state so
 # arbitrary user images get working DNS without needing a distro-specific unit.
@@ -171,6 +172,20 @@ $BB chmod 0755 /run/sv/envd/log/run
 
 /agentenv/bin/busybox runsv /run/sv/envd \
     >/var/log/agentenv/envd-sv.log \
+    2>&1 &
+
+# The guest agent takes commands and file transfers from the host over
+# virtio-vsock (port 1024); `asdax sandbox exec|get|put` talk to it.  It runs
+# here, after the pivot, so its commands see the user image as their root.
+$BB cat > /run/sv/agent/run << 'RUNSV_EOF'
+#!/agentenv/bin/busybox sh
+exec 2>>/var/log/agentenv/agent.stderr.log
+exec /agentenv/agent vsock 1024
+RUNSV_EOF
+$BB chmod 0755 /run/sv/agent/run
+
+/agentenv/bin/busybox runsv /run/sv/agent \
+    >/var/log/agentenv/agent-sv.log \
     2>&1 &
 
 USER_INIT_PATH=""

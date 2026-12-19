@@ -1,9 +1,11 @@
 #!/bin/bash
-# Pack tools-image/init, tools-image/pivot-init, a static busybox and envd into
-# build/initramfs.cpio.gz.  Needs root for the /dev/console node.
+# Pack the guest boot files (guest/initramfs/init and pivot-init), a static
+# busybox, envd and the guest agent into build/initramfs.cpio.gz.  Needs root
+# for the /dev/console node, or fakeroot.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+HERE="$ROOT/guest/initramfs"
 GUEST_ARCH="${ASDAX_GUEST_ARCH:-$(uname -m)}"
 case "$GUEST_ARCH" in
     x86_64) BUSYBOX_ARCH=amd64; GATE_TTY=/dev/ttyS1 ;;
@@ -12,9 +14,11 @@ case "$GUEST_ARCH" in
 esac
 BUSYBOX="${BUSYBOX:-$ROOT/build/dl/busybox/busybox-$BUSYBOX_ARCH}"
 ENVD="${ENVD:-$ROOT/build/bin/envd-$BUSYBOX_ARCH}"
+AGENT="${AGENT:-$ROOT/build/bin/agent-$BUSYBOX_ARCH}"
 
-[ -x "$BUSYBOX" ] || { echo "busybox not found at $BUSYBOX (run scripts/fetch-busybox.sh)" >&2; exit 1; }
-[ -x "$ENVD" ] || { echo "envd not found at $ENVD" >&2; exit 1; }
+[ -x "$BUSYBOX" ] || { echo "busybox not found at $BUSYBOX (run make busybox)" >&2; exit 1; }
+[ -x "$ENVD" ] || { echo "envd not found at $ENVD (run make envd)" >&2; exit 1; }
+[ -x "$AGENT" ] || { echo "agent not found at $AGENT (run make agent)" >&2; exit 1; }
 
 STAGE="$(mktemp -d "$ROOT/build/initramfs.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
@@ -22,12 +26,14 @@ mkdir -p "$STAGE/bin" "$STAGE/dev" "$STAGE/proc" "$STAGE/sys" "$STAGE/mnt/user" 
          "$STAGE/run" "$STAGE/tmp" "$STAGE/agentenv/bin"
 cp "$BUSYBOX" "$STAGE/agentenv/bin/busybox"
 cp "$ENVD" "$STAGE/agentenv/envd"
+cp "$AGENT" "$STAGE/agentenv/agent"
 # The template gate blocks on the second serial port; its guest device name
 # follows the machine type (ttyS1 on pc, ttyAMA1 on arm virt).
 printf '%s\n' "$GATE_TTY" > "$STAGE/agentenv/gate-tty"
-cp "$ROOT/tools-image/init" "$STAGE/init"
-cp "$ROOT/tools-image/pivot-init" "$STAGE/agentenv/pivot-init"
-chmod 755 "$STAGE/init" "$STAGE/agentenv/pivot-init" "$STAGE/agentenv/envd" "$STAGE/agentenv/bin/busybox"
+cp "$HERE/init" "$STAGE/init"
+cp "$HERE/pivot-init" "$STAGE/agentenv/pivot-init"
+chmod 755 "$STAGE/init" "$STAGE/agentenv/pivot-init" "$STAGE/agentenv/envd" \
+    "$STAGE/agentenv/agent" "$STAGE/agentenv/bin/busybox"
 # Shell utilities for init and for debugging; ash's `read` needs none of them.
 if applets="$("$STAGE/agentenv/bin/busybox" --list 2>/dev/null)"; then
     :
