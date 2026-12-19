@@ -24,7 +24,7 @@
 
 完整架构图（每沙箱 COW pmem0 + 共享只读 pmem1）：[docs/design/daxfs-backing-pmem-architecture.png](docs/design/daxfs-backing-pmem-architecture.png)（[SVG](docs/design/daxfs-backing-pmem-architecture.svg)）。
 
-`--mode daxfs` 把 daxfs split 镜像直接作为 guest 的完整 rootfs（支持 `--rootfs` 本地目录与 `--image` OCI 镜像）：`mkdaxfs -d <rootfs> -D <region> -o <backing>` 产出 region（super+base 元数据+overlay+pcache，省略 `-s` 时按实际布局分配，再按 128 MiB 稀疏对齐记作 `backing_size`）和共享只读的 `backing.img`（文件数据）。`--image` 路径直接构建或复用未压缩 EROFS lower（与 `pmem` 共享 `pmem-noinline` 缓存），以只读 loop 挂载后交给 `mkdaxfs`，不再额外解包一份完整 rootfs。默认模式下每台沙箱创建时拷贝模板 region（写操作各自落在自己的 overlay），backing 则由 server 的 ublk 设备池以 direct-I/O 只读 loop 全沙箱共享（guest 经只读 virtio-blk `/dev/vda` 读取，`tools-image/init` 的 `aenv_root=daxfs` 以 `phys=...,size=...,backing=/dev/vda` 挂载）。guest 引导与快照流程与其他模式一致（gate 在挂载 rootfs 前停下快照，恢复后照常启动 envd）。
+`--mode daxfs` 把 daxfs split 镜像直接作为 guest 的完整 rootfs（支持 `--rootfs` 本地目录与 `--image` OCI 镜像）：`mkdaxfs -d <rootfs> -D <region> -o <backing>` 产出 region（super+base 元数据+overlay+pcache，省略 `-s` 时按实际布局分配，再按 128 MiB 稀疏对齐记作 `backing_size`）和共享只读的 `backing.img`（文件数据）。`--image` 路径直接构建或复用未压缩 EROFS lower（与 `pmem` 共享 `pmem-noinline` 缓存），以只读 loop 挂载后交给 `mkdaxfs`，不再额外解包一份完整 rootfs。默认模式下每台沙箱创建时拷贝模板 region（写操作各自落在自己的 overlay），backing 则由 server 的 ublk 设备池以 direct-I/O 只读 loop 全沙箱共享（guest 经只读 virtio-blk `/dev/vda` 读取，`guest/initramfs/init` 的 `aenv_root=daxfs` 以 `phys=...,size=...,backing=/dev/vda` 挂载）。guest 引导与快照流程与其他模式一致（gate 在挂载 rootfs 前停下快照，恢复后照常启动 envd）。
 
 加 `--backing-pmem` 时，运行期使用两块以 ublk 为后端的 virtio-pmem：
 
@@ -58,6 +58,7 @@ guest 内置的 `fs/daxfs` 把上游 [DAXFS](https://github.com/multikernel/daxf
 - 模板由 `memory.raw`、`snapshot.vmstate` 和 `rootfs.ext4` 组成，恢复快照时不重复传输整份 RAM。
 - 支持 E2B SDK 创建、列表、查询、命令与文件接口、超时、kill，以及 envd 反向代理。
 - `asdax sandbox` 不依赖 SDK，通过运行中的服务创建、列表、查询、设置超时和删除沙箱。
+- `asdax sandbox exec|pull|push` 直接在任意沙箱里执行命令、拷入拷出文件：走 initramfs 里的 guest agent（`guest/agent.c`，virtio-vsock），命令的退出码原样返回，适合脚本与自动化验证。
 - `asdax template delete` 删除模板并清理遗留的 ublk 设备和 ext4 挂载；模板仍被沙箱进程使用时拒绝删除。运行中的共享设备由 server 池管理。
 - 服务端未实现 `POST /sandboxes/{id}/connect`，SDK 的 `Sandbox.connect` 无法接入已有沙箱，包括 `asdax sandbox create` 创建的。
 - 仅支持 continuous 生命周期，尚未实现 pause/resume 和暂停后的持久化。
@@ -71,6 +72,7 @@ guest 内置的 `fs/daxfs` 把上游 [DAXFS](https://github.com/multikernel/daxf
 - Linux aarch64 或 x86_64；运行沙箱需要 root 权限（仅构建 `make artifacts` 时可用普通用户 + `fakeroot`）。
 - 支持 edition 2024 的 Rust 工具链和 Cargo。
 - 宿主机加载 `ublk_drv` 并支持 ext4 挂载。asdax 使用仓库内置的集中式 `asdax-ublk-daemon` 管理 loop/COW 设备，不再依赖每设备一个外部 ublksrv daemon。
+- 宿主机有 `/dev/vhost-vsock`（`vhost_vsock` 模块）：每台 VM 带一个 virtio-vsock 设备，guest agent 与 `lab` 都靠它。
 - 模板构建需要系统 `mke2fs`、`du`、`tar`、`gzip` 与 `zstd`，以及仓库内的 `build/bin/mkfs.erofs`（`make erofs`）和 `build/bin/regctl`（`make regctl`）；构建 QEMU、内核和 initramfs 需要相应的基础编译工具。
 - 构建 envd 需要 Go；`2026.22` 源码声明 Go 1.26.3，其他 Go 版本可通过 `GOTOOLCHAIN=auto` 自动获取对应工具链。
 - `make artifacts`（含 `daxfs` 目标）无需宿主内核头文件：`daxfs` 目标只构建 `mkdaxfs` 用户态工具（host 侧 daxfs 内核模块已移除）。
@@ -91,6 +93,7 @@ target/release/asdax
 build/bin/asdax-ublk-daemon
 build/bin/qemu-system-x86_64      # x86_64 宿主（aarch64 宿主为 qemu-system-aarch64）
 build/bin/envd-amd64              # aarch64 为 envd-arm64
+build/bin/agent-amd64             # aarch64 为 agent-arm64：guest agent，静态链接，打包进 initramfs
 build/kernel/Image
 build/initramfs.cpio.gz
 build/bin/mkdaxfs
@@ -160,6 +163,16 @@ target/release/asdax sandbox timeout <sandbox-id> 600
 target/release/asdax sandbox delete <sandbox-id>      # kill 是同一个命令
 ```
 
+在沙箱里执行命令、传文件（guest agent，退出码透传，非终端的 stdin 原样转给命令）：
+
+```bash
+target/release/asdax sandbox exec <sandbox-id> -- sh -c 'cat /etc/os-release'
+echo hi | target/release/asdax sandbox exec <sandbox-id> -- cat
+target/release/asdax sandbox exec <sandbox-id> --env K=v --cwd /tmp --timeout 30 -- ./bench
+target/release/asdax sandbox push <sandbox-id> ./local-file /tmp/in-guest
+target/release/asdax sandbox pull <sandbox-id> /tmp/out.json .
+```
+
 `sandbox` 子命令访问 `--api-url` 指向的运行中的服务（默认 `http://127.0.0.1:8000`，也可用 `ASDAX_API_URL`），接口与 E2B SDK 相同。`create` 只在标准输出打印沙箱 ID，便于脚本使用：
 
 ```bash
@@ -167,7 +180,7 @@ id=$(target/release/asdax sandbox create test-pmem-up)
 target/release/asdax sandbox delete "$id"
 ```
 
-这组命令只管理生命周期。SDK 只能对 `Sandbox.create` 返回的实例执行命令，`Sandbox.connect` 尚不可用；要对 CLI 创建的沙箱执行命令或读写文件，直接向服务发送带 `E2b-Sandbox-Id: <sandbox-id>` 请求头的 envd 请求。
+这组命令只管理生命周期，执行命令和读写文件用上面的 `exec|push|pull`。SDK 只能对 `Sandbox.create` 返回的实例执行命令，`Sandbox.connect` 尚不可用；需要走 SDK/envd 的 connect 协议时，直接向服务发送带 `E2b-Sandbox-Id: <sandbox-id>` 请求头的 envd 请求。
 
 ### 4. 运行 SDK 冒烟测试
 
@@ -321,7 +334,8 @@ python -m benchmark.agent_replay.runner developer bench \
 
 ## 开发工具
 
-- **回归测试统一入口**：`make smoke`（免 root 快集：pmem-vmemmap / erofs-ishare / erofs-daxfs-share / daxfs-share / daxfs-backing-pmem）与 `make smoke-all`（追加 root 集：daxfs-split-rootfs / product-cow-isolation，非 root 调用时对 root 集自动 `sudo -n -E` 重跑）。底层是 `dev/selftest.sh`：`--list` 自描述，`--keep` 保留现场（`SMOKE_KEEP=1`），每套日志落在 `build/selftest/last/<suite>.log`，判定只看退出码（约定 `0`=通过、`97`=前置缺失跳过并打印 HINT、其余=失败），不做任何输出解析。osworld、pmem-shared、sdk-smoke 前置在仓库之外，列为 external 手工运行。
+- **回归测试统一入口**：`make smoke`（免 root 快集：pmem-vmemmap / erofs-ishare / erofs-daxfs-share / daxfs-share / daxfs-backing-pmem）与 `make smoke-all`（追加 root 集：daxfs-split-rootfs / product-cow-isolation / product-agent，非 root 调用时对 root 集自动 `sudo -n -E` 重跑）。底层是 `dev/selftest.sh`：`--list` 自描述，`--keep` 保留现场（`SMOKE_KEEP=1`），每套日志落在 `build/selftest/last/<suite>.log`，判定只看退出码（约定 `0`=通过、`97`=前置缺失跳过并打印 HINT、其余=失败），不做任何输出解析。osworld、pmem-shared、sdk-smoke 前置在仓库之外，列为 external 手工运行。
+- **`lab`**（Python 包，仅标准库）：不经模板和快照直接起一台 guest，再通过 guest agent 执行命令、取文件——冒烟与基准的统一 harness。`python3 -m lab up --name t --pmem 镜像:ro --disk 磁盘.raw --append 'aenv_root=ublk'`，然后 `python3 -m lab exec t -- md5sum /file`、`python3 -m lab get t /out/result.json .`、`python3 -m lab console t`、`python3 -m lab down t`；Python 测试里 `from lab.vm import Vm`。
 - `dev/osworld-smoke.py <suite目录> <OSWorld镜像>`：OSWorld 单/多轨迹回放、guest/host/pagecache 采样、HTML 报告与 summary；`--stage check|build|mock|replay|bench|ab|report|all` 支持分阶段执行，`--mode {pmem,ublk,daxfs}` 选择 rootfs 模式，结果按 `<输出根目录>/<mode>/` 隔离；`ab` 默认跑 ublk/pmem 同参数多沙箱 A/B，加 `--ab-modes pmem,daxfs` 可对比 pmem 与 daxfs（`--backing-pmem`）并输出内存节省对比图；`ab` 会校验并复用配置匹配且未旧于当前内核/QEMU 的模板（支持先单模式 `--stage replay` 冒烟再直接跑 `ab`），`--force` 仅重跑 bench，`--rebuild` 强制重建模板，详见脚本头部说明和 `docs/osworld-single-trace.md`。注意 OSWorld 轨迹全是 GUI 桌面操作，且 TCG 下 daxfs 冷启动 GNOME 超过镜像内 `start-desktop.sh` 写死的 40 s 等待上限会导致 `osworld-desktop.service` 重启循环，桌面性能对比建议在 KVM 上进行。
 - `make rebuild-templates`（`dev/rebuild-templates.sh`）：内核或 QEMU 变更后重建过期模板——每个模板的 `meta.json` 记录着自己完整的构建 argv（`asdax template build` 自动写入），重建即原参数重放；`--check` 只查快照新鲜度，`--all` 全量，需要 root。
 - `dev/kernel-ab.sh`：生成 A/B 基线内核——移除某个补丁（`dev/kernel-ab.sh 0005`）或换用另一个 git ref 的 `kernel/daxfs/`（`dev/kernel-ab.sh daxfs:<ref>`）来构建，基线落 `build/ab/<slug>/Image`，随后自动还原规范内核。

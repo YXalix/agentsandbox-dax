@@ -1,0 +1,80 @@
+# Handoff: agentsandbox-dax 架构重整（阶段 0–1 完成，阶段 2–5 待做）
+
+- 写于 2026-12-19 13:02 CST；仓库 `/home/nashzhou/code/agentsandbox-dax`，分支 `daxfs-source-tree`。
+- **2026-12-19 更新：阶段 0–1 的全部改动已按逻辑分组提交**（见下「提交记录」）；`file`/`tmp` 空残渣已删，`.gitignore` 加了 `__pycache__/`。接手前仍先核实当前状态（git status / 测试是否仍绿）。
+- 用户全程用中文；回复用中文。
+
+## 用户目标与已确认的决策
+
+用户要求作为架构师重整项目（精简 50%、特性验证/性能优化/功能测试更稳更简单），解决「AI 取 guest 内容麻烦」。已确认 4 项决策：
+1. 测试 harness 用 Python（stdlib-only 的 `lab/` 包）
+2. 默认传输用 vsock（virtio-serial 做后备）
+3. erofs 页缓存共享特性保留（ishare 已迁移且加了断言）
+4. E2B SDK 兼容长期保留（envd/hostfwd/initramfs 未动）
+`dev/nested-kvm.sh` 未答复，保持原位。
+
+## 提交记录（2026-12-19，阶段 0–1 落库）
+
+1. `1b92a69` guest: vsock agent in the initramfs; guest bits move under guest/ —— `guest/agent.c`、`scripts/build-agent.sh`、`tools-image/` → `guest/initramfs/`
+2. `7d531bd` asdax: per-VM vsock, agent relay and sandbox exec/pull/push —— 含 BodyReader panic 修复、`tests/common/` 脚手架 + `agent_smoke`
+3. `7473fe8` lab: python test harness replaces the bash smoke engine —— `lab/`、`guest/helpers/`、删 7 个旧 bash 引擎、Makefile 指向 lab、`.gitignore` 加 `__pycache__/`
+4. `127ed4c` daxfs: setattr must not take inode_lock - utimensat self-deadlock —— 即「顺手修掉的产品 bug」#1
+5. 本提交（docs）：AGENTS.md / README.md 转为 lab 口径 + 本文件状态更新
+
+提交前核实：`cargo test --bin asdax` 45/45 过；`python3 -m lab test --list` 注册表正常。`make smoke-all` 8/8 是上一会话末的结果，落库后未重跑（改动仅是提交本身）。
+
+## 分阶段计划与当前进度
+
+- 阶段 0 ✅ guest agent + vsock + 服务中继 + CLI + lab 包（详见下）
+- 阶段 1 ✅ 8 个冒烟套件全部迁到 `lab/tests/`，旧 bash 引擎已删，`make smoke`/`smoke-all` 全绿
+- 阶段 2 ⬜ daxfs bench 改走 agent（JSON 结果、pull perf.data）；拆 3123 行的 `dev/osworld-smoke.py`
+- 阶段 3 ⬜ scripts 合并、`arch.sh` 单一架构来源；`dev/build-mkdaxfs.sh`、`kernel-ab.sh`、`rebuild-templates.sh`、`mk-testroot.sh`、`killproc.sh`、`dev/c/*.c`（现在只剩 `dev/c/daxfs-bench.c`）挪位
+- 阶段 4 ⬜ vendored crate（`uvm-ublk`、`storage-util`）把用到部分并入 `asdax-ublk`，删 ~681 行死代码
+- 阶段 5 ⬜ 重写 AGENTS.md/README（各 ≤150 行），playbook/报告外移 `docs/`
+
+## 阶段 0 交付物（全部实机验证过）
+
+- **`guest/agent.c`**（新）：微 agent，`agent vsock <port> [serial <dev>]...`。**协议 v2**：EXEC 答复改为流式帧 `(O <len>\n stdout | E <len>\n stderr)* RC <code>\n`——不再把输出攒在内存里（曾导致 guest 常驻少 6–20 MiB 且随输出量增长）；PING 回 `PONG 2`。超时 kill 进程组回 124。
+- **`scripts/build-agent.sh`** → `build/bin/agent-{amd64,arm64}`（静态）；`guest/initramfs/mkinitramfs.sh` 打包进 `/agentenv/agent`；`pivot-init` 用 runsv 拉起。
+- **asdax**：每台 VM 加 `vhost-vsock-pci,id=vsock0,guest-cid=<hostfwd 端口>`（x86 槽位上移为 net=0x2..agent=0x6）；`POST /sandboxes/{id}/agent` 中继；CLI `asdax sandbox exec|pull|push`（退出码透传、非 TTY stdin 转发、`--env/--cwd/--timeout`）。关键坑：**`sockaddr_vm.svm_port` 是主机字节序**（转网络序 = Connection reset）。x86 需 `/dev/vhost-vsock`。
+- **`lab/` Python 包**：`python3 -m lab up|exec|get|put|console|ls|down|test`。`lab.vm.Vm`（临时 VM、命名注册表、`replace=True`、SMOKE_KEEP 时失败保留 guest）、`lab.agent`（vsock/serial 客户端，**带协议版本校验**）、`lab.host`（mincore 驻留、smaps、pagemap PFN、`sharing()` 共享证明）、`lab.ublk.UblkDaemon`（私有 daemon + loop 设备）、`lab.tools`（busybox 树、`guest/helpers/*.c` 按 guest arch 静态编译）。
+
+## 阶段 1 交付物
+
+- 套件注册表 `lab/tests/__init__.py`；runner `lab/tests/runner.py`（每套独立进程、只看退出码 0/97/其他、root 套件自动 `sudo -n -E` 重入并 chown 回 `target/debug`/`build/lab`/`build/selftest`、`--keep` 保留失败现场）。
+- 8 个套件（各带断言，阈值在模块 docstring）：`pmem_vmemmap`（同内核 2G vs 6G pmem 斜率 + 256 MiB 缺页 ≈4 MiB；支持 `--baseline`）、`erofs_ishare`、`daxfs_share`（erofs|daxfs 共用一模块）、`daxfs_backing_pmem`、`daxfs_split_rootfs`（root，lab.ublk）、`product-cow-isolation`/`product-agent`（cargo 集成测试，脚手架 `crates/asdax/tests/common/`）。
+- 已删：`dev/{selftest,product-rust,pmem-smoke,ishare-smoke,daxfs-smoke,daxfs-backing-pmem-smoke,daxfs-split-smoke}.sh`；`dev/c/faultfile.c` → `guest/helpers/`（新增 `mmapwrite.c`、`privcow.c`）。Makefile `smoke`/`smoke-all`/`pmem-smoke`（`PMEM_ARGS="--baseline <Image>"`）指向 lab。
+- 实测：`make smoke` 5 套 ~20 s 全绿；`make smoke-all` 8 套全绿、零 root 属主残留、无泄漏进程。
+
+## 顺手修掉的产品 bug（已验证）
+
+1. **daxfs_setattr 自死锁**（`kernel/daxfs/file.c`）：7.3.8 上游 `vfs_utimes()` 已持 i_rwsem 再调 `notify_change`，daxfs 再 `inode_lock` 即 D 状态永久挂——曾让所有 daxfs 沙箱卡在启动（`pivot-init` 的 `mv resolv.conf`）。已去掉多余 `inode_lock` 并重编内核；6 个模板已 `rebuild-templates --all`。
+2. **BodyReader panic**（`crates/asdax/src/agent.rs`）：HTTP body chunk 大于 ReadBuf 余量时 `put_slice` panic；已改为保留剩余字节按 `remaining()` 吐出。
+3. **lab `alive()` 僵尸误判**：QEMU 0.5 s 就退出但未被 reap，`os.kill(pid,0)` 误判存活导致每台 guest 关机多等 10 s；已改为读 `/proc/<pid>/stat` 状态。
+
+## 未处理的发现（用户明确说「不要管，继续主线」）
+
+带 pmem/slots 的 VM 因物理地址 >4 GiB 触发内核默认 **SWIOTLB 预留 64 MiB**（`software IO TLB: mapped ... 64MB`），MemTotal 比纯 `-m 1G` 的 VM 少 64 MiB；`swiotlb=0` 可能收回但未验证安全性。仅在收尾报告中向用户提一句即可。
+
+## 仓库规约（必须遵守，见 AGENTS.md）
+
+`rm`/`cp` 被 alias `-i` → 一律 `rm -f`/`\cp -f`；`make -C <仓库根> <目标>`；杀进程只用 `dev/killproc.sh`（裸 `pkill -f` 会杀掉自己）；冒烟只看退出码，不接管道 tail；root 跑完留意 `build/state/ublk-daemon.{sock,pid}` 残留；Unix socket 路径要短。内核/daxfs 改动流程、模板重建约束见 AGENTS.md 对应节。
+
+## 建议的下一步（阶段 2 起点）
+
+1. `dev/daxfs-bench.sh`（486 行）+ `dev/c/daxfs-bench.c` 改为 lab 驱动：guest 里跑 bench、结果 JSON 经 `agent.get` 拉回、`BENCH_PERF=1` 时 pull `perf.data`；三模式（backing-pmem/ublk/ublk-rootfs）保留。
+2. 拆 `dev/osworld-smoke.py`：模板构建/回放采样走 lab + agent，报告独立。
+3. 之后按阶段 3→5 推进；每完成一个阶段跑一次 `make smoke-all`。
+
+## Suggested skills
+
+- `handoff`（再次交接时）
+- 无其他特定 skill 需求；调试 guest 用本文件的「仓库规约」+ AGENTS.md。
+
+## 关键文件索引
+
+- 设计与决策：本文件 + AGENTS.md（已更新为 lab 口径，但验证 playbook 一节的改写在本次会话末刚做完、未经完整复读校对）
+- lab：`lab/{arch,agent,vm,host,ublk,tools,cli}.py`、`lab/tests/{__init__,runner,common}.py` + 8 个套件模块
+- agent 三端协议：`guest/agent.c` / `crates/asdax/src/agent.rs`（单测 45 全过）/ `lab/agent.py`
+- 产品测试：`crates/asdax/tests/{agent_smoke,cow_isolation_smoke}.rs` + `tests/common/mod.rs`
+- 调试脚本（gitignore 区，可删）：`build/poc-agent/`（`dsess.sh` 私有 serve 会话、`qmp.py`）、`build/timing*.py`
