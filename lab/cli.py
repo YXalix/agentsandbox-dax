@@ -8,6 +8,7 @@
     python3 -m lab ls
     python3 -m lab down [--name NAME | --all]
     python3 -m lab test [--all] [--list] [--keep] [suite...] [-- extra args]
+    python3 -m lab bench [--mode MODE] [--label NAME] [--perf] [...]
 
 A guest stays up until `down`, across as many commands as it takes.  The
 default guest is called "default"; `--name` keeps several apart.
@@ -168,6 +169,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .tests.runner import main as test
 
         return test(argv[1:])
+    if argv[:1] == ["bench"]:
+        # So does the benchmark.
+        from .bench import main as bench
+
+        return bench(argv[1:])
     commands = parser.add_subparsers(dest="verb", required=True)
 
     p = commands.add_parser("up", help="boot a guest and wait for its agent")
@@ -236,9 +242,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--all", action="store_true", help="every guest")
     p.set_defaults(run=down)
 
-    # Reached only for the help listing; `test` itself is handed to its
-    # runner above.
+    # Reached only for the help listing; `test` and `bench` are handed to
+    # their own option parsers above.
     commands.add_parser("test", help="run the lab test suites (options: lab test --help)")
+    commands.add_parser("bench", help="run the daxfs performance benchmark (options: lab bench --help)")
 
     args = parser.parse_args(argv)
     if args.verb == "exec" and args.command[:1] == ["--"]:

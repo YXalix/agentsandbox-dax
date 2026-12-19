@@ -102,7 +102,9 @@ pmem-smoke:
 
 # daxfs performance benchmark: boots the split-mode image and runs the
 # guest-side microbenchmarks (read / fault / write / concurrent write /
-# lookup).  Measurement, not pass/fail — results land in build/bench/ as
-# JSON + console log; tag runs with BENCH_LABEL=<name> for A/B comparison.
+# lookup) through the agent.  Measurement, not pass/fail — results land in
+# build/bench/ as JSON + log; tag runs with BENCH_LABEL=<name> for A/B
+# comparison; BENCH_MODE picks backing-pmem|ublk|ublk-rootfs, BENCH_PERF=1
+# adds the profiling kit.
 bench-daxfs:
-	cd "$(ROOT)" && ./dev/daxfs-bench.sh
+	cd "$(ROOT)" && python3 -m lab bench
