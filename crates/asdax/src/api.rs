@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tracing::info;
+use tracing::{error, info};
 
 use crate::config::Config;
 use crate::proxy;
@@ -66,8 +66,28 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .route("/v2/sandboxes", get(list))
         .route("/sandboxes/{id}", get(get_sandbox).delete(kill))
         .route("/sandboxes/{id}/timeout", post(set_timeout))
+        .route("/sandboxes/{id}/agent", post(agent))
         .layer(middleware::from_fn_with_state(app.clone(), envd_traffic))
         .with_state(app)
+}
+
+/// Carry one guest-agent request into the sandbox: the request body goes to
+/// the agent over its vsock and its answer streams back as the response body.
+async fn agent(
+    State(app): State<Arc<App>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    request: Request,
+) -> Response {
+    match crate::agent::relay(&app, &id, request.into_body()).await {
+        Ok(body) => Response::new(body),
+        Err(error) if error.is::<NotFound>() => {
+            proxy::json_error(StatusCode::NOT_FOUND, &format!("sandbox {id} not found"))
+        }
+        Err(error) => {
+            error!("guest agent request for sandbox {id} failed: {error:#}");
+            proxy::json_error(StatusCode::BAD_GATEWAY, "guest agent unreachable")
+        }
+    }
 }
 
 /// Requests naming a sandbox in `E2b-Sandbox-Id` are envd traffic and go to

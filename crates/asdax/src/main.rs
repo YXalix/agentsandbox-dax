@@ -1,6 +1,7 @@
 //! asdax: QEMU microVM sandboxes with centrally managed ublk memory and
 //! ext4/overlayfs root filesystems served by ublk, virtio-pmem or daxfs.
 
+mod agent;
 mod api;
 mod client;
 mod config;
@@ -76,13 +77,19 @@ enum TemplateCommand {
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = run().await {
-        eprintln!("asdax: {error:#}");
-        std::process::exit(1);
-    }
+    // The status is 0 unless something failed — or a command run inside a
+    // sandbox exited with something else, which is passed on unchanged.
+    let status = match run().await {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("asdax: {error:#}");
+            1
+        }
+    };
+    std::process::exit(status);
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<i32> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -98,7 +105,7 @@ async fn run() -> anyhow::Result<()> {
             let daemon = ublk::Daemon::start(&cfg).await?;
             let result = api::serve(cfg, listen).await;
             daemon.shutdown().await;
-            result
+            result?;
         }
         Command::Template { command } => match command {
             TemplateCommand::Build(args) => {
@@ -106,17 +113,18 @@ async fn run() -> anyhow::Result<()> {
                 let daemon = ublk::Daemon::start(&cfg).await?;
                 let result = template::build(&cfg, &args).await;
                 daemon.shutdown().await;
-                result
+                result?;
             }
-            TemplateCommand::List => template::list(&cfg),
+            TemplateCommand::List => template::list(&cfg)?,
             TemplateCommand::Delete(args) => {
                 cfg.check()?;
                 let daemon = ublk::Daemon::start(&cfg).await?;
                 let result = template::delete(&cfg, &args.names).await;
                 daemon.shutdown().await;
-                result
+                result?;
             }
         },
-        Command::Sandbox { command } => client::run(&cli.api_url, command).await,
+        Command::Sandbox { command } => return client::run(&cli.api_url, command).await,
     }
+    Ok(0)
 }

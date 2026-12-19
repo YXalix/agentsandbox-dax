@@ -19,7 +19,7 @@ use crate::template::TemplateMeta;
 use crate::ublk;
 use crate::util;
 
-/// Port envd listens on inside the guest (see tools-image/pivot-init).
+/// Port envd listens on inside the guest (see guest/initramfs/pivot-init).
 pub const ENVD_PORT: u16 = 49983;
 
 /// What the guest sees as its root filesystem.
@@ -103,13 +103,13 @@ impl GuestArch {
     }
 
     /// PCI slot assignment: `[net, primary root device, secondary device,
-    /// daxfs backing]`.  The pc machine's PIIX3 chipset occupies slot 1 (and
-    /// its default VGA slot 2 until `-nodefaults`), while arm virt keeps
-    /// `0x1..` free — so x86 shifts every pinned address up by one slot.
-    pub fn pci_slots(self) -> [&'static str; 4] {
+    /// daxfs backing, guest agent]`.  The pc machine's PIIX3 chipset occupies
+    /// slot 1 (and its default VGA slot 2 until `-nodefaults`), while arm virt
+    /// keeps `0x1..` free — so x86 shifts every pinned address up by one slot.
+    pub fn pci_slots(self) -> [&'static str; 5] {
         match self {
-            Self::Aarch64 => ["0x1", "0x2", "0x3", "0x4"],
-            Self::X86_64 => ["0x2", "0x3", "0x4", "0x5"],
+            Self::Aarch64 => ["0x1", "0x2", "0x3", "0x4", "0x5"],
+            Self::X86_64 => ["0x2", "0x3", "0x4", "0x5", "0x6"],
         }
     }
 
@@ -255,7 +255,7 @@ fn base_args(meta: &TemplateMeta, memory: &Path, private_memory: bool) -> Vec<St
 }
 
 fn extend_root_args(args: &mut Vec<String>, append: &mut String, meta: &TemplateMeta, root: &Root) {
-    let [net_slot, root_slot, upper_slot, backing_slot] = meta.arch.pci_slots();
+    let [net_slot, root_slot, upper_slot, backing_slot, ..] = meta.arch.pci_slots();
     let _ = net_slot; // the net device is added by extend_common_args
     match root {
         Root::Ublk { device } => {
@@ -369,7 +369,8 @@ fn extend_common_args(
     port: u16,
     append: String,
 ) {
-    let net_slot = meta.arch.pci_slots()[0];
+    let [net_slot, ..] = meta.arch.pci_slots();
+    let agent_slot = meta.arch.pci_slots()[4];
     args.extend([
         "-kernel".into(),
         cfg.kernel.display().to_string(),
@@ -384,6 +385,10 @@ fn extend_common_args(
         // independent of QEMU's firmware directory.
         // Pinned addresses: the snapshot names its devices by them.
         format!("virtio-net-pci,netdev=n0,addr={net_slot},romfile="),
+        // The guest agent's vsock.  A VM's cid is its envd port: both name
+        // the VM on the host, and the port allocator already keeps them apart.
+        "-device".into(),
+        format!("vhost-vsock-pci,id=vsock0,guest-cid={port},addr={agent_slot}"),
         "-serial".into(),
         format!("file:{}", dir.join("console.log").display()),
         "-serial".into(),
@@ -475,6 +480,9 @@ impl Vm {
             shared_devices,
             incoming,
         } = options;
+        // Every VM carries the guest agent's vsock; say so here, before a
+        // QEMU that cannot start one does.
+        crate::agent::require()?;
         std::fs::create_dir_all(dir)?;
         let runtime_dir = RuntimeDir::create(cfg, dir)?;
 
@@ -761,6 +769,9 @@ mod tests {
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),
             "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            // The guest agent's vsock, one cid per VM.
+            "-device".into(),
+            "vhost-vsock-pci,id=vsock0,guest-cid=20000,addr=0x5".into(),
             "-serial".into(),
             "file:/state/vm/console.log".into(),
             "-serial".into(),
@@ -832,6 +843,9 @@ mod tests {
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),
             "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            // The guest agent's vsock, one cid per VM.
+            "-device".into(),
+            "vhost-vsock-pci,id=vsock0,guest-cid=20000,addr=0x5".into(),
             "-serial".into(),
             "file:/state/vm/console.log".into(),
             "-serial".into(),
@@ -902,6 +916,9 @@ mod tests {
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),
             "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            // The guest agent's vsock, one cid per VM.
+            "-device".into(),
+            "vhost-vsock-pci,id=vsock0,guest-cid=20000,addr=0x5".into(),
             "-serial".into(),
             "file:/state/vm/console.log".into(),
             "-serial".into(),
@@ -977,6 +994,9 @@ mod tests {
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),
             "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            // The guest agent's vsock, one cid per VM.
+            "-device".into(),
+            "vhost-vsock-pci,id=vsock0,guest-cid=20000,addr=0x5".into(),
             "-serial".into(),
             "file:/state/vm/console.log".into(),
             "-serial".into(),
@@ -1042,6 +1062,9 @@ mod tests {
             "user,id=n0,hostfwd=tcp:127.0.0.1:20000-:49983".into(),
             "-device".into(),
             "virtio-net-pci,netdev=n0,addr=0x1,romfile=".into(),
+            // The guest agent's vsock, one cid per VM.
+            "-device".into(),
+            "vhost-vsock-pci,id=vsock0,guest-cid=20000,addr=0x5".into(),
             "-serial".into(),
             "file:/state/vm/console.log".into(),
             "-serial".into(),
@@ -1088,7 +1111,7 @@ mod tests {
         // pc's default VGA would collide with the pinned addr=0x2 device.
         assert!(args.iter().any(|a| a == "-nodefaults"));
         // The PIIX3 chipset occupies slot 1: net lands on 0x2, the rootfs
-        // virtio-blk on 0x3.
+        // virtio-blk on 0x3, the guest agent's vsock after the daxfs backing.
         assert!(
             args.iter()
                 .any(|a| a == "virtio-net-pci,netdev=n0,addr=0x2,romfile=")
@@ -1096,6 +1119,10 @@ mod tests {
         assert!(
             args.iter()
                 .any(|a| a == "virtio-blk-pci,drive=root,addr=0x3")
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == "vhost-vsock-pci,id=vsock0,guest-cid=20000,addr=0x6")
         );
         let append = args
             .iter()

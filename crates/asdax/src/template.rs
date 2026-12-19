@@ -31,7 +31,7 @@ use crate::util;
 pub const SNAPSHOT: &str = "snapshot.vmstate";
 pub const MEMORY: &str = "memory.raw";
 const META: &str = "meta.json";
-/// Printed by PID 1 while it waits for the snapshot (tools-image/init).
+/// Printed by PID 1 while it waits for the snapshot (guest/initramfs/init).
 const GATE_READY: &str = "AENV_TEMPLATE_READY";
 const MIB: u64 = 1 << 20;
 /// Alignment for virtio-pmem lower and upper images.  Besides the 2 MiB pmem
@@ -504,7 +504,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
             .iter()
             .find(|init| rootfs.join(init).symlink_metadata().is_ok())
         {
-            // The order tools-image/pivot-init tries them.
+            // The order guest/initramfs/pivot-init tries them.
             Some(init) => info!("image init: /{init}"),
             None => warn!("no /init, /sbin/init, /bin/init or /bin/sh in the rootfs"),
         }

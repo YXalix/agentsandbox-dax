@@ -27,7 +27,7 @@ use crate::qemu::{Mode, Root, Vm, VmOptions, diagnose, remove_stale_runtime_dir}
 use crate::template::{self, TemplateMeta};
 use crate::ublk;
 
-/// envd shipped in the guest initramfs (tools-image/mkinitramfs.sh).
+/// envd shipped in the guest initramfs (guest/initramfs/mkinitramfs.sh).
 pub const ENVD_VERSION: &str = "0.6.1";
 const CREATE_TIMEOUT: Duration = Duration::from_secs(180);
 

@@ -1,8 +1,13 @@
 //! The other end of `api`: what `asdax sandbox` uses to create, list, inspect
-//! and delete sandboxes through a running service, in place of the E2B SDK.
+//! and delete sandboxes through a running service, in place of the E2B SDK,
+//! and to run commands and move files inside them through the guest agent.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::io::{IsTerminal, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -16,6 +21,7 @@ use hyper::{Method, Uri};
 use serde_json::{Value, json};
 use tracing::{error, info};
 
+use crate::agent;
 use crate::config::validate_name;
 use crate::proxy::{self, BoxError, HttpClient};
 use crate::template::parse_env;
@@ -61,9 +67,52 @@ pub enum SandboxCommand {
         /// Seconds from now
         seconds: u64,
     },
+    /// Run a command inside a sandbox; exit with the command's exit code
+    ///
+    /// The words after the sandbox id are quoted and handed to the guest's
+    /// /bin/sh -c, so each one stays one word; write `sh -c '...'` for shell
+    /// syntax.  Unless it is a terminal, standard input becomes the command's.
+    Exec {
+        /// Sandbox id
+        id: String,
+        /// Seconds until the command is killed (exit code 124)
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Directory to chroot into inside the sandbox first
+        #[arg(long)]
+        root: Option<String>,
+        /// Working directory inside the sandbox
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Environment variable for the command: K=V
+        #[arg(long = "env", value_parser = parse_env)]
+        env: Vec<(String, String)>,
+        /// The command
+        #[arg(required = true, last = true)]
+        command: Vec<String>,
+    },
+    /// Copy a file out of a sandbox
+    Pull {
+        /// Sandbox id
+        id: String,
+        /// Path inside the sandbox
+        path: String,
+        /// Where to write it: the file's name in the current directory by default
+        dest: Option<PathBuf>,
+    },
+    /// Copy a file into a sandbox
+    Push {
+        /// Sandbox id
+        id: String,
+        /// Host file
+        source: PathBuf,
+        /// Path inside the sandbox
+        path: String,
+    },
 }
 
-pub async fn run(api_url: &str, command: SandboxCommand) -> Result<()> {
+/// The status the process exits with.
+pub async fn run(api_url: &str, command: SandboxCommand) -> Result<i32> {
     let api = Api::new(api_url)?;
     match command {
         SandboxCommand::Create {
@@ -156,8 +205,107 @@ pub async fn run(api_url: &str, command: SandboxCommand) -> Result<()> {
             .await?;
             info!("sandbox {id} is killed in {seconds}s");
         }
+        SandboxCommand::Exec {
+            id,
+            timeout,
+            root,
+            cwd,
+            env,
+            command,
+        } => {
+            check_id(&id)?;
+            let what = format!("running a command in sandbox {id}");
+            let exec = agent::Exec {
+                root: root.as_deref(),
+                cwd: cwd.as_deref(),
+                command: &shell_command(&env, &command),
+                stdin: &stdin(),
+                limit: timeout.map(Duration::from_secs),
+            };
+            let answer = api
+                .pipe(
+                    &format!("/sandboxes/{id}/agent"),
+                    agent::exec_request(&exec),
+                    &what,
+                )
+                .await?;
+            let mut answer = agent::body_reader(answer.into_body().into_data_stream());
+            return agent::read_exec(
+                &mut answer,
+                &mut tokio::io::stdout(),
+                &mut tokio::io::stderr(),
+            )
+            .await
+            .with_context(|| format!("{what}: the guest agent misbehaved"));
+        }
+        SandboxCommand::Pull { id, path, dest } => {
+            check_id(&id)?;
+            let name = Path::new(&path)
+                .file_name()
+                .with_context(|| format!("'{path}' names no file"))?
+                .to_string_lossy();
+            let dest = dest.unwrap_or_else(|| PathBuf::from(name.into_owned()));
+            let answer = api
+                .pipe(
+                    &format!("/sandboxes/{id}/agent"),
+                    agent::get_request(&path),
+                    &format!("reaching the guest agent of sandbox {id}"),
+                )
+                .await?;
+            let mut answer = agent::body_reader(answer.into_body().into_data_stream());
+            let mut file = tokio::fs::File::create(&dest)
+                .await
+                .with_context(|| format!("creating {}", dest.display()))?;
+            let written = agent::read_file(&mut answer, &mut file).await?;
+            info!("wrote {written} bytes to {}", dest.display());
+        }
+        SandboxCommand::Push { id, source, path } => {
+            check_id(&id)?;
+            let data =
+                std::fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
+            let mode = std::fs::metadata(&source)?.permissions().mode() & 0o7777;
+            let answer = api
+                .pipe(
+                    &format!("/sandboxes/{id}/agent"),
+                    agent::put_request(&path, mode, &data),
+                    &format!("reaching the guest agent of sandbox {id}"),
+                )
+                .await?;
+            let mut answer = agent::body_reader(answer.into_body().into_data_stream());
+            agent::read_ok(&mut answer).await?;
+            info!("copied {} to {path}", source.display());
+        }
     }
-    Ok(())
+    Ok(0)
+}
+
+/// The line the guest's /bin/sh -c runs: the environment assignments, then
+/// the words of the command, each quoted to survive as one word.
+fn shell_command(env: &[(String, String)], words: &[String]) -> String {
+    env.iter()
+        .map(|(key, value)| format!("{key}={}", shell_word(value)))
+        .chain(words.iter().map(|word| shell_word(word)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Quote `word` for /bin/sh; plain words stay as they are.
+fn shell_word(word: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./,:@%^+=".contains(&b);
+    if !word.is_empty() && word.bytes().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// What standard input carries; nothing when it is a terminal.
+fn stdin() -> Vec<u8> {
+    let mut buffer = Vec::new();
+    if !std::io::stdin().is_terminal() {
+        let _ = std::io::stdin().read_to_end(&mut buffer);
+    }
+    buffer
 }
 
 /// A running service, addressed where the SDK would be.
@@ -226,7 +374,36 @@ impl Api {
         }
         value.with_context(|| format!("{what}: the answer is not JSON"))
     }
+
+    /// POST raw bytes to `path` and hand back the streaming answer.
+    async fn pipe(&self, path: &str, body: Vec<u8>, what: &str) -> Result<Answer> {
+        let body: UnsyncBoxBody<Bytes, BoxError> =
+            Full::new(Bytes::from(body)).map_err(never).boxed_unsync();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}{path}", self.base))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)?;
+        let response = self
+            .http
+            .request(request)
+            .await
+            .with_context(|| format!("{what}: cannot reach asdax at {}", self.base))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let bytes = response.into_body().collect().await?.to_bytes();
+        let message = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| value["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        bail!("{what}: {message}");
+    }
 }
+
+/// A streaming answer of the service.
+type Answer = hyper::Response<hyper::body::Incoming>;
 
 fn never(never: Infallible) -> BoxError {
     match never {}
@@ -313,6 +490,22 @@ mod tests {
         for id in ["", "..", "a/b", "x y"] {
             assert!(check_id(id).is_err(), "{id:?}");
         }
+    }
+
+    #[test]
+    fn quotes_each_word_of_a_command_once() {
+        assert_eq!(shell_word("ls"), "ls");
+        assert_eq!(shell_word("/tmp/a b.txt"), "'/tmp/a b.txt'");
+        assert_eq!(shell_word("$HOME"), "'$HOME'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word(""), "''");
+        assert_eq!(
+            shell_command(
+                &[("K".into(), "a b".into()), ("N".into(), "7".into())],
+                &["echo".into(), "two words".into(), "$X".into()]
+            ),
+            "K='a b' N=7 echo 'two words' '$X'"
+        );
     }
 
     #[test]
