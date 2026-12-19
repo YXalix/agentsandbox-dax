@@ -1,8 +1,8 @@
-# Handoff: agentsandbox-dax 架构重整（阶段 0–1 完成，阶段 2–5 待做）
+# Handoff: agentsandbox-dax 架构重整（阶段 0–2 完成，阶段 3–5 待做）
 
 - 写于 2026-12-19 13:02 CST；仓库 `/home/nashzhou/code/agentsandbox-dax`，分支 `daxfs-source-tree`。
 - **2026-12-19 更新：阶段 0–1 的全部改动已按逻辑分组提交**（见下「提交记录」）；`file`/`tmp` 空残渣已删，`.gitignore` 加了 `__pycache__/`。接手前仍先核实当前状态（git status / 测试是否仍绿）。
-- 用户全程用中文；回复用中文。
+- **2026-12-19 二更：阶段 2 完成**（bench 走 lab/agent `d6b6b6a`；osworld 拆包 `7a8a430`，见下「阶段 2 提交与遗留」）。用户全程用中文；回复用中文。
 
 ## 用户目标与已确认的决策
 
@@ -27,10 +27,16 @@
 
 - 阶段 0 ✅ guest agent + vsock + 服务中继 + CLI + lab 包（详见下）
 - 阶段 1 ✅ 8 个冒烟套件全部迁到 `lab/tests/`，旧 bash 引擎已删，`make smoke`/`smoke-all` 全绿
-- 阶段 2 ⬜ daxfs bench 改走 agent（JSON 结果、pull perf.data）；拆 3123 行的 `dev/osworld-smoke.py`
-- 阶段 3 ⬜ scripts 合并、`arch.sh` 单一架构来源；`dev/build-mkdaxfs.sh`、`kernel-ab.sh`、`rebuild-templates.sh`、`mk-testroot.sh`、`killproc.sh`、`dev/c/*.c`（现在只剩 `dev/c/daxfs-bench.c`）挪位
+- 阶段 2 ✅（2026-12-19 二更）daxfs bench 改走 lab+agent；`dev/osworld-smoke.py` 拆为 `dev/osworld/` 包。遗留一项见「阶段 2 提交与遗留」
+- 阶段 3 ⬜ scripts 合并、`arch.sh` 单一架构来源；`dev/build-mkdaxfs.sh`、`kernel-ab.sh`、`rebuild-templates.sh`、`mk-testroot.sh`、`killproc.sh` 挪位（`dev/c/*.c` 已随阶段 2 挪进 `guest/helpers/`，dev/c 已空）
 - 阶段 4 ⬜ vendored crate（`uvm-ublk`、`storage-util`）把用到部分并入 `asdax-ublk`，删 ~681 行死代码
 - 阶段 5 ⬜ 重写 AGENTS.md/README（各 ≤150 行），playbook/报告外移 `docs/`
+
+## 阶段 2 提交与遗留（2026-12-19）
+
+1. `d6b6b6a` lab: the daxfs benchmark drives its guest through the agent —— `lab/bench.py` 替代 486 行 `dev/daxfs-bench.sh`（已删）：镜像构建留 host 侧，guest 用 lab `Vm` 启动，bench 经 agent 以 `root=/mnt/root` chroot 执行、`### BENCH` 输出走 vsock 流回解析（console 不再是传输介质）；三模式保留、JSON schema 不变、旧环境变量（BENCH_MODE 等）仍作 flag 缺省；`--perf` 时 perf 从 guest 全局命名空间跑、`perf.data` 经 `agent.get` 拉回 `build/bench/perf-<tag>.data`；`dev/c/daxfs-bench.c` → `guest/helpers/daxfs-bench.c`（`tools.helper` 加 `-pthread`）。三模式实机全绿（backing-pmem cached+0；ublk buffers+303MiB；ublk-rootfs seqwrite 9.2 GiB/s + cached+290MiB，特征与 AGENTS.md 口径一致）。
+2. `7a8a430` dev: split osworld-smoke.py into dev/osworld/ —— 脚本化机械拆分（2940 非空行覆盖率断言 100% 落位、pyflakes 干净）：`common.py`（常量+解析）/`sampler.py`（HostSampler）/`report.py`（AB_CHART_SCRIPT + ReportMixin：summary/comparison/HTML/图表，只读产物可独立复用）/`stages.py`（StageMixin：六阶段+模板复用策略）/`smoke.py`（组合类+main）；`dev/osworld-smoke.py` 变薄壳（保留全部使用手册 docstring，调用方式不变）。**关键坑**：`ab_child` 原来用 `Path(__file__)` 重入自身脚本跑 ab 子进程，拆包后会指向包内模块——已显式锚回薄壳 `ROOT/"dev/osworld-smoke.py"`。验证（本机 x86_64、OSWorld 工具仅 arm64 宿主可跑，无法 e2e）：`--help`、report/check preflight 失败路径实跑、check 阶段失败产物与拆分前脚本逐字节一致（summary.json/md、run-config.json、stages.jsonl）。
+3. **遗留（原计划「模板构建/回放采样走 lab + agent」未做）**：OSWorld 的 guest 采样嵌在 suite 侧 runner（envd /metrics 经 e2b SDK），本工具只做 host 侧采样；把它改走 agent 需要动 suite runner 或产品服务路径，且 e2e 验证必须 arm64+KVM+真实镜像（本机不可行）。此决策是「无验证条件下不做行为改动」；若后续在 arm64 机器上做，建议从「replay 后用 `asdax sandbox exec/pull` 抽取 guest 内产物」这类只加不减的切片开始。
 
 ## 阶段 0 交付物（全部实机验证过）
 
@@ -62,9 +68,11 @@
 
 ## 建议的下一步（阶段 2 起点）
 
-1. `dev/daxfs-bench.sh`（486 行）+ `dev/c/daxfs-bench.c` 改为 lab 驱动：guest 里跑 bench、结果 JSON 经 `agent.get` 拉回、`BENCH_PERF=1` 时 pull `perf.data`；三模式（backing-pmem/ublk/ublk-rootfs）保留。
-2. 拆 `dev/osworld-smoke.py`：模板构建/回放采样走 lab + agent，报告独立。
-3. 之后按阶段 3→5 推进；每完成一个阶段跑一次 `make smoke-all`。
+1. 阶段 3：scripts 合并与挪位（`dev/build-mkdaxfs.sh`、`kernel-ab.sh`、`rebuild-templates.sh`、`mk-testroot.sh`、`killproc.sh`；`dev/c/` 已空可删）、`arch.sh` 单一架构来源（lab 已有 `lab/arch.py`，shell 侧仍有 `dev/smoke-env.sh` 的 case 块——注意阶段 1 后 dev 冒烟大多已删，先盘点还有谁在 source 它）。
+2. 阶段 4：vendored crate 并入 `asdax-ublk`。
+3. 阶段 5：AGENTS.md/README 重写（各 ≤150 行）、docs 外移。
+4. 每完成一个阶段跑一次 `make smoke-all`。
+5. 若在 arm64+KVM 机器上：补做阶段 2 遗留（OSWorld 采样/产物抽取走 agent，见「阶段 2 提交与遗留」#3）。
 
 ## Suggested skills
 
@@ -74,7 +82,8 @@
 ## 关键文件索引
 
 - 设计与决策：本文件 + AGENTS.md（已更新为 lab 口径，但验证 playbook 一节的改写在本次会话末刚做完、未经完整复读校对）
-- lab：`lab/{arch,agent,vm,host,ublk,tools,cli}.py`、`lab/tests/{__init__,runner,common}.py` + 8 个套件模块
+- lab：`lab/{arch,agent,vm,host,ublk,tools,cli,bench}.py`、`lab/tests/{__init__,runner,common}.py` + 8 个套件模块
+- OSWorld：`dev/osworld/{common,sampler,report,stages,smoke}.py` + `dev/osworld-smoke.py` 薄壳（使用手册在薄壳 docstring）；微基准 `guest/helpers/daxfs-bench.c`
 - agent 三端协议：`guest/agent.c` / `crates/asdax/src/agent.rs`（单测 45 全过）/ `lab/agent.py`
 - 产品测试：`crates/asdax/tests/{agent_smoke,cow_isolation_smoke}.rs` + `tests/common/mod.rs`
 - 调试脚本（gitignore 区，可删）：`build/poc-agent/`（`dsess.sh` 私有 serve 会话、`qmp.py`）、`build/timing*.py`
