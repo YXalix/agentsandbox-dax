@@ -585,13 +585,18 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (!info->overlay)
 		return -EROFS;
 
-	/* Serialize against concurrent write() on the same inode (size
-	 * updates) and hold the overlay mutex across the mutation sequence. */
-	inode_lock(inode);
+	/*
+	 * No inode_lock here.  Every caller that changes the size holds
+	 * i_rwsem already, and so does vfs_utimes(): taking it again would
+	 * deadlock the task in D state (utimensat on a daxfs file, i.e. mv
+	 * across filesystems or touch on an existing file, used to hang
+	 * PID 1 at boot).  Against write() the overlay mutex is enough:
+	 * writers serialize on i_rwsem among themselves and only touch the
+	 * size field of the inode entry, atomically.
+	 */
 	daxfs_ovl_lock(info);
 	ret = __daxfs_setattr(idmap, dentry, attr);
 	daxfs_ovl_unlock(info);
-	inode_unlock(inode);
 	return ret;
 }
 
