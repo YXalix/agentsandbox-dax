@@ -20,7 +20,10 @@ compares the two.
 
 MemFree is read once it has stopped moving: a burst of buffered block
 writes leaves it tens of MiB low for some seconds, and mkfs is such a
-burst.
+burst.  The write/fault deltas wobble a couple of MiB with guest churn
+even after that, so the materialization claim is judged on the median of
+three fresh 256 MiB ranges — the first fault of a range is unrepeatable,
+so each round faults its own file.
 """
 
 import os
@@ -65,7 +68,11 @@ def per_gib(kernel: str, work: Work) -> int:
 
 
 def faulting(kernel: str, work: Work) -> dict:
-    """MemFree through mkfs, a DAX mount, a 256 MiB write and its mmap faults."""
+    """MemFree through mkfs, a DAX mount, and three fresh 256 MiB
+    write+fault rounds.  Each round faults its own file — a range's first
+    fault materializes once, so the round is what cannot repeat.  The
+    median carries the assertion; MemFree deltas wobble with guest churn.
+    """
     with guest(
         NAME,
         memory="1G",
@@ -80,15 +87,25 @@ def faulting(kernel: str, work: Work) -> dict:
         drop_caches(agent)
         points = {"boot": settled(agent)}
         agent.check("sh", "-c", "echo pmem-dax-works > /pm/hello.txt")
-        agent.check("dd", "if=/dev/zero", "of=/pm/big.bin", "bs=1M", "count=256")
-        drop_caches(agent)
-        points["write"] = settled(agent)
-        agent.check("/faultfile", "/pm/big.bin")
-        drop_caches(agent)
-        points["fault"] = settled(agent)
-        agent.check("/faultfile", "/pm/big.bin")
-        drop_caches(agent)
-        points["again"] = settled(agent)
+        rounds = []
+        for i in range(3):
+            name = f"big-{i}.bin"
+            agent.check("dd", "if=/dev/zero", "of=/pm/" + name, "bs=1M", "count=256")
+            drop_caches(agent)
+            write = settled(agent)
+            agent.check("/faultfile", "/pm/" + name)
+            drop_caches(agent)
+            fault = settled(agent)
+            agent.check("/faultfile", "/pm/" + name)
+            drop_caches(agent)
+            again = settled(agent)
+            rounds.append({"write": write, "fault": fault, "again": again})
+            print(
+                f"### round {i}: faulting 256 MiB cost {(write - fault) / MIB:+.1f} MiB, "
+                f"second pass {(fault - again) / MIB:+.1f} MiB"
+            )
+        rounds.sort(key=lambda r: r["write"] - r["fault"])
+        points.update(rounds[1])  # the median round
         content = agent.check("cat", "/pm/hello.txt").text()
         need(content == "pmem-dax-works\n", f"the DAX mount read back {content!r}")
         return points
@@ -121,8 +138,8 @@ def run(argv=None) -> None:
         points = faulting(image, work)
         paid = points["write"] - points["fault"]
         print(
-            f"### faulting 256 MiB through mmap cost {paid / MIB:.1f} MiB "
-            f"(16 KiB per MiB would be 4.0), a second pass "
+            f"### faulting 256 MiB through mmap cost {paid / MIB:.1f} MiB (median of 3; "
+            f"16 KiB per MiB would be 4.0), a second pass "
             f"{(points['fault'] - points['again']) / MIB:+.1f} MiB"
         )
         need(1 * MIB <= paid <= 8 * MIB, "faulting 256 MiB did not cost the expected ~4 MiB of struct pages")
