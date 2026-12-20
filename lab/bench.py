@@ -1,9 +1,8 @@
 """The daxfs performance benchmark, driven through the lab guest agent.
 
 Same guest workload in two shapes (`--mode`, env `BENCH_MODE`).  The
-"ublk" name means the product's ublk baseline; a former daxfs-over-ublk
-shape carried that name before and was removed (old logs keep the old
-meaning — tell runs apart by their mode field + timestamp):
+"ublk" name means the product's ublk baseline; a removed
+daxfs-over-ublk shape previously carried it:
 
   backing-pmem (default, no root) — daxfs, both halves in pmem: region.raw
       holds super/metadata/overlay/pcache, backing.img the base file data.
@@ -30,9 +29,9 @@ profile the write and fault paths; perf.data is pulled out with
 
 Env fallbacks: BENCH_MODE, BENCH_LABEL, BENCH_ITERS, BENCH_CONC_THREADS,
 BENCH_PERF=1, SMP, CPU.  Results land in
-build/bench/daxfs-bench-<label>-<ts>.{json,log}, same JSON schema as the
-bash driver this replaces.  Measurement, not assertion: only missing
-numbers, a failed verify flag or a dead guest count as failure.
+build/bench/daxfs-bench-<label>-<ts>.{json,log}.  Measurement, not
+assertion: only missing numbers, a failed verify flag or a dead guest
+count as failure.
 """
 
 import argparse

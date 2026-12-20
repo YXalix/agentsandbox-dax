@@ -43,7 +43,7 @@ with guest(name, memory=..., pmem=[(path, ro)], disks=[...], files={...}) as vm:
 `make bench-daxfs`（= `python3 -m lab bench`，`lab/bench.py` 驱动；`BENCH_LABEL=<名字>`/`--label` 打标签，`BENCH_MODE`/`--mode` = `backing-pmem|ublk-rootfs` 选形态，结果写 `build/bench/daxfs-bench-<label>-<ts>.{json,log}`，JSON schema 与旧 bash 驱动一致）。
 
 - `backing-pmem` 免 root（daxfs 双 pmem 直映射）；`ublk` 需 root（**产品 ublk 基线**：单层可写 ext4 根直接挂 /dev/vda，无 daxfs 无 pmem，`mkfs.ext4 -d` 灌树、daemon `create_loop read_only:false`）。两模式同 workload 同测试直接对拍；bench 的 `ublk` 与 OSWorld 的 `--mode ublk` 同义。
-- 历史注意：旧 bench 形态 `ublk`（daxfs + backing 走只读 O_DIRECT loop + pcache/kernel_read）已删除、名字复用给产品基线——**历史 `build/bench/*.json` 里 mode:"ublk" 指旧 daxfs 形态**，对拍时按时间戳区分。
+- 旧 bench 形态 `ublk`（daxfs + backing 走只读 O_DIRECT loop + pcache/kernel_read）已删除，名字现指产品 ublk 基线；bench 产物在 `build/` 下不入库，仓库内不存在历史 JSON 歧义。
 - 镜像构建在 host 侧（busybox 树 + 数据 + `mkdaxfs`/`mkfs.ext4`），guest 用 lab `Vm` 启动后 image 挂 `/mnt/root`、bench 经 agent 以 `root=/mnt/root` chroot 执行；`### BENCH` 输出走 vsock 流回并解析，console 不再是传输介质（dmesg 戳串行问题消失）。
 - guest 端微基准在 `guest/helpers/daxfs-bench.c`（经 `lab.tools.helper` 编译，helper 已加 `-pthread`）：seqread（base read()）、mmapread/mmappriv（MAP_SHARED PFN 直插 vs MAP_PRIVATE 每故障拷贝的 faults/s）、seqwrite（新文件 copy-up）、overwrite（base 文件写覆盖）、concwrite（多线程写不同文件 + 读回校验，`BENCH_CONC_THREADS`/`--conc-threads` 可调）、recycle（6 轮建/写/删同一池预算，无回收会 ENOSPC）、statwalk（open+fstat+close），并采样读后 guest page cache 增量。
 - **判定只看退出码**（缺数据/命令失败/verify 失败才失败），数值是测量不是断言；对比时注意 ext4 基线的读写大数字是 guest page cache 现象（稳态读要常驻 cache、写延迟回写，memory 代价见读后增量采样），daxfs 的数字是零缓存直通的真实代价。
@@ -77,7 +77,7 @@ daxfs 长期性能工作的统一方案。约束背景：agent 沙箱时代一�
 | L3 e2e | SWE-bench replay、OSWorld ab、多沙箱 memory-bench | 已有全套 | 轨迹 wall、每沙箱 RAM、吞吐 |
 | L4 资源 | 读后 page cache 增量（bench 已采样）、vmemmap materialized 计数、MemFree 差、host 单份驻留 | 方法论已有（`pmem_vmemmap`/`daxfs_share` 套件） | MiB / 计数 |
 
-形态（`--mode`，同一套 workload 打全部形态；**`ublk` = 产品 ublk 基线**，与 OSWorld 同义，历史注意见上）：
+形态（`--mode`，同一套 workload 打全部形态；**`ublk` = 产品 ublk 基线**，与 OSWorld 同义）：
 
 - `backing-pmem`：daxfs 双 pmem 直映射，免 root——daxfs 本征性能。
 - `ublk`：产品 ublk 基线，page-cache 型 ext4——读写大数字含缓存现象，内存代价看 L4 读后增量。
