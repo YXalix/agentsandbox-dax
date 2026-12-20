@@ -6,6 +6,7 @@
 - **2026-12-19 三更：阶段 3 完成**（`5bd13af` scripts 挪位 + `scripts/arch.sh` 单一架构来源，见下「阶段 3 提交与要点」）。
 - **2026-12-19 四更：阶段 4 完成**（`fd7bf8e` vendored crate 并入 asdax-ublk，见下「阶段 4 提交与要点」）。workspace 只剩 `asdax` + `asdax-ublk` 两个 crate。
 - **2026-12-19 五更：阶段 5 完成**（AGENTS.md/README 重写各 ≤150 行 + docs 外移，见下「阶段 5 提交与要点」）。架构重整五个阶段全部收尾。
+- **2026-12-20 六更：阶段 2 遗留补做完成**（OSWorld 架构解锁 x86_64 + guest 采样走 agent，见下「阶段 2 遗留补做（2026-12-20）」）。改动未提交。
 
 ## 用户目标与已确认的决策
 
@@ -66,7 +67,17 @@
 
 1. `d6b6b6a` lab: the daxfs benchmark drives its guest through the agent —— `lab/bench.py` 替代 486 行 `dev/daxfs-bench.sh`（已删）：镜像构建留 host 侧，guest 用 lab `Vm` 启动，bench 经 agent 以 `root=/mnt/root` chroot 执行、`### BENCH` 输出走 vsock 流回解析（console 不再是传输介质）；三模式保留、JSON schema 不变、旧环境变量（BENCH_MODE 等）仍作 flag 缺省；`--perf` 时 perf 从 guest 全局命名空间跑、`perf.data` 经 `agent.get` 拉回 `build/bench/perf-<tag>.data`；`dev/c/daxfs-bench.c` → `guest/helpers/daxfs-bench.c`（`tools.helper` 加 `-pthread`）。三模式实机全绿（backing-pmem cached+0；ublk buffers+303MiB；ublk-rootfs seqwrite 9.2 GiB/s + cached+290MiB，特征与 AGENTS.md 口径一致）。
 2. `7a8a430` dev: split osworld-smoke.py into dev/osworld/ —— 脚本化机械拆分（2940 非空行覆盖率断言 100% 落位、pyflakes 干净）：`common.py`（常量+解析）/`sampler.py`（HostSampler）/`report.py`（AB_CHART_SCRIPT + ReportMixin：summary/comparison/HTML/图表，只读产物可独立复用）/`stages.py`（StageMixin：六阶段+模板复用策略）/`smoke.py`（组合类+main）；`dev/osworld-smoke.py` 变薄壳（保留全部使用手册 docstring，调用方式不变）。**关键坑**：`ab_child` 原来用 `Path(__file__)` 重入自身脚本跑 ab 子进程，拆包后会指向包内模块——已显式锚回薄壳 `ROOT/"dev/osworld-smoke.py"`。验证（本机 x86_64、OSWorld 工具仅 arm64 宿主可跑，无法 e2e）：`--help`、report/check preflight 失败路径实跑、check 阶段失败产物与拆分前脚本逐字节一致（summary.json/md、run-config.json、stages.jsonl）。
-3. **遗留（原计划「模板构建/回放采样走 lab + agent」未做）**：OSWorld 的 guest 采样嵌在 suite 侧 runner（envd /metrics 经 e2b SDK），本工具只做 host 侧采样；把它改走 agent 需要动 suite runner 或产品服务路径，且 e2e 验证必须 arm64+KVM+真实镜像（本机不可行）。此决策是「无验证条件下不做行为改动」；若后续在 arm64 机器上做，建议从「replay 后用 `asdax sandbox exec/pull` 抽取 guest 内产物」这类只加不减的切片开始。
+3. **遗留（原计划「模板构建/回放采样走 lab + agent」未做）**：已于 2026-12-20 补做（见「阶段 2 遗留补做（2026-12-20）」）——当时「必须 arm64+KVM」的判断不成立：OSWorld 官方镜像/轨迹池双架构，本 x86_64+KVM 开发机即可 e2e。
+
+## 阶段 2 遗留补做（2026-12-20，未提交）
+
+用户指出「OSWorld 同样支持 x86」；核实成立：suite 官方双架构（`osworld-official-amd64:latest` 匿名可拉 9.02 GiB，`replays-x86` 18 条轨迹，runner `prepare.py` 按 `platform.machine()` 自动选池），障碍只在 `dev/osworld` 的 4 处 aarch64 硬编码。
+
+1. **A 架构解锁**（arm64 行为不变）：`stages.py` preflight 门改经 `lab/arch.py`（x86 且无 KVM 报错）、`select_trajectory` 按 `dataset.yaml` 的 `trajectory_dirs` 映射选池、模板新鲜度/`sampler.py` 的 QEMU 名随架构；`common.py` 负责把 ROOT 挂上 sys.path；`configuration()` 加 `guest_arch`；薄壳 docstring 与 `docs/{osworld-single-trace,verification-playbook}.md` 口径同步。
+2. **C agent 采样通道（只加不减）**：新模块 `dev/osworld/agent_sampler.py`——host 侧经 `POST /sandboxes/{id}/agent` 直读 guest `/proc/meminfo /proc/vmstat`（EXEC 线格式与 `agent.rs exec_request` 一致），沙箱/cid 从 QEMU cmdline（`guest-cid=`、`sandboxes/<id>/`）发现；`OSWORLD_AGENT_SAMPLE=0` 关闭，失败只计数不阻塞；输出 `agent-guest-metrics.csv` / `benchmark-agent-guest-metrics.csv`；report 把两通道按 wall_ts 最近邻对齐写进 summary。
+3. **B x86 e2e（全部 PASSED）**：本机 pmem 模式 check→build（拉 amd64 镜像建 `osworld-smoke` 模板，GNOME 在 x86 内核一次点着，config 无需改）→mock→replay→bench(ratios=1)→report 全绿，产物在 `build/osworld-smoke/runs/x86-stage2/pmem/`。
+4. **等价性证据**：MemTotal 两通道逐对严格相等（0 mismatch）；`mem_used` 差值随采样 gap 线性增长（churn 97-228 MiB/s 的窗口内 gap≈0 对齐对差值中位 ~1.8 MiB ≈0.2%），是相位错开的 0.5s 双通道的时间漂移而非口径误差。
+5. **坑与规程**：`sudo -n -E` 不保 PATH，要 `sudo -n env "PATH=$PATH" "HOME=$HOME"`；root 跑完要 kill `build/state/ublk-daemon.pid`（CLI 拉起的 daemon serve 不会关）+ 删 stale sock + `sudo chown -R` 回 build/target；协议对拍可在宿主直跑 `build/bin/agent-<arch> vsock <port>` 用 `AF_VSOCK` CID=1（VMADDR_CID_LOCAL）loopback 做，不需要 VM。
 
 ## 阶段 0 交付物（全部实机验证过）
 
