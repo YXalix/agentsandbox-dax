@@ -1,6 +1,6 @@
 """The daxfs performance benchmark, driven through the lab guest agent.
 
-Same guest workload in two shapes (`--mode`, env `BENCH_MODE`).  The
+Same guest workload in three shapes (`--mode`, env `BENCH_MODE`).  The
 "ublk" name means the product's ublk baseline; a removed
 daxfs-over-ublk shape previously carried it:
 
@@ -12,20 +12,32 @@ daxfs-over-ublk shape previously carried it:
       image on a rw ublk loop as the whole root (`aenv_root=ublk`-style
       single layer; no daxfs, no pmem).  Same workload tree, so every
       number measures the plain block-device filesystem path.
+  pmem-ext4-dax (no root) — the DAX-framework peer baseline: the same
+      prebuilt ext4 image, but as a virtio-pmem namespace mounted
+      `-o dax`, so ext4 walks the kernel DAX core (fsdax, PMD faults,
+      fault-around) instead of a block device.  This is the comparator
+      daxfs never had: same inode operations, DAX-core fault machinery.
 
 The guest-side microbenchmarks live in guest/helpers/daxfs-bench.c
 (seqread, mmapread, mmappriv, seqwrite, overwrite, concwrite, recycle,
-statwalk).  Each runs through the agent with the image as root and its
-`### BENCH` lines stream back over vsock — the console is no longer the
-transport, so dmesg can no longer garble the results.  With `--perf`
-(env `BENCH_PERF=1`) the host perf binary ships inside the image and,
-after the plain metrics, perf stat + perf record + ftrace function_graph
-profile the write and fault paths; perf.data is pulled out with
-`agent.get`.
+statwalk, exec-cold, open-tree).  Each runs through the agent with the
+image as root and its `### BENCH` lines stream back over vsock — the
+console is no longer the transport, so dmesg can no longer garble the
+results.  With `--perf` (env `BENCH_PERF=1`) the host perf binary ships
+inside the image and, after the plain metrics, perf stat + perf record +
+ftrace function_graph profile the write and fault paths; perf.data is
+pulled out with `agent.get`.
 
     python3 -m lab bench [--image Image] [--mode MODE] [--label NAME]
                          [--iters N] [--conc-threads N] [--perf]
                          [--smp N] [--cpu MODEL] [--timeout S]
+    python3 -m lab bench pin <run.json> [--force]
+    python3 -m lab bench compare <baseline.json|slug> <candidate.json>
+
+`pin` promotes a run to the baseline for its label+mode under
+build/bench/baselines/; `compare` pairs two runs by benchmark, derives
+the noise band from the baseline's per-iteration spread (no hand-set
+thresholds), and exits nonzero when the candidate regressed beyond it.
 
 Env fallbacks: BENCH_MODE, BENCH_LABEL, BENCH_ITERS, BENCH_CONC_THREADS,
 BENCH_PERF=1, SMP, CPU.  Results land in
@@ -35,6 +47,7 @@ count as failure.
 """
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -54,7 +67,7 @@ from .ublk import UblkDaemon, UblkError
 from .vm import Vm, VmError
 
 MARKER = "daxfs-bench-v1"
-MODES = ("backing-pmem", "ublk")
+MODES = ("backing-pmem", "ublk", "pmem-ext4-dax")
 SEQ_MIB = 256
 OVER_MIB = 32
 WRITE_MIB = 48
@@ -65,9 +78,12 @@ ROOTFS_SIZE = 768 << 20
 PMEM_ALIGN = 128 << 20
 """The metrics a complete run must have produced."""
 EXPECTED = (
-    "seqread", "mmapread-faults", "mmappriv-faults", "overwrite",
+    "seqread", "mmapread-faults", "mmapread-minflt", "mmappriv-faults",
+    "mmappriv-minflt", "overwrite",
     "seqwrite", "concwrite", "concwrite-verify", "recycle",
     "recycle-verify", "statwalk",
+    "exec-cold", "exec-cold-minflt", "exec-cold-majflt",
+    "open-tree", "open-tree-minflt", "open-tree-majflt",
 )
 ITER_RE = re.compile(r"### BENCH-ITER (\S+) (\d+) ([0-9.]+)")
 BENCH_RE = re.compile(r"### BENCH (\S+) (\S+) (\S+)\s*$")
@@ -105,6 +121,9 @@ class Run:
         self.log_path = os.path.join(self.outdir, stem + ".log")
         self.json_path = os.path.join(self.outdir, stem + ".json")
         self._log = None
+        self.after_reads: Optional[Dict[str, int]] = None
+        self.perf_files: Dict[str, str] = {}
+        self.perf_env: Optional[Dict[str, str]] = None
         self.image_md5 = ""
 
     # ---- log --------------------------------------------------------------
@@ -149,11 +168,11 @@ class Run:
             print("### SKIP: /dev/vhost-vsock is not writable", file=sys.stderr)
             print("### HINT: modprobe vhost_vsock", file=sys.stderr)
             raise SystemExit(97)
-        if self.args.mode != "backing-pmem" and os.geteuid() != 0:
-            print(f"### SKIP: --mode {self.args.mode} needs root (ublk devices)", file=sys.stderr)
+        if self.args.mode == "ublk" and os.geteuid() != 0:
+            print("### SKIP: --mode ublk needs root (ublk devices)", file=sys.stderr)
             print("### HINT: rerun as root", file=sys.stderr)
             raise SystemExit(97)
-        if self.args.mode != "ublk":
+        if self.args.mode == "backing-pmem":
             need("build/bin/mkdaxfs", "make daxfs")
         elif shutil.which("mkfs.ext4") is None:
             print("### SKIP: mkfs.ext4 missing", file=sys.stderr)
@@ -177,7 +196,8 @@ class Run:
             f.write(MARKER + "\n")
         shutil.copy2(tools.helper("daxfs-bench"), os.path.join(src, "bench"))
         if self.args.perf:
-            _perf_kit(src, self.log)
+            self.perf_files = _perf_kit(src, self.log)
+            self.perf_env = {"LD_LIBRARY_PATH": "/usr/lib"}
         # Deterministic data so A/B runs see the same bytes (content does
         # not matter for timing, but keep runs comparable).
         with open("/dev/urandom", "rb") as rnd:
@@ -193,7 +213,7 @@ class Run:
         """Per mode: a split daxfs image, or the single ext4 baseline."""
         region, backing = work.path("region.raw"), work.path("backing.img")
         mkfs_log = work.path("mkfs.log")
-        if self.args.mode == "ublk":
+        if self.args.mode in ("ublk", "pmem-ext4-dax"):
             with open(backing, "wb") as f:
                 f.truncate(ROOTFS_SIZE)
             with open(mkfs_log, "wb") as err:
@@ -204,8 +224,10 @@ class Run:
                     )
                 except subprocess.CalledProcessError as error:
                     raise BenchError(f"mkfs.ext4 failed; its log is {mkfs_log}") from error
-            self.log(f"### mode={self.args.mode} ext4 rootfs={os.path.getsize(backing)} bytes "
-                     "(single-layer rw baseline)")
+            where = ("on a rw ublk loop (single-layer rw baseline)"
+                     if self.args.mode == "ublk" else
+                     "as a virtio-pmem namespace mounted -o dax (DAX core baseline)")
+            self.log(f"### mode={self.args.mode} ext4 rootfs={os.path.getsize(backing)} bytes {where}")
             return {"root": backing}
         # daxfs split image.  Write tests unlink their files and the kernel
         # reclaims overlay pages/slots (destroy_inode purge), so pool use
@@ -239,6 +261,8 @@ class Run:
         pmem, disks = [], []
         if args.mode == "backing-pmem":
             pmem = [(images["region"], False), (images["backing"], True)]
+        elif args.mode == "pmem-ext4-dax":
+            pmem = [(images["root"], False)]
         else:
             disks = [(loop[1], False)]
         cpu = args.cpu
@@ -249,6 +273,7 @@ class Run:
         return Vm(
             "daxfs-bench", memory="1G", smp=args.smp, cpu=cpu,
             kernel=args.image, pmem=pmem, disks=disks,
+            files=self.perf_files,
             replace=True, boot_timeout=300.0,
         )
 
@@ -258,6 +283,10 @@ class Run:
         mode = self.args.mode
         if mode == "ublk":
             agent.check("mount", "-t", "ext4", "/dev/vda", "/mnt/root")
+        elif mode == "pmem-ext4-dax":
+            # The namespace is /dev/pmem0 in PCI order; -o dax puts every
+            # inode on the DAX core (fsdax), fault-around and PMD included.
+            agent.check("mount", "-t", "ext4", "-o", "dax", "/dev/pmem0", "/mnt/root")
         else:
             (base, size), (data, data_size) = pmem_namespaces(agent)
             agent.check(
@@ -280,7 +309,10 @@ class Run:
         """Run every microbenchmark, streaming its output into the log.
 
         Returns the names whose command failed; the parse of what did come
-        out happens once the run is over."""
+        out happens once the run is over.  Right after mmappriv (the last
+        read-only bench over data) the guest memory is sampled: exec-cold
+        drops caches every iteration and would otherwise wipe the
+        read-populated page cache before the after-reads sample lands."""
         runs = [
             ("seqread", ("/data/seq.bin", SEQ_MIB, iters)),
             ("mmapread", ("/data/seq.bin", SEQ_MIB, iters)),
@@ -293,6 +325,10 @@ class Run:
             # would ENOSPC by round 6).
             ("recycle", ("/tmp/rc", 16, 4, 6)),
             ("statwalk", ("/data/tree", TREE_FILES, iters)),
+            # Last: exec-cold drops caches every iteration, so nothing
+            # after it would measure a warm state.
+            ("exec-cold", ("/bin/busybox", "true", iters)),
+            ("open-tree", ("/data/tree", iters)),
         ]
         failed = []
         tee = _Tee(self._log, sys.stdout.buffer)
@@ -305,6 +341,9 @@ class Run:
             if code != 0:
                 failed.append(name)
                 self.log(f"### BENCH-ERR {name} rc={code}")
+            if name == "mmappriv":
+                self.after_reads = meminfo(agent)
+                self.log("### MEM-AFTER-READS " + self.memory_line(self.after_reads))
         return failed
 
     @staticmethod
@@ -319,7 +358,7 @@ class Run:
         paths, so its own output never lands in the filesystem being
         measured; the recorded profiles are pulled out with agent.get."""
         perf, bench = "/mnt/root/bin/perf", "/mnt/root/bench"
-        version = agent.exec(perf, "--version")
+        version = agent.exec(perf, "--version", env=self.perf_env)
         self.log(f"### PERF-KIT {version.text().strip() or f'rc={version.code}'}")
 
         arch_perfmon = agent.exec("sh", "-c", "grep -c arch_perfmon /proc/cpuinfo || true").text().strip()
@@ -336,16 +375,19 @@ class Run:
             self.log("### PERF-PMU no (software events: cpu-clock sampling)")
 
         self._perf_stat(agent, perf, bench, events)
+        # Big enough to out-sample the noise: cpu-clock at 997 Hz needs a
+        # few hundred ms of work for a usable hotspot table.
         self._perf_record(agent, perf, bench, rec, "seqwrite",
-                          ("seqwrite", "/mnt/root/tmp/pw", 256, 2), outdir)
+                          ("seqwrite", "/mnt/root/tmp/pw", 256, 4), outdir)
         self._perf_record(agent, perf, bench, rec, "mmapread",
-                          ("mmapread", "/mnt/root/data/seq.bin", 64, 1), outdir)
+                          ("mmapread", "/mnt/root/data/seq.bin", 256, 4), outdir)
         self._ftrace(agent, bench)
 
     def _perf_stat(self, agent, perf: str, bench: str, events: str) -> None:
         code = agent.exec(
             perf, "stat", "-e", events, "-o", "/tmp/ow.stat",
-            "--", bench, "seqwrite", "/mnt/root/tmp/pw", "32", "1", timeout=600,
+            "--", bench, "seqwrite", "/mnt/root/tmp/pw", "32", "1",
+            env=self.perf_env, timeout=600,
         ).code
         if code != 0:
             self.log(f"### PERF-ERR stat-seqwrite rc={code}")
@@ -358,12 +400,14 @@ class Run:
         data = f"/tmp/{tag}.data"
         code = agent.exec(
             perf, "record", "-F", "997", "-g", *rec, "-o", data,
-            "--", bench, *(str(a) for a in workload), timeout=900,
+            "--", bench, *(str(a) for a in workload),
+            env=self.perf_env, timeout=900,
         ).code
         if code != 0:
             self.log(f"### PERF-ERR rec-{tag} rc={code}")
             return
-        report = agent.exec(perf, "report", "--stdio", "--no-children", "-i", data, timeout=300)
+        report = agent.exec(perf, "report", "--stdio", "--no-children", "-i", data,
+                            env=self.perf_env, timeout=300)
         rows = [line for line in report.text().splitlines()
                 if re.match(r"^ *[0-9]+\.[0-9]+% ", line)][:20]
         for line in rows:
@@ -435,15 +479,18 @@ class Run:
         with open(self.json_path, "w") as f:
             json.dump(res, f, indent=1)
         pc = meta.get("page_cache_after_reads", {})
+        pcb = meta.get("page_cache_after_benches", {})
         pc_str = ("cached+%dMiB buffers+%dMiB after reads"
                   % (pc.get("Cached", 0) // 1024, pc.get("Buffers", 0) // 1024))
+        if pcb:
+            pc_str += "; after benches cached+%dMiB" % (pcb.get("Cached", 0) // 1024)
         self.log(f"### daxfs bench — {self.args.label} [{self.args.mode}] "
                  f"({meta.get('kernel', '?')}, {meta.get('accel', '?')}, {pc_str})")
         for name in order:
             entry = res["results"][name]
             value = entry.get("median", entry.get("value"))
             unit = entry.get("unit") or ""
-            if name in ("mmapread-faults", "mmappriv-faults", "statwalk"):
+            if name in ("mmapread-faults", "mmappriv-faults", "statwalk", "open-tree"):
                 value, unit = value / 1000.0, "K" + unit
             extra = ""
             if name.endswith("-verify"):
@@ -462,30 +509,199 @@ class Run:
         return entry
 
 
-def _perf_kit(src: str, log) -> None:
+# ---- pin & compare -------------------------------------------------------
+BASELINES_DIR = os.path.join(ROOT, "build", "bench", "baselines")
+
+
+def _entry_value(entry: dict):
+    """Median of the iterations when there are any, else the single value."""
+    return entry["median"] if "median" in entry else entry.get("value")
+
+
+def _noise_band(entry: dict) -> Optional[float]:
+    """The baseline's own relative spread (max-min over median): the noise
+    band a candidate must beat — no hand-set thresholds.  None when the
+    run has fewer than two iterations, i.e. no band can be derived."""
+    iters = entry.get("iters") or []
+    median = _entry_value(entry)
+    if len(iters) < 2 or not median:
+        return None
+    return (max(iters) - min(iters)) / median
+
+
+def _direction(unit: Optional[str]) -> Optional[int]:
+    """+1 higher is better (throughput), -1 lower is better (latency),
+    0 must stay equal (verify flags), None unknown — reported, not gated."""
+    if unit and unit.endswith("/s"):
+        return 1
+    if unit == "ms":
+        return -1
+    if unit == "bool":
+        return 0
+    return None
+
+
+def _fmt(value, unit: str) -> str:
+    if value is None:
+        return "-"
+    return ("1" if value else "0") if unit == "bool" else f"{value:.1f}"
+
+
+def pin_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lab bench pin",
+        description="promote a bench run to the baseline for its label+mode "
+                    f"under {os.path.relpath(BASELINES_DIR, ROOT)}/",
+    )
+    parser.add_argument("run", help="a bench result JSON (build/bench/daxfs-bench-*.json)")
+    parser.add_argument("--force", action="store_true",
+                        help="overwrite the existing baseline for this slug")
+    args = parser.parse_args(argv)
+    if not os.path.exists(args.run):
+        print(f"lab bench pin: no such run {args.run}", file=sys.stderr)
+        return 1
+    with open(args.run) as f:
+        data = json.load(f)
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_",
+                  f"{data.get('label', 'run')}-{data.get('meta', {}).get('mode', '?')}")
+    os.makedirs(BASELINES_DIR, exist_ok=True)
+    dest = os.path.join(BASELINES_DIR, slug + ".json")
+    if os.path.exists(dest) and not args.force:
+        print(f"### baseline '{slug}' is already pinned; pass --force to re-pin",
+              file=sys.stderr)
+        return 1
+    shutil.copy2(args.run, dest)
+    print(f"### pinned {os.path.basename(args.run)} -> "
+          f"{os.path.relpath(dest, ROOT)} (image {data.get('image_md5', '?')[:12]})")
+    return 0
+
+
+def compare_main(argv: Sequence[str]) -> int:
+    """Pair two runs by benchmark and judge the candidate: a regression is
+    an adverse median move beyond the baseline's own noise band; single-shot
+    baselines carry no band and are reported unjudged.  Exit 1 on any
+    regression or schema mismatch, so a CI gate can call it directly."""
+    parser = argparse.ArgumentParser(
+        prog="lab bench compare",
+        description="pair two bench runs by benchmark; noise band from the "
+                    "baseline's own repeats; exit 1 on a regression beyond it",
+    )
+    parser.add_argument("baseline", help="a result JSON, or a slug pinned under build/bench/baselines/")
+    parser.add_argument("candidate", help="the run to judge (a result JSON)")
+    args = parser.parse_args(argv)
+
+    base_path, from_baselines = args.baseline, False
+    if not os.path.exists(base_path):
+        base_path = os.path.join(BASELINES_DIR, args.baseline + ".json")
+        from_baselines = True
+    if not os.path.exists(base_path):
+        print(f"lab bench compare: no baseline '{args.baseline}' (no file, no slug)",
+              file=sys.stderr)
+        if os.path.isdir(BASELINES_DIR):
+            pinned = sorted(os.path.basename(p)[:-5] for p in glob.glob(os.path.join(BASELINES_DIR, "*.json")))
+            if pinned:
+                print("pinned baselines: " + ", ".join(pinned), file=sys.stderr)
+        return 1
+    if not os.path.exists(args.candidate):
+        print(f"lab bench compare: no such candidate run {args.candidate}", file=sys.stderr)
+        return 1
+    with open(base_path) as f:
+        base = json.load(f)
+    with open(args.candidate) as f:
+        cand = json.load(f)
+    results_a, results_b = base.get("results", {}), cand.get("results", {})
+
+    def head(tag: str, run: dict, path: str) -> str:
+        return (f"### {tag:9s} {run.get('label', '?')} [{run.get('meta', {}).get('mode', '?')}] "
+                f"{path} (image {run.get('image_md5', '?')[:12]})")
+
+    print(head("baseline", base, os.path.relpath(base_path, ROOT)))
+    print(head("candidate", cand, os.path.relpath(args.candidate, ROOT)))
+    if from_baselines:
+        image = os.path.join(ROOT, "build", "kernel", "Image")
+        if os.path.exists(image):
+            with open(image, "rb") as f:
+                current = hashlib.md5(f.read()).hexdigest()
+            if base.get("image_md5") != current:
+                print(f"### note: the pinned baseline was taken on image "
+                      f"{base.get('image_md5', '?')[:12]}, current build/kernel/Image is "
+                      f"{current[:12]} — an intended kernel A/B, or a stale baseline "
+                      f"to re-pin (`lab bench pin --force`)?")
+
+    print(f"  {'benchmark':<20} {'unit':<9} {'baseline':>14} {'candidate':>14} "
+          f"{'delta':>9} {'band':>8}  verdict")
+    regressed = improved = 0
+    for name in sorted(set(results_a) | set(results_b)):
+        entry_a, entry_b = results_a.get(name), results_b.get(name)
+        unit = ((entry_b or entry_a) or {}).get("unit") or ""
+        if entry_a is None or entry_b is None:
+            verdict = "missing"
+            regressed += 1
+        else:
+            va, vb = _entry_value(entry_a), _entry_value(entry_b)
+            direction = _direction(unit)
+            band = _noise_band(entry_a)
+            delta = None
+            if direction == 0:
+                verdict = "ok" if vb else "regressed"
+                regressed += verdict == "regressed"
+            else:
+                if va and vb is not None:
+                    delta = (vb - va) / va
+                if direction is None or delta is None:
+                    verdict = "info"
+                elif band is None:
+                    verdict = "no-band"
+                else:
+                    adverse = delta < 0 if direction > 0 else delta > 0
+                    if abs(delta) > band:
+                        verdict = "regressed" if adverse else "improved"
+                        regressed += adverse
+                        improved += not adverse
+                    else:
+                        verdict = "flat"
+            print(f"  {name:<20} {unit:<9} {_fmt(va, unit):>14} {_fmt(vb, unit):>14} "
+                  f"{'' if delta is None else f'{delta * 100:+.1f}%':>9} "
+                  f"{'' if band is None else f'±{band * 100:.1f}%':>8}  {verdict}")
+        if verdict == "missing":
+            side = "baseline" if entry_a is None else "candidate"
+            print(f"  {name:<20} {unit:<9} {'-':>14} {'-':>14} {'-':>9} {'-':>8}  "
+                  f"missing in {side}")
+    others = len(set(results_a) | set(results_b)) - regressed - improved
+    status = "REGRESSED" if regressed else "OK"
+    print(f"### verdict: {status} — {regressed} regressed, {improved} improved, "
+          f"{others} flat/no-band/info")
+    return 1 if regressed else 0
+
+
+def _perf_kit(src: str, log) -> dict:
     """The host perf binary and its shared libraries: the guest runs the
-    same architecture (guest arch follows host), so they work as they are."""
+    same architecture (guest arch follows host), so they work as they are.
+    perf ships inside the image; its loader and libraries go into the
+    initramfs's global namespace via `Vm(files=...)` — perf execs there
+    (so its output never lands in the measured filesystem), and an ELF
+    interpreter path resolves against the global root, never the image."""
     perf = shutil.which("perf")
-    for sub in ("bin", "lib", "lib64", os.path.join("usr", "lib")):
-        os.makedirs(os.path.join(src, sub), exist_ok=True)
     shutil.copy2(perf, os.path.join(src, "bin", "perf"))
-    libs, loader = [], None
+    files: Dict[str, str] = {}
     for line in subprocess.run(["ldd", perf], check=True, capture_output=True,
                                text=True).stdout.splitlines():
         parts = line.split()
         if len(parts) >= 4 and "=>" in parts and parts[2].startswith("/"):
-            libs.append(parts[2])
+            if os.path.basename(parts[0]).startswith("ld-"):
+                # The loader line can carry "=>" too ("/lib64/ld-linux… =>
+                # /usr/lib64/ld-linux…"): key it by the PT_INTERP path and
+                # copy the resolved file there.
+                files[parts[0]] = parts[2]
+            else:
+                files["/usr/lib/" + os.path.basename(parts[2])] = parts[2]
         elif parts and parts[0].startswith("/") and "ld-linux" in parts[0]:
-            loader = parts[0]
-    for lib in libs:
-        shutil.copy2(lib, os.path.join(src, "lib", os.path.basename(lib)))
-    if loader is not None:
-        for sub in ("lib64", os.path.join("usr", "lib")):
-            # Arch glibc searches /usr/lib; cover both layouts.
-            shutil.copy2(loader, os.path.join(src, sub, os.path.basename(loader)))
-    for lib in os.listdir(os.path.join(src, "lib")):
-        shutil.copy2(os.path.join(src, "lib", lib), os.path.join(src, "usr", "lib", lib))
-    log("### PERF-KIT packed " + perf)
+            # Loader without "=>": the file is the interpreter path itself.
+            files[parts[0]] = parts[0]
+    if not any(os.path.basename(key).startswith("ld-") for key in files):
+        log("### PERF-KIT no loader found — perf will not run")
+    log(f"### PERF-KIT packed {perf} ({len(files)} files into the initramfs)")
+    return files
 
 
 def _inside(run: Run, vm: Vm, args: argparse.Namespace) -> int:
@@ -497,7 +713,7 @@ def _inside(run: Run, vm: Vm, args: argparse.Namespace) -> int:
     run.log("### MEM-BEFORE-READS " + run.memory_line(before))
     failed = run.benches(agent, args.iters, args.conc_threads, args.timeout)
     after = meminfo(agent)
-    run.log("### MEM-AFTER-READS " + run.memory_line(after))
+    run.log("### MEM-AFTER-BENCHES " + run.memory_line(after))
     if args.perf:
         run.perf_section(agent, run.outdir)
     tests, order = run.parse()
@@ -514,16 +730,23 @@ def _inside(run: Run, vm: Vm, args: argparse.Namespace) -> int:
     ).text().strip()
     if hypervisor:
         meta["accel"] = hypervisor.partition(":")[2].strip()
-    page_cache = {}
-    for key in ("Cached", "Buffers", "MemFree"):
-        if key in before and key in after:
-            page_cache[key] = after[key] - before[key]
-    meta["page_cache_after_reads"] = page_cache
+    def delta(sample: Dict[str, int]) -> Dict[str, int]:
+        return {key: sample[key] - before[key]
+                for key in ("Cached", "Buffers", "MemFree")
+                if key in before and key in sample}
+
+    meta["page_cache_after_reads"] = delta(run.after_reads if run.after_reads else after)
+    meta["page_cache_after_benches"] = delta(after)
     run.summarize(tests, order, meta)
     return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["compare"]:
+        return compare_main(argv[1:])
+    if argv[:1] == ["pin"]:
+        return pin_main(argv[1:])
     env = os.environ
     parser = argparse.ArgumentParser(
         prog="lab bench", description=__doc__,
@@ -561,7 +784,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             src = run.build_tree(work)
             images = run.build_images(work, src)
-            if args.mode != "backing-pmem":
+            if args.mode == "ublk":
                 daemon = UblkDaemon().start()
                 # ublk: rw loop over the ext4 root image.
                 loop = daemon.loop(images["root"], read_only=False)

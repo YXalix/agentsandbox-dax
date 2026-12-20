@@ -9,6 +9,8 @@
     python3 -m lab down [--name NAME | --all]
     python3 -m lab test [--all] [--list] [--keep] [suite...] [-- extra args]
     python3 -m lab bench [--mode MODE] [--label NAME] [--perf] [...]
+    python3 -m lab bench pin <run.json> [--force]
+    python3 -m lab bench compare <baseline.json|slug> <candidate.json>
 
 A guest stays up until `down`, across as many commands as it takes.  The
 default guest is called "default"; `--name` keeps several apart.
@@ -245,7 +247,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Reached only for the help listing; `test` and `bench` are handed to
     # their own option parsers above.
     commands.add_parser("test", help="run the lab test suites (options: lab test --help)")
-    commands.add_parser("bench", help="run the daxfs performance benchmark (options: lab bench --help)")
+    commands.add_parser("bench", help="run the daxfs performance benchmark; `lab bench compare|pin` judge and pin baselines (options: lab bench --help)")
 
     args = parser.parse_args(argv)
     if args.verb == "exec" and args.command[:1] == ["--"]:

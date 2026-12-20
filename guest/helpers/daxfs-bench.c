@@ -9,10 +9,13 @@
  *   overwrite <file> <mib>              single-pass write() over a base file
  *   concwrite <path-prefix> <threads> <mib-per-thread>  parallel writes + verify
  *   statwalk  <dir> <count> <rounds>    open+fstat+close over pre-created files
+ *   exec-cold <elf> <arg> <iters>       cold-exec a fixed ELF, wall + fault counts
+ *   open-tree <dir> <iters>             readdir the tree, open+fstat every file
  *
  * Every summary is one machine-parsable line:
  *   ### BENCH <name> <value> <unit>
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -22,7 +25,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #define PAGE_SIZE 4096u
 #define PAGE_SHIFT 12u
@@ -107,11 +112,15 @@ static void bench_seqread(const char *file, size_t mib, int iters)
 	report("seqread", vals, iters, "MiB/s");
 }
 
-/* Shared read-mapping fault throughput (PFN direct insert on backing pages) */
+/* Shared read-mapping fault throughput (PFN direct insert on backing pages).
+ * minflt per iteration is reported alongside: for a first-touch loop it is
+ * the actual fault count, so a PMD-faulting filesystem shows ~len/2MiB
+ * faults where a 4K-only one shows ~len/4KiB. */
 static void bench_mmapread(const char *file, size_t mib, int iters)
 {
 	size_t len = mib << 20;
 	double *vals = calloc(iters, sizeof(double));
+	double *minf = calloc(iters, sizeof(double));
 	int i;
 
 	for (i = 0; i < iters; i++) {
@@ -120,6 +129,7 @@ static void bench_mmapread(const char *file, size_t mib, int iters)
 		size_t off;
 		unsigned sum = 0;
 		double t0;
+		struct rusage ru0, ru1;
 
 		if (fd < 0) {
 			perror("open mmapread");
@@ -130,15 +140,28 @@ static void bench_mmapread(const char *file, size_t mib, int iters)
 			perror("mmap mmapread");
 			exit(1);
 		}
+		if (getrusage(RUSAGE_SELF, &ru0) < 0) {
+			perror("getrusage mmapread");
+			exit(1);
+		}
 		t0 = now_sec();
 		for (off = 0; off < len; off += PAGE_SIZE)
 			sum += p[off];	/* read fault: pure load, no store */
 		vals[i] = (double)(len >> PAGE_SHIFT) / (now_sec() - t0);
+		if (getrusage(RUSAGE_SELF, &ru1) < 0) {
+			perror("getrusage mmapread");
+			exit(1);
+		}
+		minf[i] = (double)(ru1.ru_minflt - ru0.ru_minflt);
 		munmap((void *)p, len);
 		close(fd);
 		printf("### BENCH-DUMMY %08x\n", sum);
 	}
+	printf("### BENCH-MMFLT mmapread %.0f pages\n", minf[iters - 1]);
 	report("mmapread-faults", vals, iters, "faults/s");
+	report("mmapread-minflt", minf, iters, "flt");
+	free(vals);
+	free(minf);
 }
 
 /* Private read-mapping fault throughput (per-fault page alloc + copy) */
@@ -146,6 +169,7 @@ static void bench_mmappriv(const char *file, size_t mib, int iters)
 {
 	size_t len = mib << 20;
 	double *vals = calloc(iters, sizeof(double));
+	double *minf = calloc(iters, sizeof(double));
 	int i;
 
 	for (i = 0; i < iters; i++) {
@@ -154,6 +178,7 @@ static void bench_mmappriv(const char *file, size_t mib, int iters)
 		size_t off;
 		unsigned sum = 0;
 		double t0;
+		struct rusage ru0, ru1;
 
 		if (fd < 0) {
 			perror("open mmappriv");
@@ -164,15 +189,28 @@ static void bench_mmappriv(const char *file, size_t mib, int iters)
 			perror("mmap mmappriv");
 			exit(1);
 		}
+		if (getrusage(RUSAGE_SELF, &ru0) < 0) {
+			perror("getrusage mmappriv");
+			exit(1);
+		}
 		t0 = now_sec();
 		for (off = 0; off < len; off += PAGE_SIZE)
 			sum += p[off];	/* private fault: alloc + copy */
 		vals[i] = (double)(len >> PAGE_SHIFT) / (now_sec() - t0);
+		if (getrusage(RUSAGE_SELF, &ru1) < 0) {
+			perror("getrusage mmappriv");
+			exit(1);
+		}
+		minf[i] = (double)(ru1.ru_minflt - ru0.ru_minflt);
 		munmap((void *)p, len);
 		close(fd);
 		printf("### BENCH-DUMMY %08x\n", sum);
 	}
+	printf("### BENCH-MMFLT mmappriv %.0f pages\n", minf[iters - 1]);
 	report("mmappriv-faults", vals, iters, "faults/s");
+	report("mmappriv-minflt", minf, iters, "flt");
+	free(vals);
+	free(minf);
 }
 
 /* write() throughput to a fresh overlay file; unlinked each iteration so the
@@ -461,6 +499,143 @@ static void bench_recycle(const char *prefix, size_t mib_each, int files,
 	free(buf);
 }
 
+/*
+ * Cold-exec a fixed ELF @iters times: drop caches between runs (best
+ * effort — a page-cache filesystem then refaults every page from the
+ * device, daxfs refaults from pmem), fork+exec+wait4 and take the wall
+ * time plus the child's min_flt/maj_flt per exec.  The point is the
+ * exec/mmap cold-start cost the other microbenchmarks never touch.
+ */
+static void bench_exec_cold(const char *elf, const char *arg, int iters)
+{
+	double *vals = calloc(iters, sizeof(double));
+	double *minf = calloc(iters, sizeof(double));
+	double *majf = calloc(iters, sizeof(double));
+	int cold = 1, i;
+
+	for (i = 0; i < iters; i++) {
+		struct rusage ru;
+		int status;
+		pid_t pid;
+		double t0;
+
+		if (cold) {
+			int fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
+
+			if (fd < 0 || write(fd, "3\n", 2) != 2)
+				cold = 0;	/* unprivileged: stays warm */
+			if (fd >= 0)
+				close(fd);
+		}
+		t0 = now_sec();
+		pid = fork();
+		if (pid < 0) {
+			perror("fork exec-cold");
+			exit(1);
+		}
+		if (pid == 0) {
+			char *child_argv[3];
+
+			child_argv[0] = (char *)elf;
+			child_argv[1] = (char *)arg;
+			child_argv[2] = NULL;
+			execv(elf, child_argv);
+			_exit(127);
+		}
+		if (wait4(pid, &status, 0, &ru) < 0) {
+			perror("wait4 exec-cold");
+			exit(1);
+		}
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			fprintf(stderr, "exec-cold child %s %d\n",
+				WIFEXITED(status) ? "exited" : "killed by signal",
+				WIFEXITED(status) ? WEXITSTATUS(status) : 0);
+			exit(1);
+		}
+		vals[i] = (now_sec() - t0) * 1000.0;
+		minf[i] = (double)ru.ru_minflt;
+		majf[i] = (double)ru.ru_majflt;
+	}
+	printf("### BENCH-EC-COLD %d\n", cold);
+	report("exec-cold", vals, iters, "ms");
+	report("exec-cold-minflt", minf, iters, "flt");
+	report("exec-cold-majflt", majf, iters, "flt");
+	free(vals);
+	free(minf);
+	free(majf);
+}
+
+/*
+ * readdir the whole tree and open+fstat+close every regular file: the
+ * cold-start-like metadata storm (full directory scan + per-file lookup),
+ * with the process's own fault counts from getrusage deltas.  statwalk
+ * walks known names; this one pays the readdir and the lookup miss path.
+ */
+static void bench_open_tree(const char *dir, int iters)
+{
+	double *vals = calloc(iters, sizeof(double));
+	double *minf = calloc(iters, sizeof(double));
+	double *majf = calloc(iters, sizeof(double));
+	int i;
+
+	for (i = 0; i < iters; i++) {
+		DIR *d;
+		struct dirent *de;
+		struct rusage ru0, ru1;
+		double t0;
+		long files = 0;
+
+		if (getrusage(RUSAGE_SELF, &ru0) < 0) {
+			perror("getrusage open-tree");
+			exit(1);
+		}
+		t0 = now_sec();
+		d = opendir(dir);
+		if (!d) {
+			perror("opendir open-tree");
+			fprintf(stderr, "dir=%s\n", dir);
+			exit(1);
+		}
+		while ((de = readdir(d)) != NULL) {
+			char path[512];
+			struct stat st;
+			int fd;
+
+			if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+				continue;
+			snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+			fd = open(path, O_RDONLY);
+			if (fd < 0) {
+				perror("open open-tree");
+				fprintf(stderr, "path=%s\n", path);
+				exit(1);
+			}
+			if (fstat(fd, &st) < 0) {
+				perror("fstat open-tree");
+				exit(1);
+			}
+			close(fd);
+			files++;
+		}
+		closedir(d);
+		vals[i] = (double)files / (now_sec() - t0);
+		if (getrusage(RUSAGE_SELF, &ru1) < 0) {
+			perror("getrusage open-tree");
+			exit(1);
+		}
+		minf[i] = (double)(ru1.ru_minflt - ru0.ru_minflt);
+		majf[i] = (double)(ru1.ru_majflt - ru0.ru_majflt);
+		if (i == 0)
+			printf("### BENCH-OT-FILES %ld\n", files);
+	}
+	report("open-tree", vals, iters, "files/s");
+	report("open-tree-minflt", minf, iters, "flt");
+	report("open-tree-majflt", majf, iters, "flt");
+	free(vals);
+	free(minf);
+	free(majf);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
@@ -486,6 +661,10 @@ int main(int argc, char **argv)
 	else if (!strcmp(argv[1], "recycle") && argc == 6)
 		bench_recycle(argv[2], (size_t)atol(argv[3]), atoi(argv[4]),
 			      atoi(argv[5]));
+	else if (!strcmp(argv[1], "exec-cold") && argc == 5)
+		bench_exec_cold(argv[2], argv[3], atoi(argv[4]));
+	else if (!strcmp(argv[1], "open-tree") && argc == 4)
+		bench_open_tree(argv[2], atoi(argv[3]));
 	else {
 		fprintf(stderr, "bad test or arg count: %s\n", argv[1]);
 		return 1;
