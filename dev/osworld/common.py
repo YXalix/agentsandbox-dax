@@ -7,6 +7,7 @@ rule that decides whether an OSWorld prepare step actually worked.
 """
 import argparse
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -19,6 +20,14 @@ DEFAULT_TEMPLATES = {
     "ublk": "osworld-smoke-ublk",
     "daxfs": "osworld-smoke-daxfs",
 }
+
+# Guest facts (QEMU binary, kvm-only, ...) follow the host unless
+# ASDAX_GUEST_ARCH says otherwise, via the same single source as the build
+# scripts: lab/arch.py.  Modules that need them import `lab.arch` directly
+# after importing this package; the suite's own trajectory pool keys.
+sys.path.insert(0, str(ROOT))
+
+TRAJECTORY_POOL_KEYS = {"aarch64": "arm64", "x86_64": "x86"}
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat()
@@ -90,6 +99,32 @@ def prepare_failure(document: dict) -> str | None:
     if "OSWORLD_TASK_PREPARED" not in str(prepare.get("stdout", "")):
         return "prepare did not print OSWORLD_TASK_PREPARED"
     return None
+
+
+def trajectory_pools(suite: Path) -> dict[str, str]:
+    """The dataset.yaml trajectory_dirs mapping (suite arch key -> dir).
+
+    Hand-parsed on purpose: the file is a few flat keys and this tool stays
+    stdlib-only.  The runner's prepare.py applies the same mapping by host
+    machine, so bench (which passes --trajectory-dir) and the stages picking
+    a single trajectory here always end up in the same pool.
+    """
+    path = suite / "artifacts/osworld/traces/dataset.yaml"
+    pools: dict[str, str] = {}
+    inside = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("trajectory_dirs:"):
+            inside = True
+            continue
+        if inside:
+            if line[:1].isspace() and ":" in line:
+                key, _, value = line.strip().partition(":")
+                pools[key.strip()] = value.strip()
+            elif line.strip():
+                break
+    if not pools:
+        raise StageError(f"no trajectory_dirs mapping in {path}")
+    return pools
 
 
 class StageError(RuntimeError):

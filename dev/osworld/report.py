@@ -17,6 +17,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from .agent_sampler import guest_used_cache_bytes, parse_wall_ts, read_agent_rows
 from .common import ROOT, StageError, now_iso, prepare_failure
 
 AB_CHART_SCRIPT = r'''
@@ -494,6 +495,142 @@ class ReportMixin:
             )
         return summary
 
+    def result_documents(self) -> list[dict]:
+        """Every replay-result document this run dir can still offer."""
+        if self.result is not None:
+            return [self.result]
+        documents = []
+        for directory in (self.replay_dir, self.bench_dir):
+            if directory.is_dir():
+                documents.extend(
+                    document for _, document in self.load_results(directory)
+                )
+        return documents
+
+    def agent_guest_summary(self, results: list[dict] | None = None) -> dict:
+        """Aggregate the agent-relay guest CSV and align it with envd.
+
+        Purely additive reporting: a missing or empty CSV yields
+        {"samples": 0} and never fails anything.
+        """
+        path = (
+            self.benchmark_agent_guest_metrics
+            if self.requested_stage in {"bench", "ab"}
+            else self.agent_guest_metrics
+        )
+        rows = read_agent_rows(path)
+        if not rows:
+            return {"samples": 0}
+        used = []
+        cache = []
+        total = None
+        for row in rows:
+            row_used, row_cache = guest_used_cache_bytes(row)
+            if row_used is not None:
+                used.append(row_used)
+            if row_cache is not None:
+                cache.append(row_cache)
+            if total is None and row.get("guest_memtotal_kib"):
+                try:
+                    total = int(row["guest_memtotal_kib"]) << 10
+                except ValueError:
+                    pass
+        documents = results if results is not None else self.result_documents()
+        return {
+            "samples": len(rows),
+            "sandbox_ids": sorted({row.get("sandbox_id") or "" for row in rows}),
+            "mem_total_bytes": total,
+            "mem_used_first_bytes": used[0] if used else None,
+            "mem_used_last_bytes": used[-1] if used else None,
+            "mem_used_peak_bytes": max(used) if used else None,
+            "mem_cache_peak_bytes": max(cache) if cache else None,
+            "envd_comparison": self.agent_envd_comparison(documents, rows),
+        }
+
+    def agent_envd_comparison(
+        self, documents: list[dict], rows: list[dict]
+    ) -> dict:
+        """Nearest-wall_ts alignment of agent rows against envd samples.
+
+        envd mem_used is MemTotal - MemAvailable in bytes and mem_cache is
+        Cached + SReclaimable; the agent CSV carries exactly those /proc
+        fields in KiB, so equal readings confirm the two channels agree.
+        """
+        by_sandbox: dict[str, list[tuple[datetime, dict]]] = {}
+        for row in rows:
+            stamp = parse_wall_ts(row.get("wall_ts") or "")
+            if stamp is None:
+                continue
+            by_sandbox.setdefault(row.get("sandbox_id") or "", []).append(
+                (stamp, row)
+            )
+        for series in by_sandbox.values():
+            series.sort(key=lambda item: item[0])
+        single = len(by_sandbox) == 1
+        pairs = []
+        used_diffs = []
+        rel_diffs = []
+        cache_diffs = []
+        gaps = []
+        mismatched_totals = 0
+        for document in documents:
+            sandbox_id = str(document.get("sandbox_id") or "")
+            series = by_sandbox.get(sandbox_id)
+            if series is None and single:
+                series = next(iter(by_sandbox.values()))
+            if not series:
+                continue
+            stamps = [item[0] for item in series]
+
+            def nearest(sample_ts: datetime) -> tuple[datetime, dict]:
+                index = min(
+                    range(len(stamps)),
+                    key=lambda i: abs((stamps[i] - sample_ts).total_seconds()),
+                )
+                return series[index]
+
+            for sample in document.get("envd_metrics") or []:
+                sample_ts = parse_wall_ts(str(sample.get("wall_ts") or ""))
+                if sample_ts is None:
+                    continue
+                stamp, row = nearest(sample_ts)
+                gap = abs((stamp - sample_ts).total_seconds())
+                gaps.append(gap)
+                pairs.append(gap)
+                row_used, row_cache = guest_used_cache_bytes(row)
+                envd_used = sample.get("mem_used")
+                if isinstance(envd_used, (int, float)) and row_used is not None:
+                    used_diffs.append(abs(envd_used - row_used))
+                    rel_diffs.append(abs(envd_used - row_used) / max(envd_used, 1))
+                envd_cache = sample.get("mem_cache")
+                if isinstance(envd_cache, (int, float)) and row_cache is not None:
+                    cache_diffs.append(abs(envd_cache - row_cache))
+                envd_total = sample.get("mem_total")
+                row_total = row.get("guest_memtotal_kib")
+                if (
+                    isinstance(envd_total, (int, float))
+                    and row_total
+                    and int(envd_total) >> 10 != int(row_total)
+                ):
+                    mismatched_totals += 1
+        return {
+            "pairs": len(pairs),
+            "max_gap_sec": max(gaps) if gaps else None,
+            "mem_used_abs_diff_max_bytes": (
+                round(max(used_diffs)) if used_diffs else None
+            ),
+            "mem_used_abs_diff_mean_bytes": (
+                round(sum(used_diffs) / len(used_diffs)) if used_diffs else None
+            ),
+            "mem_used_rel_diff_max_pct": (
+                round(100.0 * max(rel_diffs), 3) if rel_diffs else None
+            ),
+            "mem_cache_abs_diff_max_bytes": (
+                round(max(cache_diffs)) if cache_diffs else None
+            ),
+            "mem_total_mismatch_pairs": mismatched_totals,
+        }
+
     def lower_fincore_column(self) -> str:
         return {
             "pmem": "pmem_lower_fincore_bytes",
@@ -633,6 +770,30 @@ class ReportMixin:
             "batches": batches,
         }
 
+    def _agent_metrics_line(self, agent_metrics: dict, bytes_mib) -> str:
+        """The summary_md line for the agent-relay guest channel."""
+        if not agent_metrics.get("samples"):
+            return "- Guest agent（vsock）：无样本（未运行或 OSWORLD_AGENT_SAMPLE=0）"
+        parts = [
+            f"- Guest agent（vsock）：{agent_metrics['samples']} 个样本"
+            f"（沙箱 {len(agent_metrics.get('sandbox_ids') or [])} 个）"
+        ]
+        if agent_metrics.get("mem_used_peak_bytes") is not None:
+            parts.append(
+                f"used 峰值 {bytes_mib(agent_metrics['mem_used_peak_bytes'])} MiB"
+            )
+        comparison = agent_metrics.get("envd_comparison") or {}
+        if comparison.get("pairs"):
+            parts.append(
+                f"与 envd 最近邻对齐 {comparison['pairs']} 对"
+                f"（used 最大差 {bytes_mib(comparison['mem_used_abs_diff_max_bytes'])} MiB、"
+                f"均值 {bytes_mib(comparison['mem_used_abs_diff_mean_bytes'])} MiB，"
+                f"采样间隔最大 {comparison['max_gap_sec']:.1f} s）"
+            )
+        if comparison.get("mem_total_mismatch_pairs"):
+            parts.append(f"MemTotal 不一致对 {comparison['mem_total_mismatch_pairs']}")
+        return "；".join(parts)
+
     def write_summary(self, exit_code: int) -> None:
         if self.result is None:
             paths = sorted(self.replay_dir.rglob("replay-result.json"))
@@ -664,6 +825,7 @@ class ReportMixin:
         guest_metrics = self.guest_summary()
         host_metrics = self.host_summary()
         pagecache_metrics = self.pagecache_summary()
+        agent_metrics = self.agent_guest_summary()
         benchmark = self.benchmark_summary()
         template_parameters = {
             "mode": self.mode,
@@ -711,6 +873,7 @@ class ReportMixin:
             "guest_metrics": guest_metrics,
             "host_metrics": host_metrics,
             "pagecache_metrics": pagecache_metrics,
+            "agent_metrics": agent_metrics,
             "paths": {
                 "run_dir": str(self.run_dir),
                 "mock_dir": str(self.mock_dir),
@@ -718,8 +881,12 @@ class ReportMixin:
                 "replay_result": str(self.result_path) if self.result_path else None,
                 "html_report": str(self.replay_dir / "index.html"),
                 "guest_metrics": str(self.replay_dir / "envd-metrics.csv"),
+                "agent_guest_metrics": str(self.agent_guest_metrics),
                 "host_metrics": str(self.host_metrics),
                 "pagecache_metrics": str(self.pagecache_metrics),
+                "benchmark_agent_guest_metrics": str(
+                    self.benchmark_agent_guest_metrics
+                ),
                 "benchmark_dir": str(self.bench_dir),
                 "benchmark_html_report": str(self.bench_dir / "index.html"),
                 "benchmark_host_metrics": str(self.benchmark_host_metrics),
@@ -848,6 +1015,7 @@ class ReportMixin:
                     f"{bytes_mib(guest_metrics['mem_used_peak_bytes'])}；cache 峰值 "
                     f"{bytes_mib(guest_metrics['mem_cache_peak_bytes'])}"
                 ),
+                self._agent_metrics_line(agent_metrics, bytes_mib),
                 (
                     f"- Host：used {kib_mib(host_metrics.get('host_mem_used_first_kib'))} → "
                     f"{kib_mib(host_metrics.get('host_mem_used_last_kib'))}，峰值 "
@@ -896,6 +1064,7 @@ class ReportMixin:
                 f"- HTML 报告：`{self.replay_dir / 'index.html'}`",
                 f"- 逐命令 CSV：`{self.replay_dir / 'command-timing.csv'}`",
                 f"- guest envd 采样：`{self.replay_dir / 'envd-metrics.csv'}`",
+                f"- guest agent（vsock）采样：`{self.agent_guest_metrics}`",
                 f"- 宿主机/QEMU 采样：`{self.host_metrics}`",
                 f"- pmem/ublk pagecache 采样：`{self.pagecache_metrics}`",
                 f"- 服务日志：`{self.log_dir / 'serve.log'}`",

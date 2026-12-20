@@ -15,6 +15,47 @@ import time
 from pathlib import Path
 
 from .common import QEMU_MEMORY_FIELDS, now_iso
+from lab.arch import arch as guest_arch
+
+
+def parent_pid(pid: int) -> int | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        fields = stat[stat.rfind(") ") + 2 :].split()
+        return int(fields[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def belongs_to_service(pid: int, service_pid: int) -> bool:
+    seen = set()
+    while pid > 1 and pid not in seen:
+        if pid == service_pid:
+            return True
+        seen.add(pid)
+        parent = parent_pid(pid)
+        if parent is None:
+            return False
+        pid = parent
+    return False
+
+
+def qemu_processes(service_pid: int, executable: str) -> list[tuple[int, bytes]]:
+    """(pid, cmdline) of this service's QEMU processes, by /proc/<pid>/exe."""
+    processes = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+            exe = os.path.basename(os.readlink(entry / "exe"))
+        except OSError:
+            continue
+        if exe == executable and belongs_to_service(pid, service_pid):
+            processes.append((pid, cmdline))
+    return processes
+
 
 class HostSampler:
     def __init__(
@@ -76,7 +117,7 @@ class HostSampler:
             while not self.stop_event.is_set():
                 timestamp = time.time()
                 wall_ts = now_iso()
-                processes = self._qemu_processes()
+                processes = qemu_processes(self.service_pid, guest_arch().qemu)
                 pagecache_rows = self._pagecache_rows(processes)
                 totals = {
                     kind: sum(row[3] for row in pagecache_rows if row[0] == kind)
@@ -148,42 +189,6 @@ class HostSampler:
             if fields and fields[0].isdigit():
                 return int(fields[0])
         return 0
-
-    @staticmethod
-    def _parent_pid(pid: int) -> int | None:
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
-            fields = stat[stat.rfind(") ") + 2 :].split()
-            return int(fields[1])
-        except (OSError, ValueError, IndexError):
-            return None
-
-    def _belongs_to_service(self, pid: int) -> bool:
-        seen = set()
-        while pid > 1 and pid not in seen:
-            if pid == self.service_pid:
-                return True
-            seen.add(pid)
-            parent = self._parent_pid(pid)
-            if parent is None:
-                return False
-            pid = parent
-        return False
-
-    def _qemu_processes(self) -> list[tuple[int, bytes]]:
-        processes = []
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
-            try:
-                cmdline = (entry / "cmdline").read_bytes()
-                executable = os.path.basename(os.readlink(entry / "exe"))
-            except OSError:
-                continue
-            if executable == "qemu-system-aarch64" and self._belongs_to_service(pid):
-                processes.append((pid, cmdline))
-        return processes
 
     @staticmethod
     def _backend_paths(cmdline: bytes) -> dict[str, str]:

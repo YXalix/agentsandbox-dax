@@ -76,6 +76,7 @@ class Smoke(StageMixin, ReportMixin):
             "OSWORLD_TOTAL_MULTIPLIER", 1
         )
         self.skip_delays = os.environ.get("OSWORLD_KEEP_DELAYS") != "1"
+        self.agent_sample = os.environ.get("OSWORLD_AGENT_SAMPLE", "1") != "0"
         self.started_at = now_iso()
         self.started_monotonic = time.monotonic()
         self.stage = "preflight"
@@ -91,6 +92,7 @@ class Smoke(StageMixin, ReportMixin):
         self.serve = None
         self.current_process = None
         self.sampler = None
+        self.agent_sampler = None
         self.result_path = None
         self.result = None
         self.comparison = None
@@ -117,9 +119,13 @@ class Smoke(StageMixin, ReportMixin):
         self.stage_history = self.run_dir / "stages.jsonl"
         self.host_metrics = self.run_dir / "host-metrics.csv"
         self.pagecache_metrics = self.run_dir / "pagecache-metrics.csv"
+        self.agent_guest_metrics = self.run_dir / "agent-guest-metrics.csv"
         self.benchmark_host_metrics = self.run_dir / "benchmark-host-metrics.csv"
         self.benchmark_pagecache_metrics = (
             self.run_dir / "benchmark-pagecache-metrics.csv"
+        )
+        self.benchmark_agent_guest_metrics = (
+            self.run_dir / "benchmark-agent-guest-metrics.csv"
         )
         self.template_dir = ROOT / "build/state/templates" / self.template
         self.template_image = (
@@ -296,7 +302,13 @@ def main() -> int:
     parser.add_argument(
         "suite", type=Path, help="agent-workload-benchmark-suite checkout"
     )
-    parser.add_argument("image", help="aarch64 OSWorld OCI/Docker image reference")
+    parser.add_argument(
+        "image",
+        help=(
+            "OSWorld OCI/Docker image reference matching the guest arch "
+            "(osworld-official-amd64 on x86_64 hosts, -arm64 on aarch64)"
+        ),
+    )
     parser.add_argument(
         "--stage",
         choices=("all", "check", "build", "mock", "replay", "bench", "ab", "report"),

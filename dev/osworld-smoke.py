@@ -7,16 +7,18 @@ OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
 
 环境前提
 ========
-* Linux aarch64；check/build/mock/replay/bench/ab/all 需要 root（ublk、loop 挂载、/proc）。
+* Linux x86_64（guest 只支持 KVM，需可用 /dev/kvm）或 Linux aarch64；
+  check/build/mock/replay/bench/ab/all 需要 root（ublk、loop 挂载、/proc）。
 * 已安装 make、cargo、uv、curl、fincore、mke2fs、tar、gzip、zstd、gcc；
   首次全量构建还需要内核/QEMU 的常规编译依赖。
 * daxfs 模式额外需要 mkdaxfs：make artifacts（含 daxfs 目标）会构建并安装到
   build/bin/mkdaxfs（scripts/build-mkdaxfs.sh，无需宿主内核头文件）。
 * 私有 registry 凭据沿用 Docker 配置。report 阶段只读已有结果，不需要 root、
   模板、服务或网络。
-* 有 /dev/kvm 时自动使用 KVM，否则使用 TCG。TCG 仅用于功能与内存结构验证，
-  耗时/性能结论必须在 KVM 上复测；内核或 QEMU 变更后必须重跑 build（--force）
-  重建模板，旧快照不可跨版本复用。
+* 有 /dev/kvm 时自动使用 KVM，否则使用 TCG（x86_64 guest 只支持 KVM，会在
+  check 阶段直接报错）。TCG 仅用于功能与内存结构验证，耗时/性能结论必须在
+  KVM 上复测；内核或 QEMU 变更后必须重跑 build（--force）重建模板，旧快照
+  不可跨版本复用。
 
 三种模式对照
 ============
@@ -53,8 +55,10 @@ OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
 
 快速开始（单轨迹全流程）
 ========================
+镜像按 guest 架构选择：x86_64 宿主用 -amd64，aarch64 宿主用 -arm64。
+
     dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite \
-        'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv' \
+        'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-amd64:latest' \
         --mode pmem
 
 等价于 --stage all，依次执行 check -> build -> mock -> replay -> report（all 固定为
@@ -69,7 +73,7 @@ build/osworld-smoke/runs/<时间戳>-<pid>/<mode>/，要求模式子目录为空
 run-config.json 会校验跨阶段参数一致（轨迹与并发参数除外）。
 
     S=/path/to/agent-workload-benchmark-suite
-    I='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
+    I='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-amd64:latest'
     R=build/osworld-smoke/runs/osworld-demo
     MODE=daxfs  # pmem | ublk | daxfs
 
@@ -165,6 +169,8 @@ comparison.* 和 charts/：
   replay/tasks/<任务>/replay-result.json
   replay/command-timing.csv         每步耗时、CPU 与 guest 内存变化
   replay/envd-metrics.csv           guest 内存原始序列（mem_used_gib/mem_cache_gib）
+  agent-guest-metrics.csv           guest /proc 表采样（agent vsock 通道）
+  benchmark-agent-guest-metrics.csv 多轨迹 guest agent 采样
   replay/index.html                 自包含单轨迹指标报告（report 阶段生成）
   host-metrics.csv                  单轨迹宿主机 meminfo、QEMU 分 VMA RSS/PSS 与 fincore 总量
   pagecache-metrics.csv             单轨迹各 backing 文件的 fincore 明细
@@ -213,6 +219,12 @@ comparison.* 和 charts/：
 * guest 和 host 文件都有 wall_ts，host 另有 Unix timestamp；summary.json/md 汇总
   三类样本数、首尾值、峰值与采样错误。非零命令退出不必然代表轨迹失败，以
   replay-result.json 顶层 succeeded 为准；只有当前请求的阶段全部成功才返回 0。
+* agent（vsock 通道，默认开，OSWORLD_AGENT_SAMPLE=0 关闭）：本工具经
+  POST /sandboxes/{id}/agent 直达 guest agent 执行 cat /proc/meminfo
+  /proc/vmstat，按 guest 采样间隔写 agent-guest-metrics.csv（meminfo 字段 +
+  vmstat 计数，envd 不暴露的原始口径）；summary 里与 envd 通道按 wall_ts
+  最近邻对齐（used/cache 差值）作为两通道等价性证据。通道失败只计数，
+  不影响阶段成败。
 
 可选覆盖（分阶段复用输出目录时必须保持一致）
 ============================================
@@ -235,6 +247,7 @@ OSWORLD_BASE_COUNT / OSWORLD_RATIOS / OSWORLD_REPEATS
                                bench 并发参数，默认 2 / 1,2 / 1
 OSWORLD_TOTAL_MULTIPLIER       每并发槽任务倍数，默认 1
 OSWORLD_KEEP_DELAYS=1          保留轨迹录制等待，默认跳过
+OSWORLD_AGENT_SAMPLE=0         关闭 guest agent（vsock）采样通道，默认开
 """
 
 

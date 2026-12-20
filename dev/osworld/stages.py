@@ -10,7 +10,6 @@ composes this mixin together with ReportMixin.
 """
 import json
 import os
-import platform
 import shutil
 import socket
 import subprocess
@@ -23,12 +22,16 @@ from .common import (
     ASDAX,
     DEFAULT_TEMPLATES,
     ROOT,
+    TRAJECTORY_POOL_KEYS,
     StageError,
     env_int,
     parse_size_bytes,
     prepare_failure,
+    trajectory_pools,
 )
+from .agent_sampler import AgentSampler
 from .sampler import HostSampler
+from lab.arch import arch as guest_arch
 
 
 class StageMixin:
@@ -44,6 +47,7 @@ class StageMixin:
             "upper_pmem": self.mode == "pmem",
             "backing_pmem": self.mode == "daxfs",
             "accel": self.accel,
+            "guest_arch": guest_arch().name,
             "memory": self.memory,
             "smp": self.smp,
             "disk": self.disk,
@@ -194,9 +198,11 @@ class StageMixin:
                 raise StageError(
                     "run as root: ublk, mounts and /proc access are required"
                 )
-            if platform.machine() != "aarch64":
+            info = guest_arch()
+            if info.kvm_only and not os.access("/dev/kvm", os.R_OK | os.W_OK):
                 raise StageError(
-                    f"asdax currently needs an aarch64 host, got {platform.machine()}"
+                    f"{info.name} guests only run under KVM and /dev/kvm is "
+                    "unusable; fix the host or set ASDAX_GUEST_ARCH=aarch64"
                 )
             commands = [
                 "make",
@@ -224,7 +230,15 @@ class StageMixin:
         self.log(f"results: {self.run_dir}")
 
     def select_trajectory(self) -> None:
-        trace_dir = self.suite / "artifacts/osworld/traces/replays-arm"
+        pools = trajectory_pools(self.suite)
+        key = TRAJECTORY_POOL_KEYS[guest_arch().name]
+        pool = pools.get(key)
+        if not pool:
+            raise StageError(
+                f"dataset.yaml has no trajectory pool for {key!r} "
+                f"(has: {', '.join(sorted(pools))})"
+            )
+        trace_dir = self.suite / "artifacts/osworld/traces" / pool
         candidates = []
         for path in trace_dir.glob("*.replay.json"):
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -233,7 +247,9 @@ class StageMixin:
                 delay = sum(float(item.get("delay_time") or 0) for item in actions)
                 candidates.append((len(actions), path.name, delay, path))
         if not candidates:
-            raise StageError(f"no usable OSWorld ARM trajectories in {trace_dir}")
+            raise StageError(
+                f"no usable OSWorld {guest_arch().name} trajectories in {trace_dir}"
+            )
         steps, _, delay, self.trajectory = min(candidates)
         self.trajectory_steps = steps
         self.log(
@@ -397,7 +413,39 @@ class StageMixin:
             self.sampler.stop()
             self.sampler = None
 
+    def start_agent_sampler(self, output: Path) -> None:
+        """Guest /proc tables through the agent relay, in parallel to envd.
+
+        Purely additive: the sampler never fails a stage, it only widens what
+        a run records (and proves the vsock agent path works under replay).
+        """
+        if not self.agent_sample:
+            self.log("agent guest sampling disabled (OSWORLD_AGENT_SAMPLE=0)")
+            return
+        self.agent_sampler = AgentSampler(
+            self.api_url,
+            output,
+            self.serve.pid,
+            self.guest_sample_interval,
+        )
+        self.agent_sampler.start()
+        self.log(
+            f"agent guest sampling -> {output.name} every {self.guest_sample_interval}s"
+        )
+
+    def stop_agent_sampler(self) -> None:
+        if self.agent_sampler:
+            sampler, self.agent_sampler = self.agent_sampler, None
+            sampler.stop()
+            outcome = sampler.summary()
+            self.log(
+                "agent guest samples: ok={samples} failed={failed}".format(**outcome)
+            )
+            if outcome["first_error"]:
+                self.log(f"agent guest sampling first error: {outcome['first_error']}")
+
     def cleanup(self) -> None:
+        self.stop_agent_sampler()
         self.stop_host_sampler()
         if self.serve and self.serve.poll() is None:
             self.serve.terminate()
@@ -545,11 +593,12 @@ class StageMixin:
         self.prepare_stage_output(
             self.replay_dir,
             "replay",
-            (self.host_metrics, self.pagecache_metrics),
+            (self.host_metrics, self.pagecache_metrics, self.agent_guest_metrics),
         )
         self.start_service()
         self.service_check()
         self.start_host_sampler(self.host_metrics, self.pagecache_metrics)
+        self.start_agent_sampler(self.agent_guest_metrics)
         arguments = [
             "run",
             "--mode",
@@ -578,7 +627,11 @@ class StageMixin:
         self.prepare_stage_output(
             self.bench_dir,
             "benchmark",
-            (self.benchmark_host_metrics, self.benchmark_pagecache_metrics),
+            (
+                self.benchmark_host_metrics,
+                self.benchmark_pagecache_metrics,
+                self.benchmark_agent_guest_metrics,
+            ),
         )
         self.save_configuration()
         source_map = self.suite / "artifacts/osworld/traces/image-map.json"
@@ -594,6 +647,7 @@ class StageMixin:
         self.start_host_sampler(
             self.benchmark_host_metrics, self.benchmark_pagecache_metrics
         )
+        self.start_agent_sampler(self.benchmark_agent_guest_metrics)
         arguments = [
             "bench",
             "--mode",
@@ -721,7 +775,7 @@ class StageMixin:
         snapshot_mtime = (template_dir / "snapshot.vmstate").stat().st_mtime
         for artifact in (
             ROOT / "build/kernel/Image",
-            ROOT / "build/bin/qemu-system-aarch64",
+            ROOT / "build/bin" / guest_arch().qemu,
         ):
             if artifact.is_file() and snapshot_mtime + 1.0 < artifact.stat().st_mtime:
                 return False, f"template '{template}' snapshot older than {artifact.name}"
