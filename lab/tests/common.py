@@ -13,10 +13,9 @@ import signal
 import sys
 import tempfile
 import traceback
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Sequence, Tuple
 
-from lab import tools
-from lab.agent import Agent, AgentError, ProcessError
+from lab.agent import Agent, AgentError
 from lab.arch import ROOT, arch
 from lab.ublk import UblkError
 from lab.vm import LAB_DIR, Vm, VmError

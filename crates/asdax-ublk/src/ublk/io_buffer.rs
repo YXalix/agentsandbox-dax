@@ -181,6 +181,10 @@ impl UserBuffer {
         self.inner.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.inner.len() == 0
+    }
+
     // SAFETY: after the UserBuffer has successfully created, it must
     // register the buffer into uring.
     pub fn uring_buf_idx(&self) -> u16 {
@@ -208,6 +212,10 @@ impl IOBuffer {
             IOBuffer::AutoReg(auto_buf) => auto_buf.inner.size,
             IOBuffer::User(user_buf) => user_buf.len(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn ring(&self) -> &AsyncIoRing {

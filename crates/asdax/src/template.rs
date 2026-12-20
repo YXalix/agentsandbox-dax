@@ -315,9 +315,9 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
 
 /// Whole-bytes to the "--memory"-style flag value ("4G", "512M", bytes).
 fn size_arg(bytes: u64) -> String {
-    if bytes % (1024 * MIB) == 0 {
+    if bytes.is_multiple_of(1024 * MIB) {
         format!("{}G", bytes / (1024 * MIB))
-    } else if bytes % MIB == 0 {
+    } else if bytes.is_multiple_of(MIB) {
         format!("{}M", bytes / MIB)
     } else {
         bytes.to_string()

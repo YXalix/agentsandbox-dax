@@ -169,10 +169,10 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
         if self.cqe_entries > 8192 {
             bail!("too much cqe entries")
         }
-        if let Some(fds) = self.fds.as_ref() {
-            if fds.len() > 64 {
-                bail!("try to register too much fds");
-            }
+        if let Some(fds) = self.fds.as_ref()
+            && fds.len() > 64
+        {
+            bail!("try to register too much fds");
         }
         if let Some(nr) = self.nr_sparse_buffer {
             // NOTE: in kernel, support at most 1 << 14 buffers

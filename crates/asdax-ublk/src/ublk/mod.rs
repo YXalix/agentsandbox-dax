@@ -32,13 +32,13 @@ pub async fn delete_dev(
         .context("build ctrl")?;
     tracing::debug!("start to stop the device");
     if let Err(err) = ctrl.stop_dev().await {
-        if let Some(e) = err.root_cause().downcast_ref::<std::io::Error>() {
-            if e.raw_os_error() == Some(libc::ENODEV) {
-                // ignore the enodev error, the device not exists
-                // means we do not need to delete
-                tracing::info!(id = dev_id, "stop device get ENODEV");
-                return Ok(());
-            }
+        if let Some(e) = err.root_cause().downcast_ref::<std::io::Error>()
+            && e.raw_os_error() == Some(libc::ENODEV)
+        {
+            // ignore the enodev error, the device not exists
+            // means we do not need to delete
+            tracing::info!(id = dev_id, "stop device get ENODEV");
+            return Ok(());
         }
         return Err(err);
     }

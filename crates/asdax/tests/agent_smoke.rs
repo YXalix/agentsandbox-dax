@@ -167,7 +167,7 @@ async fn run_checks(env: &mut Env) -> anyhow::Result<()> {
 
     exec_check(
         env,
-        &["exec", &a, "--", "sh", "-c", "echo o; echo e >&2; exit 42"],
+        &["exec", a, "--", "sh", "-c", "echo o; echo e >&2; exit 42"],
         42,
         "o\n",
         "e\n",
@@ -178,7 +178,7 @@ async fn run_checks(env: &mut Env) -> anyhow::Result<()> {
         env,
         &[
             "exec",
-            &a,
+            a,
             "--env",
             "K=a b",
             "--",
@@ -193,19 +193,19 @@ async fn run_checks(env: &mut Env) -> anyhow::Result<()> {
     .await?;
     exec_check(
         env,
-        &["exec", &a, "--cwd", "/tmp", "--", "sh", "-c", "pwd"],
+        &["exec", a, "--cwd", "/tmp", "--", "sh", "-c", "pwd"],
         0,
         "/tmp\n",
         "",
     )
     .await?;
-    let out = sandbox(env, &["exec", &a, "--", "cat"], b"hello\n").await?;
+    let out = sandbox(env, &["exec", a, "--", "cat"], b"hello\n").await?;
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, b"hello\n");
     let started = Instant::now();
     let out = sandbox(
         env,
-        &["exec", &a, "--timeout", "1", "--", "sleep", "30"],
+        &["exec", a, "--timeout", "1", "--", "sleep", "30"],
         b"",
     )
     .await?;
@@ -228,13 +228,13 @@ async fn run_checks(env: &mut Env) -> anyhow::Result<()> {
         "/tmp/blob",
     ])
     .await?;
-    let out = sandbox(env, &["exec", &a, "--", "sha256sum", "/tmp/blob"], b"").await?;
+    let out = sandbox(env, &["exec", a, "--", "sha256sum", "/tmp/blob"], b"").await?;
     let digest = format!("{:x}", Sha256::digest(&blob));
     let printed = String::from_utf8_lossy(&out.stdout);
     assert!(printed.starts_with(&digest), "{printed}");
     sandbox(
         env,
-        &["exec", &a, "--", "cp", "/tmp/blob", "/tmp/blob.copy"],
+        &["exec", a, "--", "cp", "/tmp/blob", "/tmp/blob.copy"],
         b"",
     )
     .await?;
@@ -260,7 +260,7 @@ async fn run_checks(env: &mut Env) -> anyhow::Result<()> {
     let b = b.as_str();
     exec_check(
         env,
-        &["exec", &a, "--", "sh", "-c", "echo A > /tmp/who"],
+        &["exec", a, "--", "sh", "-c", "echo A > /tmp/who"],
         0,
         "",
         "",
@@ -268,14 +268,14 @@ async fn run_checks(env: &mut Env) -> anyhow::Result<()> {
     .await?;
     exec_check(
         env,
-        &["exec", &b, "--", "sh", "-c", "echo B > /tmp/who"],
+        &["exec", b, "--", "sh", "-c", "echo B > /tmp/who"],
         0,
         "",
         "",
     )
     .await?;
-    exec_check(env, &["exec", &a, "--", "cat", "/tmp/who"], 0, "A\n", "").await?;
-    exec_check(env, &["exec", &b, "--", "cat", "/tmp/who"], 0, "B\n", "").await?;
+    exec_check(env, &["exec", a, "--", "cat", "/tmp/who"], 0, "A\n", "").await?;
+    exec_check(env, &["exec", b, "--", "cat", "/tmp/who"], 0, "B\n", "").await?;
     println!("### STEP-6-OK two sandboxes answer each on its own");
     for id in [a, b] {
         delete_sandbox(env, id).await?;

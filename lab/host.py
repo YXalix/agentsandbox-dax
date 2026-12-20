@@ -12,7 +12,7 @@ import io
 import mmap
 import os
 import struct
-from typing import Dict, Iterable, List, NamedTuple, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, NamedTuple, Set, Tuple
 
 PAGE = mmap.PAGESIZE
 _SMAPS_FIELDS = (

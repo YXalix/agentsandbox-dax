@@ -25,7 +25,6 @@ import sys
 import time
 from typing import Mapping, Optional, Sequence, Tuple
 
-from . import agent as agent_module
 from .agent import Agent, AgentError
 from .arch import ROOT, Arch, arch, default_accel
 
