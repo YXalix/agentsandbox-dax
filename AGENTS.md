@@ -2,7 +2,7 @@
 
 面向在本仓库工作的 AI agent。只记“高频、稳定、能省一次探索”的事实；用户流程与设计看 README.md，回归/基准
 手册（各套断言、bench、OSWorld ab、SWE-bench 回放）看 `docs/verification-playbook.md`，补丁工作流细则看
-`docs/kernel-patches.md`。
+`docs/kernel-patches.md`，PMEM 文件系统全景与论文索引看 `docs/pmem-fs-survey.md`。
 
 ## 环境事实
 - **双架构**：guest 架构默认跟随宿主（`ASDAX_GUEST_ARCH` 可覆盖为 `aarch64|x86_64`）。本仓库开发机是

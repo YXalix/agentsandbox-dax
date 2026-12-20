@@ -58,7 +58,7 @@ with guest(name, memory=..., pmem=[(path, ro)], disks=[...], files={...}) as vm:
 
 ## 性能基线与优化方案
 
-daxfs 长期性能工作的统一方案。约束背景：agent 沙箱时代一致性要求弱，要的是**执行效率 + 低内存占用**（原生 overlay 扩展方向）；关键事实：`kernel/daxfs/` **不走内核 DAX 框架**（无 iomap/`dax_direct_access`，`memremap` + 自实现 `vmf_insert_pfn_prot`，4K-only、无 readahead、无 PMD 大页 fault），因此缺 DAX 框架多年打磨的机制，需要一个 DAX 框架对等基线来定标。
+daxfs 长期性能工作的统一方案。约束背景：agent 沙箱时代一致性要求弱，要的是**执行效率 + 低内存占用**（原生 overlay 扩展方向）；关键事实：`kernel/daxfs/` **不走内核 DAX 框架**（无 iomap/`dax_direct_access`，`memremap` + 自实现 `vmf_insert_pfn_prot`，4K-only、无 readahead、无 PMD 大页 fault），因此缺 DAX 框架多年打磨的机制，需要一个 DAX 框架对等基线来定标。领域全景与「论文 → 机制 → 落点」索引见 [pmem-fs-survey.md](pmem-fs-survey.md)。
 
 ### 纪律（所有测量与对比的统一规则）
 
