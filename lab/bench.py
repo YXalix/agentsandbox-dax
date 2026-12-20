@@ -1,15 +1,15 @@
 """The daxfs performance benchmark, driven through the lab guest agent.
 
-Same guest workload in three shapes (`--mode`, env `BENCH_MODE`):
+Same guest workload in two shapes (`--mode`, env `BENCH_MODE`).  The
+"ublk" name means the product's ublk baseline; a former daxfs-over-ublk
+shape carried that name before and was removed (old logs keep the old
+meaning — tell runs apart by their mode field + timestamp):
 
   backing-pmem (default, no root) — daxfs, both halves in pmem: region.raw
       holds super/metadata/overlay/pcache, backing.img the base file data.
       The guest mounts `backing_phys=`; base reads are a direct memcpy out
       of the shared mapping and read faults PFN-insert backing pages.
-  ublk (root) — daxfs with the base data on a read-only direct-I/O ublk
-      loop (/dev/vda): base reads go kernel_read -> block page cache ->
-      pcache slot (double copy + guest page cache).
-  ublk-rootfs (root) — the product's ublk baseline: one writable ext4
+  ublk (root) — the product's ublk baseline: one writable ext4
       image on a rw ublk loop as the whole root (`aenv_root=ublk`-style
       single layer; no daxfs, no pmem).  Same workload tree, so every
       number measures the plain block-device filesystem path.
@@ -55,7 +55,7 @@ from .ublk import UblkDaemon, UblkError
 from .vm import Vm, VmError
 
 MARKER = "daxfs-bench-v1"
-MODES = ("backing-pmem", "ublk", "ublk-rootfs")
+MODES = ("backing-pmem", "ublk")
 SEQ_MIB = 256
 OVER_MIB = 32
 WRITE_MIB = 48
@@ -154,7 +154,7 @@ class Run:
             print(f"### SKIP: --mode {self.args.mode} needs root (ublk devices)", file=sys.stderr)
             print("### HINT: rerun as root", file=sys.stderr)
             raise SystemExit(97)
-        if self.args.mode != "ublk-rootfs":
+        if self.args.mode != "ublk":
             need("build/bin/mkdaxfs", "make daxfs")
         elif shutil.which("mkfs.ext4") is None:
             print("### SKIP: mkfs.ext4 missing", file=sys.stderr)
@@ -194,7 +194,7 @@ class Run:
         """Per mode: a split daxfs image, or the single ext4 baseline."""
         region, backing = work.path("region.raw"), work.path("backing.img")
         mkfs_log = work.path("mkfs.log")
-        if self.args.mode == "ublk-rootfs":
+        if self.args.mode == "ublk":
             with open(backing, "wb") as f:
                 f.truncate(ROOTFS_SIZE)
             with open(mkfs_log, "wb") as err:
@@ -240,9 +240,6 @@ class Run:
         pmem, disks = [], []
         if args.mode == "backing-pmem":
             pmem = [(images["region"], False), (images["backing"], True)]
-        elif args.mode == "ublk":
-            pmem = [(images["region"], False)]
-            disks = [(loop[1], True)]
         else:
             disks = [(loop[1], False)]
         cpu = args.cpu
@@ -260,14 +257,8 @@ class Run:
         """Per-mode mount with the image at /mnt/root, ready to chroot."""
         agent.check("mkdir", "-p", "/mnt/root")
         mode = self.args.mode
-        if mode == "ublk-rootfs":
+        if mode == "ublk":
             agent.check("mount", "-t", "ext4", "/dev/vda", "/mnt/root")
-        elif mode == "ublk":
-            (base, size), = pmem_namespaces(agent)
-            agent.check(
-                "mount", "-t", "daxfs",
-                "-o", f"phys={base},size={size},backing=/dev/vda", "none", "/mnt/root",
-            )
         else:
             (base, size), (data, data_size) = pmem_namespaces(agent)
             agent.check(
@@ -573,9 +564,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             images = run.build_images(work, src)
             if args.mode != "backing-pmem":
                 daemon = UblkDaemon().start()
-                # ublk: ro loop over the daxfs backing; ublk-rootfs: rw over ext4.
-                loop = daemon.loop(images["root" if args.mode == "ublk-rootfs" else "backing"],
-                                   read_only=args.mode == "ublk")
+                # ublk: rw loop over the ext4 root image.
+                loop = daemon.loop(images["root"], read_only=False)
             vm = run.guest(images, loop)
             vm.up()
         except (BenchError, VmError, UblkError, OSError) as error:

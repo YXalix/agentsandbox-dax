@@ -104,7 +104,7 @@ pmem-smoke:
 # guest-side microbenchmarks (read / fault / write / concurrent write /
 # lookup) through the agent.  Measurement, not pass/fail — results land in
 # build/bench/ as JSON + log; tag runs with BENCH_LABEL=<name> for A/B
-# comparison; BENCH_MODE picks backing-pmem|ublk|ublk-rootfs, BENCH_PERF=1
-# adds the profiling kit.
+# comparison; BENCH_MODE picks backing-pmem|ublk (the product's ublk
+# baseline), BENCH_PERF=1 adds the profiling kit.
 bench-daxfs:
 	cd "$(ROOT)" && python3 -m lab bench
