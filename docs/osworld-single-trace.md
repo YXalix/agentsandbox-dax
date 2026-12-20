@@ -18,22 +18,24 @@
 
 ## 一键入口：检查 → mock → 单条回放 → 报告与 summary
 
-只需要提供 **suite 仓库位置**和 **aarch64 OSWorld 镜像名**两个必填参数，在 `dax`
-仓库根目录执行：
+只需要提供 **suite 仓库位置**和**与 guest 架构匹配的 OSWorld 镜像名**两个必填参数，
+在 `dax` 仓库根目录执行（x86_64 宿主用 `-amd64` 镜像，aarch64 宿主用 `-arm64`）：
 
 ```bash
 dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite \
-  'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
+  'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-amd64:latest'
 ```
 
 脚本自动完成：宿主与 suite 前置检查、`make artifacts release`、pmem 模板构建、独立
 `asdax serve` 启停、runner `check`、mock 冒烟、真实单条回放、guest/宿主机/QEMU
-内存采样、pmem/ublk pagecache 采样、CSV 与 HTML 报告，以及成功/失败都落盘的
-summary。镜像仍按 runbook 的方式由 `regctl` 直拉，不需要
-Docker；root、aarch64、构建工具和私有 registry 凭据仍是宿主前提，不需要额外命令行参数。
+内存采样、guest agent（vsock）采样、pmem/ublk pagecache 采样、CSV 与 HTML 报告，
+以及成功/失败都落盘的 summary。镜像仍按 runbook 的方式由 `regctl` 直拉，不需要
+Docker；root、x86_64（guest 只支持 KVM，需可用 `/dev/kvm`）或 aarch64、构建工具和
+registry 凭据（如需）是宿主前提，不需要额外命令行参数。
 
-默认行为面向快速功能冒烟：选择 ARM 轨迹池中**步骤最少**的一条，加 `--skip-delays`，按
-`/dev/kvm` 自动选择 `--accel kvm/tcg`，模板名为 `osworld-smoke`（每次 `--force` 重建并保留），
+默认行为面向快速功能冒烟：选择当前架构轨迹池中**步骤最少**的一条，加 `--skip-delays`，按
+`/dev/kvm` 自动选择 `--accel kvm/tcg`（x86_64 guest 只支持 kvm），模板名为 `osworld-smoke`
+（每次 `--force` 重建并保留），
 API 使用随机空闲端口。首次运行可能包含完整编译和镜像拉取。需要保留录制等待时设
 `OSWORLD_KEEP_DELAYS=1`；也可用 `OSWORLD_MODE`、`OSWORLD_TEMPLATE`、`OSWORLD_MEMORY`、`OSWORLD_SMP`、
 `OSWORLD_DISK`、`OSWORLD_API_PORT`、`OSWORLD_PORT_RANGE`、
@@ -47,7 +49,7 @@ API 使用随机空闲端口。首次运行可能包含完整编译和镜像拉�
 
 ```bash
 S=/path/to/agent-workload-benchmark-suite
-I='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
+I='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-amd64:latest'  # aarch64 宿主换 -arm64:no-opencv
 R=build/osworld-smoke/runs/osworld-demo
 MODE=pmem  # 改成 ublk 即走单层 ublk rootfs，五阶段复用同一个 R
 
@@ -514,8 +516,10 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
 
 参数口径：
 
-- **镜像与 guest 必须同架构**：本仓库 QEMU/内核是 aarch64，只能用
-  `osworld-official-arm64:no-opencv`（x86 的 `osworld-official-amd64:latest` 不适用）。
+- **镜像与 guest 必须同架构**：guest 架构跟随宿主（`ASDAX_GUEST_ARCH` 可覆盖），
+  x86_64 宿主用 `osworld-official-amd64:latest`，aarch64 宿主用
+  `osworld-official-arm64:no-opencv`；两池轨迹（`replays-arm` / `replays-x86`）
+  与镜像架构必须配套。
 - `--smp 2 --memory 4G` 对齐 AENV 模板默认（`build-template.py` 的 `--cpu 2
   --memory 4096`）；`--disk 8G` 是每沙箱可写 upper 的容量，稀疏文件，只按内容占空间。
 - 模板名固定用 `osworld`，与 `artifacts/osworld/traces/image-map.json` 一致——单条
@@ -708,7 +712,7 @@ asdax 侧的并发约束：
 | bench 中途失败留下残留沙箱 | `asdax sandbox list` 逐个 `delete`；模板被占用时 `template delete` 会拒绝，先清沙箱 |
 | 创建沙箱超 180 s 报错 | 服务端有硬超时并清理资源；`RUST_LOG=debug asdax serve` 看卡在 devices/QMP/snapshot/envd 哪一段 |
 | `bench` 报模板不存在 | `--image-map` 绑定的模板名必须恰好是 `osworld`；单条 `run` 不受限 |
-| runner 报本机架构无轨迹池 | 池按 `platform.machine()` 选，`replays-arm` 需 aarch64 宿主机 |
+| runner 报本机架构无轨迹池 | 池按 `platform.machine()` 选（runner 与本工具的 `select_trajectory` 同映射），x86_64 宿主走 `replays-x86`、aarch64 走 `replays-arm`；suite 缺对应池会直接报错 |
 | 换了内核/QEMU 后沙箱起不来或行为怪 | 快照绑定内核与 QEMU 参数，模板 `--force` 重建；TCG/KVM 快照互不通用 |
 | `prepare.sh` 卡在 100 s 超时、pmem `df /` 多出 4.2 GiB | 镜像自带 `/swapfile` 在 pmem overlayfs 下被 `swapon` 全量 copy-up；用默认的 `dev/osworld-customize-rootfs.sh` 重建模板，勿用 `OSWORLD_CUSTOMIZE=''` |
 | TCG 跑完的耗时/内存数字 | 只能当功能验证；性能结论必须 `--accel kvm` 重建模板后重测 |
