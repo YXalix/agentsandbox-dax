@@ -103,7 +103,7 @@ def run(argv=None) -> None:
     prerequisites(extra=[(tools.tool("mkdaxfs"), "make daxfs")])
     with Work(NAME) as work:
         built = build(work)
-        files = {f"/{name}": tools.helper(name) for name in ("faultfile", "privcow", "shcow")}
+        files = {f"/{name}": tools.helper(name) for name in ("faultfile", "privcow", "shcow", "usock")}
         with guest(
             NAME, memory="512M", files=files,
             pmem=[(built["region"], False), (built["backing"], True)],
@@ -201,6 +201,13 @@ def run(argv=None) -> None:
             got = agent.check("md5sum", "/mnt/root/data/ovl.bin").text().split()[0]
             need(got == written, f"ovl.bin reads {got}, it was written as {written}")
             print("### the written file reads back with its written bytes")
+
+            # Socket/FIFO creation goes through ->mknod: Xorg binds
+            # /tmp/.X11-unix/X0, and without these markers OSWorld's
+            # prepare.sh dies silently (set -e on test -S) on a daxfs root.
+            got = agent.check("/usock", "/mnt/root/data").text().strip()
+            need(got.startswith("USOCK-OK"), f"unix socket/fifo on daxfs failed: {got!r}")
+            print("### unix socket bind/connect and mkfifo work on daxfs")
 
             agent.check("/faultfile", "/mnt/root/data/f01.bin")
             with guest(
