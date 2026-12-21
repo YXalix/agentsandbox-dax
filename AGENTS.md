@@ -89,6 +89,11 @@
   `scripts/apply-patches.sh` 叠加 `patches/firecracker/`（stamp `build/.firecracker-patch-stamp`），
   用 Bootlin musl 工具链（`build/toolchain/musl-<arch>`，缺失自动拉取）编静态 musl 二进制（保留官方
   seccomp 策略；GNU target 会回退到空 seccomp），`cmp -s` 安装到 `build/bin/firecracker`。
+  **Bootlin tarball 是 x86-64 宿主二进制**：非 x86_64 宿主（如在 aarch64 机器上原生构建）拉来也跑不了
+  （Exec format error）。`find_musl_gcc` 顺序：`CC_<target>` 环境变量 → PATH 上的 cross/musl gcc →
+  原生 musl 前缀（`$MUSL_PREFIX`、`/usr/local/musl`、`/opt/musl` 的 `bin/musl-gcc`）→ 仅 x86_64 宿主
+  才回退 Bootlin，其他宿主缺原生 musl 时报错退出并给出源码安装指引（原生 musl 只带 `musl-gcc`，
+  AR/RANLIB 自动回退宿主 binutils，无 C++ 源不需要 g++）。
   模板侧用 `asdax template build --vmm firecracker --accel kvm`（Firecracker 无 TCG），`meta.json`
   的 `vmm` 字段缺省按 `qemu` 读；两种 VMM 的快照互不通用。
 - x86_64 宿主交叉构建 arm64 guest：`build-kernel.sh` 无 aarch64 gcc 时自动拉 Bootlin 到

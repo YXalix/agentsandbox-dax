@@ -13,9 +13,12 @@
 #
 # Release builds target <arch>-unknown-linux-musl so the binary is statically
 # linked and picks up resources/seccomp/<target>.json (the GNU target falls
-# back to an empty seccomp policy).  When no musl cross compiler is on PATH,
-# a pinned Bootlin musl toolchain is fetched into build/toolchain/, the same
-# way build-kernel.sh fetches its aarch64 toolchain.
+# back to an empty seccomp policy).  Toolchain selection in find_musl_gcc, in
+# priority order: $CC_<target>, cross/musl gcc on PATH, a native musl prefix
+# ($MUSL_PREFIX, /usr/local/musl, /opt/musl), and finally a pinned Bootlin
+# musl toolchain fetched into build/toolchain/ -- the Bootlin tarballs are
+# x86-64-hosted binaries, so that fallback only works on x86-64 hosts (on
+# other hosts build a native musl from source instead).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -86,6 +89,28 @@ find_musl_gcc() {
         command -v musl-gcc
         return
     fi
+    # Bootlin tarballs are x86-64-hosted binaries, so on any other host they
+    # fail with "Exec format error". Prefer a native musl install there (built
+    # from musl source, e.g. --prefix=/usr/local/musl) and only fall through
+    # to Bootlin on x86-64 hosts.
+    local native
+    for native in ${MUSL_PREFIX:+"$MUSL_PREFIX/bin/musl-gcc"} \
+                  /usr/local/musl/bin/musl-gcc /opt/musl/bin/musl-gcc; do
+        if [ -x "$native" ]; then
+            printf '%s\n' "$native"
+            return
+        fi
+    done
+    if [ "$(uname -m)" != x86_64 ]; then
+        {
+            echo "### no usable musl-gcc on PATH and Bootlin toolchains are x86-64-hosted"
+            echo "### binaries that cannot run on a $(uname -m) host. Build a native musl:"
+            echo '###   curl -fsSL https://musl.libc.org/releases/musl-1.2.5.tar.gz | tar xz'
+            echo '###   (cd musl-1.2.5 && ./configure --prefix=/usr/local/musl && make -j"$(nproc)" && make install)'
+            echo "### or set MUSL_PREFIX to an existing native musl prefix"
+        } >&2
+        exit 1
+    fi
 
     local bootlin_dir version sha256 archive tc_dir
     case "$GUEST_ARCH" in
@@ -129,12 +154,19 @@ if command -v rustup >/dev/null 2>&1; then
 fi
 
 export "CC_$T=$MUSL_GCC"
-export "CXX_$T=$TC_PREFIX-g++"
-export "AR_$T=$TC_PREFIX-ar"
-export "RANLIB_$T=$TC_PREFIX-ranlib"
 export "CMAKE_C_COMPILER_$T=$MUSL_GCC"
-export "CMAKE_CXX_COMPILER_$T=$TC_PREFIX-g++"
 export "CARGO_TARGET_${TU}_LINKER=$MUSL_GCC"
+# A native musl install ships only bin/musl-gcc; skip prefix-derived g++ (no
+# C++ sources in the Firecracker dep tree) and use host binutils for the rest
+# (same-arch objects). Bootlin prefixes provide all of these.
+if [ -x "$TC_PREFIX-g++" ]; then
+    export "CXX_$T=$TC_PREFIX-g++" "CMAKE_CXX_COMPILER_$T=$TC_PREFIX-g++"
+fi
+if [ -x "$TC_PREFIX-ar" ]; then
+    export "AR_$T=$TC_PREFIX-ar" "RANLIB_$T=$TC_PREFIX-ranlib"
+else
+    export "AR_$T=ar" "RANLIB_$T=ranlib"
+fi
 
 (
     cd "$WORK"
