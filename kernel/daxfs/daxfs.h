@@ -17,6 +17,7 @@
 #endif
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/rwlock.h>
 #include <linux/xarray.h>
 #include "daxfs_format.h"
 #include "coherence.h"
@@ -135,12 +136,13 @@ struct daxfs_inode_info {
 	struct xarray ovl_pages;	/* Local cache: pgoff → overlay page ptr */
 	/*
 	 * pgoff → PFN of page-aligned immutable base data (backing_phys=
-	 * mapping or inline region bytes).  Base bytes never change, so the
-	 * resolved PFN is stable for the inode's lifetime; read faults hit
-	 * this instead of re-walking the overlay hash.  Entries are dropped
-	 * on truncate shrink and die with the inode.
+	 * mapping or inline region bytes).  The shared overlay data_epoch
+	 * invalidates the whole inode cache after any kernel publishes a
+	 * copy-up; base_pfns_lock serializes that flush with readers.
 	 */
 	struct xarray base_pfns;	/* Local cache: pgoff → base data PFN */
+	rwlock_t base_pfns_lock;
+	u64 base_pfns_epoch;
 };
 
 static inline struct daxfs_info *DAXFS_SB(struct super_block *sb)

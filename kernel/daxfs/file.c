@@ -9,6 +9,7 @@
 #include <linux/mm.h>
 #include <linux/uio.h>
 #include <linux/pagemap.h>
+#include <linux/pgalloc.h>
 #include <linux/dma-buf.h>
 #include <linux/splice.h>
 #include <linux/prefetch.h>
@@ -81,10 +82,10 @@ static void *daxfs_overlay_get_page_cached(struct daxfs_info *info,
 	return page;
 }
 
-void *daxfs_base_file_data(struct daxfs_info *info,
-			   struct inode *inode,
-			   loff_t pos, size_t len, size_t *out_len,
-			   s32 *pinned_slot)
+static void *daxfs_base_file_data_impl(struct daxfs_info *info,
+				       struct inode *inode,
+				       loff_t pos, size_t len, size_t *out_len,
+				       s32 *pinned_slot, bool overlay_done)
 {
 	struct daxfs_base_inode *raw;
 	u64 ino = inode->i_ino;
@@ -95,7 +96,7 @@ void *daxfs_base_file_data(struct daxfs_info *info,
 		*pinned_slot = -1;
 
 	/* Check overlay first (with local DRAM cache) */
-	if (info->overlay) {
+	if (info->overlay && !overlay_done) {
 		u64 pgoff = pos >> PAGE_SHIFT;
 		void *page = daxfs_overlay_get_page_cached(info, inode,
 							   pgoff);
@@ -176,6 +177,15 @@ void *daxfs_base_file_data(struct daxfs_info *info,
 			*out_len = len;
 		return info->mem + off;
 	}
+}
+
+void *daxfs_base_file_data(struct daxfs_info *info,
+			   struct inode *inode,
+			   loff_t pos, size_t len, size_t *out_len,
+			   s32 *pinned_slot)
+{
+	return daxfs_base_file_data_impl(info, inode, pos, len, out_len,
+					 pinned_slot, false);
 }
 
 /*
@@ -678,7 +688,9 @@ static int __daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 				for (pgoff = last_live + 1; pgoff <= old_last;
 				     pgoff++) {
 					xa_erase(&di->ovl_pages, pgoff);
+					write_lock(&di->base_pfns_lock);
 					xa_erase(&di->base_pfns, pgoff);
+					write_unlock(&di->base_pfns_lock);
 				}
 			}
 		}
@@ -747,6 +759,87 @@ static vm_fault_t daxfs_fault_copy(struct vm_fault *vmf,
 	return VM_FAULT_LOCKED;
 }
 
+struct daxfs_read_result {
+	void *data;
+	size_t len;
+	s32 pcslot;
+	unsigned long pfn;
+};
+
+static void daxfs_resolve_read(struct daxfs_info *info, struct inode *inode,
+			       pgoff_t pgoff, struct daxfs_read_result *result)
+{
+	struct daxfs_inode_info *di = DAXFS_I(inode);
+	loff_t pos = (loff_t)pgoff << PAGE_SHIFT;
+	u64 epoch;
+
+read_again:
+	result->data = NULL;
+	result->len = 0;
+	result->pcslot = -1;
+	result->pfn = 0;
+	epoch = 0;
+	if (info->overlay)
+		epoch = daxfs_load_once64(info->overlay->mem_model,
+					  &info->overlay->header->data_epoch);
+
+	read_lock(&di->base_pfns_lock);
+	if (di->base_pfns_epoch == epoch)
+		result->pfn = xa_to_value(xa_load(&di->base_pfns, pgoff));
+	read_unlock(&di->base_pfns_lock);
+	if (result->pfn) {
+		if (!info->overlay ||
+		    epoch == daxfs_load_once64(info->overlay->mem_model,
+					       &info->overlay->header->data_epoch))
+			return;
+		goto read_again;
+	}
+
+	if (info->overlay) {
+		void *page = daxfs_overlay_get_page_cached(info, inode, pgoff);
+
+		if (page) {
+			result->data = page;
+			result->len = PAGE_SIZE -
+				((unsigned long)page & (PAGE_SIZE - 1));
+			if (IS_ALIGNED((unsigned long)page, PAGE_SIZE))
+				result->pfn = daxfs_data_to_pfn(info, page);
+			return;
+		}
+	}
+
+	result->data = daxfs_base_file_data_impl(info, inode, pos, PAGE_SIZE,
+						 &result->len, &result->pcslot, true);
+	if (!result->data ||
+	    !IS_ALIGNED((unsigned long)result->data, PAGE_SIZE) ||
+	    daxfs_is_pcache_data(info, result->data))
+		return;
+
+	result->pfn = daxfs_data_to_pfn(info, result->data);
+	daxfs_pcache_put_page(info, result->pcslot);
+	result->pcslot = -1;
+	if (!result->pfn)
+		return;
+
+	write_lock(&di->base_pfns_lock);
+	if (di->base_pfns_epoch != epoch) {
+		xa_destroy(&di->base_pfns);
+		xa_init(&di->base_pfns);
+		di->base_pfns_epoch = epoch;
+	}
+	if (!info->overlay ||
+	    epoch == daxfs_load_once64(info->overlay->mem_model,
+				       &info->overlay->header->data_epoch)) {
+		xa_store(&di->base_pfns, pgoff, xa_mk_value(result->pfn),
+			 GFP_ATOMIC);
+		write_unlock(&di->base_pfns_lock);
+		return;
+	}
+	write_unlock(&di->base_pfns_lock);
+	result->pfn = 0;
+	goto read_again;
+}
+
 static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -755,7 +848,6 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
 	bool is_write = vmf->flags & FAULT_FLAG_WRITE;
 	void *data;
-	size_t len;
 	unsigned long pfn;
 
 	if (!is_write && pos >= inode->i_size)
@@ -821,67 +913,95 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 
 	/* Read path */
 	{
-		s32 pcslot = -1;
+		struct daxfs_read_result result;
 
-		/*
-		 * Overlay first: a cached base PFN must never shadow a
-		 * page that was copy-up'd after the cache entry was filled.
-		 */
-		if (info->overlay) {
-			void *page = daxfs_overlay_get_page_cached(info, inode,
-								   vmf->pgoff);
-
-			if (page) {
-				pfn = daxfs_data_to_pfn(info, page);
-				if (pfn &&
-				    IS_ALIGNED((unsigned long)page, PAGE_SIZE))
-					return vmf_insert_pfn_prot(vma,
-						vmf->address, pfn,
-						vma->vm_page_prot);
-				/* Unaligned overlay page: copy it. */
-				return daxfs_fault_copy(vmf, info, page,
-							PAGE_SIZE -
-							((unsigned long)page &
-							 (PAGE_SIZE - 1)),
-							-1);
-			}
-		}
-
-		/*
-		 * Immutable base data: the resolved PFN is cached per pgoff,
-		 * so repeat read faults skip the overlay hash lookup entirely.
-		 */
-		pfn = (unsigned long)xa_load(&DAXFS_I(inode)->base_pfns,
-					     vmf->pgoff);
-		if (pfn)
-			return vmf_insert_pfn_prot(vma, vmf->address, pfn,
+		daxfs_resolve_read(info, inode, vmf->pgoff, &result);
+		if (result.pfn)
+			return vmf_insert_pfn_prot(vma, vmf->address, result.pfn,
 						   vma->vm_page_prot);
-
-		data = daxfs_base_file_data(info, inode, pos,
-					    PAGE_SIZE, &len, &pcslot);
-
-		/*
-		 * Page-aligned data: use direct PFN mapping (immutable base
-		 * image and read-only backing_phys= pages never move).
-		 * Never use PFN mapping for pcache data (can be evicted).
-		 */
-		if (data &&
-		    IS_ALIGNED((unsigned long)data, PAGE_SIZE) &&
-		    !daxfs_is_pcache_data(info, data)) {
-			daxfs_pcache_put_page(info, pcslot);
-			pfn = daxfs_data_to_pfn(info, data);
-			if (pfn) {
-				xa_store(&DAXFS_I(inode)->base_pfns, vmf->pgoff,
-					 xa_mk_value(pfn), GFP_KERNEL);
-				return vmf_insert_pfn_prot(vma, vmf->address,
-							   pfn,
-							   vma->vm_page_prot);
-			}
-		}
-
-		/* Non-page-aligned base image data, or pcache data */
-		return daxfs_fault_copy(vmf, info, data, len, pcslot);
+		return daxfs_fault_copy(vmf, info, result.data, result.len,
+					result.pcslot);
 	}
+}
+
+#define DAXFS_FAULT_AROUND_PAGES 16
+
+static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
+				      pgoff_t start_pgoff, pgoff_t end_pgoff)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct inode *inode = file_inode(vma->vm_file);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	unsigned long pfns[DAXFS_FAULT_AROUND_PAGES] = {};
+	pgoff_t file_end, index;
+	unsigned long addr;
+	vm_fault_t ret = 0;
+	bool any = false;
+	int i, nr_pages;
+
+	/* pcache fills can sleep; its single-page fault path remains the fallback. */
+	if ((info->pcache && !info->backing_mem) || !i_size_read(inode))
+		return 0;
+
+	file_end = DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE) - 1;
+	start_pgoff = max(start_pgoff,
+			  vmf->pgoff & ~(pgoff_t)(DAXFS_FAULT_AROUND_PAGES - 1));
+	end_pgoff = min3(end_pgoff, file_end,
+			 start_pgoff + DAXFS_FAULT_AROUND_PAGES - 1);
+	if (start_pgoff > end_pgoff)
+		return 0;
+	nr_pages = end_pgoff - start_pgoff + 1;
+
+	for (i = 0; i < nr_pages; i++) {
+		struct daxfs_read_result result;
+
+		index = start_pgoff + i;
+		daxfs_resolve_read(info, inode, index, &result);
+		daxfs_pcache_put_page(info, result.pcslot);
+		pfns[i] = result.pfn;
+		any |= result.pfn != 0;
+	}
+	if (!any)
+		return 0;
+
+	if (pmd_none(*vmf->pmd)) {
+		spinlock_t *ptl;
+
+		if (!vmf->prealloc_pte)
+			return 0;
+		ptl = pmd_lock(vma->vm_mm, vmf->pmd);
+		if (likely(pmd_none(*vmf->pmd))) {
+			mm_inc_nr_ptes(vma->vm_mm);
+			smp_wmb();
+			pmd_populate(vma->vm_mm, vmf->pmd, vmf->prealloc_pte);
+			vmf->prealloc_pte = NULL;
+		}
+		spin_unlock(ptl);
+	}
+
+	addr = vma->vm_start +
+		((start_pgoff - vma_start_pgoff(vma)) << PAGE_SHIFT);
+	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, addr, &vmf->ptl);
+	if (!vmf->pte)
+		return 0;
+
+	for (i = 0; i < nr_pages; i++, addr += PAGE_SIZE) {
+		pgprot_t prot = vma->vm_page_prot;
+		pte_t *pte = vmf->pte + i;
+		pte_t entry;
+
+		if (!pfns[i] || !pte_none(ptep_get(pte)) ||
+		    !pfn_modify_allowed(pfns[i], prot))
+			continue;
+		pfnmap_setup_cachemode_pfn(pfns[i], &prot);
+		entry = pte_mkspecial(pfn_pte(pfns[i], prot));
+		set_pte_at(vma->vm_mm, addr, pte, entry);
+		update_mmu_cache(vma, addr, pte);
+		if (addr == vmf->address)
+			ret = VM_FAULT_NOPAGE;
+	}
+	pte_unmap_unlock(vmf->pte, vmf->ptl);
+	return ret;
 }
 
 static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
@@ -953,6 +1073,7 @@ static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
 
 static const struct vm_operations_struct daxfs_dax_vm_ops = {
 	.fault		= daxfs_dax_fault,
+	.map_pages	= daxfs_dax_map_pages,
 	.pfn_mkwrite	= daxfs_dax_pfn_mkwrite,
 };
 

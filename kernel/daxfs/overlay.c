@@ -636,7 +636,8 @@ void *daxfs_overlay_alloc_page(struct daxfs_info *info, u64 ino, u64 pgoff,
  * other hosts never see uninitialised data.
  *
  * If another host already published this (ino, pgoff), recycles our
- * entry and returns the existing page.  Otherwise returns @page.
+ * entry and returns the existing page.  Otherwise returns @page and advances
+ * data_epoch so cached base PFNs are revalidated on every kernel.
  * Returns NULL only on hash-table-full.
  */
 void *daxfs_overlay_publish_page(struct daxfs_info *info, u64 ino,
@@ -656,6 +657,22 @@ void *daxfs_overlay_publish_page(struct daxfs_info *info, u64 ino,
 	}
 	if (ret)
 		return NULL;
+
+	/* Readers recheck this after a cached-PFN hit.  A CAS is required
+	 * because publishers on other kernels do not take our ovl_lock. */
+	{
+		u64 old = daxfs_load_once64(ovl->mem_model,
+					    &ovl->header->data_epoch);
+		u64 prev;
+
+		do {
+			prev = daxfs_cas64(ovl->mem_model,
+					   &ovl->header->data_epoch, old, old + 1);
+			if (prev == old)
+				break;
+			old = prev;
+		} while (true);
+	}
 
 	return page;
 }

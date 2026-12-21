@@ -23,6 +23,8 @@ struct inode *daxfs_alloc_inode(struct super_block *sb)
 	di->data_offset = 0;
 	xa_init(&di->ovl_pages);
 	xa_init(&di->base_pfns);
+	rwlock_init(&di->base_pfns_lock);
+	di->base_pfns_epoch = 0;
 
 	return &di->vfs_inode;
 }

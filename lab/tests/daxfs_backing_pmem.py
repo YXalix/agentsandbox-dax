@@ -10,12 +10,14 @@ read() and through mmap — and nothing is written on the COW path either.
 Checked here:
 
   - 80 MiB read + a 16 MiB mmap + binaries executed from the image leave
-    Cached, Buffers, nr_file_pages and MemFree where they were;
+    Cached, Buffers, nr_file_pages and MemFree where they were, with 16-page
+    fault-around reducing the mmap to about 256 actual faults;
   - the image still holds the bytes mkdaxfs baked (66 base files);
   - a writable MAP_PRIVATE mapping of a base file takes a private copy
     and leaves the file alone;
   - an unaligned partial-page write to a base file is seeded from the
-    backing and read back right;
+    backing and read back right, including through a previously cached
+    base PFN after local and cross-guest copy-up;
   - a tmpfs stacked on a base-image directory (/etc) survives overlay
     writes and unmounts cleanly; utimensat on a base file returns;
   - writes into a fresh directory land and read back.
@@ -55,6 +57,8 @@ def build(work: Work) -> dict:
                 out.write(random.read(1 << 20))
         with open(os.path.join(src, "data", "big.bin"), "wb") as out:
             out.write(random.read(16 << 20))
+    with open(os.path.join(src, "data", "repeat.bin"), "wb") as out:
+        out.write(b"0123456789abcdef" * 4096)
     baked = {
         f"{sub}/{name}": digest(os.path.join(src, sub, name))
         for sub in ("data", "etc")
@@ -122,7 +126,10 @@ def run(argv=None) -> None:
             table = md5_table(agent.check("sh", "-c", "md5sum /mnt/root/data/*.bin /mnt/root/etc/marker").text())
             agent.check("sh", "-c", "cat /mnt/root/data/big.bin > /dev/null")
             after_read = memory(agent)
-            agent.check("/faultfile", "/mnt/root/data/big.bin")
+            faulted = agent.check("/faultfile", "/mnt/root/data/big.bin").text()
+            minflt = int(faulted.rsplit("minflt=", 1)[1])
+            need(minflt <= 272, f"16 MiB mmap took {minflt} faults; 16-page fault-around did not engage")
+            print(f"### 16 MiB shared mmap completed in {minflt} faults")
             after_mmap = memory(agent)
             inside("/bin/busybox", "--list")
             after_exec = memory(agent)
@@ -141,15 +148,40 @@ def run(argv=None) -> None:
                 need(got == want, f"{path} reads {got}, mkdaxfs baked {want}")
             print(f"### {len(built['baked'])} base files read back through backing_phys with their baked bytes")
 
+            for attempt in range(2):
+                agent.check("/faultfile", "/mnt/root/data/repeat.bin", "0", "0123456789abcdef")
+            print("### repeated shared mappings of one base file preserve its bytes")
+
+            agent.check("/faultfile", "/mnt/root/data/f01.bin")
+            with guest(
+                NAME + "-writer", memory="512M", files=files,
+                pmem=[(built["region"], False), (built["backing"], True)],
+            ) as writer:
+                (other_base, other_size), (other_data, other_data_size) = pmem_namespaces(writer.agent)
+                writer.agent.check("mkdir", "-p", "/mnt/root")
+                writer.agent.check(
+                    "mount", "-t", "daxfs",
+                    "-o", f"phys={other_base},size={other_size},backing_phys={other_data},backing_size={other_data_size}",
+                    "none", "/mnt/root",
+                )
+                writer.agent.check(
+                    "sh", "-c",
+                    f"printf {COW_TEXT} | dd of=/mnt/root/data/f01.bin bs=1 seek=100 conv=notrunc 2>/dev/null",
+                )
+                agent.check("/faultfile", "/mnt/root/data/f01.bin", "100", COW_TEXT)
+            print("### cross-guest copy-up invalidated the cached base PFN")
+
             need(inside("/privcow", "/etc/marker").text().strip() == "PRIVATE-COW-OK", "MAP_PRIVATE write was not private")
             inside("touch", "-c", "/etc/marker", timeout=30)  # utimensat used to deadlock in ->setattr
             agent.check("sh", "-c", "head -c 524288 /mnt/root/.rand > /mnt/root/guest_w.bin; wc -c < /mnt/root/guest_w.bin")
+            agent.check("/faultfile", "/mnt/root/data/f00.bin")
             got = inside(
                 "sh", "-c",
                 f"printf {COW_TEXT} | dd of=/data/f00.bin bs=1 seek=100 conv=notrunc 2>/dev/null; "
                 "dd if=/data/f00.bin bs=1 skip=100 count=21 2>/dev/null; echo",
             ).text().strip()
             need(got == COW_TEXT, f"the unaligned partial overwrite read back {got!r}")
+            agent.check("/faultfile", "/mnt/root/data/f00.bin", "100", COW_TEXT)
 
             # A tmpfs on a base-image directory must survive overlay writes and unmount cleanly.
             agent.check("sh", "-c", "echo x > /mnt/root/overlay-probe")

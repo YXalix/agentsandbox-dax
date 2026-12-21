@@ -195,7 +195,7 @@ struct daxfs_overlay_bucket {
  *
  * Bucket count/shift are in the main superblock.
  * This header carries magic/version for validation plus
- * runtime-mutable fields (pool_alloc, next_ino).
+ * runtime-mutable fields (pool_alloc, next_ino, data_epoch).
  */
 struct daxfs_overlay_header {
 	__le32 magic;			/* DAXFS_OVERLAY_MAGIC */
@@ -215,8 +215,9 @@ struct daxfs_overlay_header {
 	__le64 free_inode;		/* Free list: inode entries */
 	__le64 free_data;		/* Free list: data page entries */
 	__le64 free_dirent;		/* Free list: dirent entries */
+	__le64 data_epoch;		/* Published data-page generation */
 
-	__u8   reserved[4096 - 72];	/* Pad to 4KB */
+	__u8   reserved[4096 - 80];	/* Pad to 4KB */
 };
 
 /*
