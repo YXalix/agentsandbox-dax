@@ -6,7 +6,9 @@
  */
 
 #include <linux/fs.h>
+#include <linux/memremap.h>
 #include <linux/mm.h>
+#include <linux/rmap.h>
 #include <linux/uio.h>
 #include <linux/pagemap.h>
 #include <linux/pgalloc.h>
@@ -547,8 +549,8 @@ static ssize_t __daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			if (!page)
 				return total ? total : -ENOSPC;
 
-			xa_store(&DAXFS_I(inode)->ovl_pages, pgoff, page,
-				 GFP_KERNEL);
+		xa_store(&DAXFS_I(inode)->ovl_pages, pgoff, page,
+			 GFP_KERNEL);
 		}
 
 		copied = daxfs_copy_from_iter(info, page + intra, chunk, from);
@@ -850,6 +852,38 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	void *data;
 	unsigned long pfn;
 
+	if (vmf->cow_page) {
+		/*
+		 * Write fault on a private mapping: do_cow_fault has already
+		 * preallocated the anonymous page.  Fill it from the current
+		 * data directly (the fs/dax.c dax_fault_cow_page pattern) and
+		 * report DONE_COW, so the generic mm never maps the shared
+		 * backing and the copy is made once, not twice.  The pointer
+		 * must come from daxfs_base_file_data, which always yields a
+		 * readable address: resolve_read returns only a PFN once its
+		 * base-PFN cache holds the page.
+		 */
+		size_t len = 0;
+		s32 pcslot;
+		void *data;
+		vm_fault_t ret;
+		void *dst;
+
+		if (pos >= i_size_read(inode))
+			return VM_FAULT_SIGBUS;
+
+		data = daxfs_base_file_data(info, inode, pos, PAGE_SIZE,
+					    &len, &pcslot);
+		dst = kmap_local_page(vmf->cow_page);
+		daxfs_copy_page(dst, data, len);
+		kunmap_local(dst);
+		/* Release the pcache slot only after the copy read it. */
+		daxfs_pcache_put_page(info, pcslot);
+		__SetPageUptodate(vmf->cow_page);
+		ret = finish_fault(vmf);
+		return ret ? ret : VM_FAULT_DONE_COW;
+	}
+
 	if (!is_write && pos >= inode->i_size)
 		return VM_FAULT_SIGBUS;
 
@@ -914,11 +948,39 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	/* Read path */
 	{
 		struct daxfs_read_result result;
+		struct page *page;
+		vm_fault_t ret;
 
 		daxfs_resolve_read(info, inode, vmf->pgoff, &result);
-		if (result.pfn)
-			return vmf_insert_pfn_prot(vma, vmf->address, result.pfn,
-						   vma->vm_page_prot);
+		if (result.pfn) {
+			/*
+			 * VM_MAYSHARE, not VM_SHARED: a read-only MAP_SHARED
+			 * mapping keeps only VM_MAYSHARE, and its faults are
+			 * the special-PFN path (writes are impossible there).
+			 */
+			if (vma->vm_flags & VM_MAYSHARE)
+				return vmf_insert_pfn_prot(vma, vmf->address,
+						result.pfn, vma->vm_page_prot);
+			/*
+			 * Private mapping: insert the backing page itself as a
+			 * refcounted page PTE.  vmf_insert_pfn_prot's PFNMAP-cow
+			 * invariant forbids special PTEs here (MAP_PRIVATE keeps
+			 * VM_MAYWRITE, so mprotect may make the mapping writable
+			 * later); a page PTE lets writes COW through do_wp_page,
+			 * exactly like the DAX core does for private mappings.
+			 * The page is held first: backing pages start at refcount
+			 * zero and insert_page's validation refuses a dead page.
+			 * Its vmemmap must materialize first too — the shared
+			 * FS-DAX vmemmap maps struct pages on demand.
+			 */
+			page = pfn_to_page(result.pfn);
+			if (vmemmap_materialize_page(page, 0))
+				return VM_FAULT_OOM;
+			folio_get(page_folio(page));
+			ret = vmf_insert_page_mkwrite(vmf, page, false);
+			folio_put(page_folio(page));
+			return ret;
+		}
 		return daxfs_fault_copy(vmf, info, result.data, result.len,
 					result.pcslot);
 	}
@@ -937,6 +999,7 @@ static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 	unsigned long addr;
 	vm_fault_t ret = 0;
 	bool any = false;
+	bool shared;
 	int i, nr_pages;
 
 	/* pcache fills can sleep; its single-page fault path remains the fallback. */
@@ -944,6 +1007,7 @@ static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 		return 0;
 
 	file_end = DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE) - 1;
+	shared = vma->vm_flags & VM_MAYSHARE;
 	start_pgoff = max(start_pgoff,
 			  vmf->pgoff & ~(pgoff_t)(DAXFS_FAULT_AROUND_PAGES - 1));
 	end_pgoff = min3(end_pgoff, file_end,
@@ -990,8 +1054,45 @@ static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 		pte_t *pte = vmf->pte + i;
 		pte_t entry;
 
-		if (!pfns[i] || !pte_none(ptep_get(pte)) ||
-		    !pfn_modify_allowed(pfns[i], prot))
+		if (!pfns[i] || !pte_none(ptep_get(pte)))
+			continue;
+		if (!shared) {
+			struct page *page = pfn_to_page(pfns[i]);
+			struct folio *folio = page_folio(page);
+
+			/*
+			 * The shared branch installs special PFN PTEs, which
+			 * vma_is_cow_mapping forbids on private VMAs (they keep
+			 * VM_MAYWRITE).  Install the backing page itself
+			 * instead — the insert_page() sequence, open-coded to
+			 * keep the whole batch under one PTE lock.  The vmemmap
+			 * must materialize before any struct-page access (the
+			 * shared FS-DAX vmemmap maps struct pages on demand);
+			 * pages that cannot be mapped this way fall through to
+			 * the single-page fault path.
+			 */
+			if (vmemmap_materialize_page(page, 0))
+				continue;
+			folio_get(folio);
+			if (folio_test_anon(folio) || page_has_type(page) ||
+			    folio_ref_count_over_limit(folio)) {
+				folio_put(folio);
+				continue;
+			}
+			flush_dcache_folio(folio);
+			flush_icache_pages(vma, page, 1);
+			entry = pte_sw_mkyoung(mk_pte(page, prot));
+			folio_get(folio);
+			inc_mm_counter(vma->vm_mm, mm_counter_file(folio));
+			folio_add_file_rmap_pte(folio, page, vma);
+			set_pte_at(vma->vm_mm, addr, pte, entry);
+			folio_put(folio);
+			update_mmu_cache(vma, addr, pte);
+			if (addr == vmf->address)
+				ret = VM_FAULT_NOPAGE;
+			continue;
+		}
+		if (!pfn_modify_allowed(pfns[i], prot))
 			continue;
 		pfnmap_setup_cachemode_pfn(pfns[i], &prot);
 		entry = pte_mkspecial(pfn_pte(pfns[i], prot));
@@ -1077,44 +1178,12 @@ static const struct vm_operations_struct daxfs_dax_vm_ops = {
 	.pfn_mkwrite	= daxfs_dax_pfn_mkwrite,
 };
 
-/* Base image data never changes, so the page cache may keep a copy */
-static bool daxfs_page_immutable(struct daxfs_info *info,
-				 struct inode *inode, pgoff_t pgoff)
-{
-	if (info->pcache || !daxfs_valid_base_ino(info, inode->i_ino))
-		return false;
-	return !info->overlay ||
-	       !daxfs_overlay_get_page_cached(info, inode, pgoff);
-}
-
 /*
- * Private mappings share page cache pages, which reclaim and migration
- * can move. Data that may change, in this kernel or another, is copied
- * at fault time instead, as the page cache would serve it stale.
+ * The inode's address_space stays empty: private mappings insert backing
+ * pages directly (no page cache) and shared mappings are PFNMAP, so no
+ * read path populates i_pages.  daxfs_aops remains wired for the generic
+ * machinery (invalidate helpers etc. are no-ops on an empty cache).
  */
-static vm_fault_t daxfs_private_fault(struct vm_fault *vmf)
-{
-	struct inode *inode = file_inode(vmf->vma->vm_file);
-	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
-	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
-	size_t len = 0;
-	s32 pcslot;
-	void *data;
-
-	if (daxfs_page_immutable(info, inode, vmf->pgoff))
-		return filemap_fault(vmf);
-
-	if (pos >= i_size_read(inode))
-		return VM_FAULT_SIGBUS;
-
-	data = daxfs_base_file_data(info, inode, pos, PAGE_SIZE, &len, &pcslot);
-	return daxfs_fault_copy(vmf, info, data, len, pcslot);
-}
-
-/* No ->map_pages: fault-around would map cached pages without the check */
-static const struct vm_operations_struct daxfs_private_vm_ops = {
-	.fault		= daxfs_private_fault,
-};
 
 /*
  * ============================================================================
@@ -1137,7 +1206,14 @@ static int daxfs_file_mmap(struct file *file, struct vm_area_struct *vma)
 		vm_flags_set(vma, VM_PFNMAP);
 		vma->vm_ops = &daxfs_dax_vm_ops;
 	} else {
-		vma->vm_ops = &daxfs_private_vm_ops;
+		/*
+		 * MAP_PRIVATE keeps VM_MAYWRITE unconditionally (mprotect may
+		 * add write permission later), so VM_PFNMAP and special PFN
+		 * PTEs are forbidden.  Faults insert the backing pages as
+		 * refcounted page PTEs instead; writes COW through the
+		 * generic mm paths and fault-around amortizes the entry cost.
+		 */
+		vma->vm_ops = &daxfs_dax_vm_ops;
 	}
 	return 0;
 }

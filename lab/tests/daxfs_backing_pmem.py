@@ -15,6 +15,9 @@ Checked here:
   - the image still holds the bytes mkdaxfs baked (66 base files);
   - a writable MAP_PRIVATE mapping of a base file takes a private copy
     and leaves the file alone;
+  - a read-only MAP_PRIVATE mapping maps the backing PFNs directly
+    (16-page fault-around, about 256 faults for 16 MiB) and sees copy-up
+    updates on its next fault;
   - an unaligned partial-page write to a base file is seeded from the
     backing and read back right, including through a previously cached
     base PFN after local and cross-guest copy-up;
@@ -152,6 +155,16 @@ def run(argv=None) -> None:
                 agent.check("/faultfile", "/mnt/root/data/repeat.bin", "0", "0123456789abcdef")
             print("### repeated shared mappings of one base file preserve its bytes")
 
+            # Read-only private mappings cannot gain write permission, so
+            # faults may map the backing PFNs directly, fault-around included.
+            faulted = agent.check("/faultfile", "-private", "/mnt/root/data/big.bin").text()
+            minflt = int(faulted.rsplit("minflt=", 1)[1])
+            need(minflt <= 272, f"16 MiB private mmap took {minflt} faults; read-only private fault-around did not engage")
+            print(f"### 16 MiB private mmap completed in {minflt} faults")
+            for attempt in range(2):
+                agent.check("/faultfile", "-private", "/mnt/root/data/repeat.bin", "0", "0123456789abcdef")
+            print("### repeated private mappings of one base file preserve its bytes")
+
             agent.check("/faultfile", "/mnt/root/data/f01.bin")
             with guest(
                 NAME + "-writer", memory="512M", files=files,
@@ -170,6 +183,10 @@ def run(argv=None) -> None:
                 )
                 agent.check("/faultfile", "/mnt/root/data/f01.bin", "100", COW_TEXT)
             print("### cross-guest copy-up invalidated the cached base PFN")
+
+            # A fresh read-only private mapping must see the same update.
+            agent.check("/faultfile", "-private", "/mnt/root/data/f01.bin", "100", COW_TEXT)
+            print("### cross-guest copy-up is visible to a fresh private mapping")
 
             need(inside("/privcow", "/etc/marker").text().strip() == "PRIVATE-COW-OK", "MAP_PRIVATE write was not private")
             inside("touch", "-c", "/etc/marker", timeout=30)  # utimensat used to deadlock in ->setattr
