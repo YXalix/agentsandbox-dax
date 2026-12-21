@@ -7,7 +7,7 @@
  *   mmappriv  <file> <mib> <iters>      MAP_PRIVATE read-fault throughput (per-fault copy)
  *   seqwrite  <path-prefix> <mib> <iters>  write() to fresh overlay files (copy-up alloc)
  *   overwrite <file> <mib>              single-pass write() over a base file
- *   concwrite <path-prefix> <threads> <mib-per-thread>  parallel writes + verify
+ *   concwrite <path-prefix> <threads> <mib-per-thread> [rounds]  parallel writes + verify
  *   statwalk  <dir> <count> <rounds>    open+fstat+close over pre-created files
  *   exec-cold <elf> <arg> <iters>       cold-exec a fixed ELF, wall + fault counts
  *   open-tree <dir> <iters>             readdir the tree, open+fstat every file
@@ -294,6 +294,7 @@ struct conc_arg {
 	const char *prefix;
 	int idx;
 	size_t mib;
+	int rounds;
 	double write_sec;
 	double verify_sec;
 	int verified;
@@ -303,76 +304,88 @@ static void *conc_thread(void *raw)
 {
 	struct conc_arg *a = raw;
 	char path[256], *buf = fill_buf(CHUNK);
-	size_t done = 0, total = a->mib << 20;
-	double t0;
-	int fd;
+	size_t total = a->mib << 20;
+	int r;
 
 	snprintf(path, sizeof(path), "%s-t%d", a->prefix, a->idx);
 	memset(buf, 0x40 + a->idx, CHUNK);
-	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0) {
-		perror("open concwrite");
-		return (void *)1;
-	}
-	t0 = now_sec();
-	while (done < total) {
-		size_t want = total - done;
-		ssize_t n = write(fd, buf, want > CHUNK ? CHUNK : want);
-
-		if (n <= 0) {
-			fprintf(stderr, "concwrite write failed: %s\n",
-				strerror(errno));
-			close(fd);
-			return (void *)1;
-		}
-		done += (size_t)n;
-	}
-	a->write_sec = now_sec() - t0;
-	close(fd);
-	t0 = now_sec();
-
-	/* verify read-back under concurrency */
-	fd = open(path, O_RDONLY);
-	if (fd < 0)
-		return (void *)1;
-	for (done = 0; done < total; ) {
+	/*
+	 * Repeat write -> verify -> unlink rounds so short bursts amortize
+	 * host scheduling/frequency dips; unlink hands pool pages back before
+	 * the next round, keeping the live set at threads * mib_each.
+	 */
+	for (r = 0; r < a->rounds; r++) {
 		char rb[CHUNK];
-		size_t want = total - done, got = 0;
-		ssize_t n;
+		size_t done = 0;
+		double t0;
+		int fd;
 
-		if (want > CHUNK)
-			want = CHUNK;
-		while (got < want) {
-			n = read(fd, rb + got, want - got);
+		fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd < 0) {
+			perror("open concwrite");
+			goto fail;
+		}
+		t0 = now_sec();
+		while (done < total) {
+			size_t want = total - done;
+			ssize_t n = write(fd, buf, want > CHUNK ? CHUNK : want);
+
 			if (n <= 0) {
-				a->verified = 0;
+				fprintf(stderr, "concwrite write failed: %s\n",
+					strerror(errno));
 				close(fd);
-				unlink(path);
-				return (void *)1;
+				goto fail;
 			}
-			got += (size_t)n;
+			done += (size_t)n;
 		}
-		if (memcmp(rb, buf, want) != 0) {
-			a->verified = 0;
-			close(fd);
-			unlink(path);
-			return (void *)1;
+		a->write_sec += now_sec() - t0;
+		close(fd);
+		t0 = now_sec();
+
+		/* verify read-back under concurrency */
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			goto fail;
+		for (done = 0; done < total; ) {
+			size_t want = total - done, got = 0;
+			ssize_t n;
+
+			if (want > CHUNK)
+				want = CHUNK;
+			while (got < want) {
+				n = read(fd, rb + got, want - got);
+				if (n <= 0) {
+					close(fd);
+					goto fail;
+				}
+				got += (size_t)n;
+			}
+			if (memcmp(rb, buf, want) != 0) {
+				close(fd);
+				goto fail;
+			}
+			done += want;
 		}
-		done += want;
+		close(fd);
+		a->verify_sec += now_sec() - t0;
+		unlink(path);	/* hand overlay pool pages back */
 	}
 	a->verified = 1;
-	close(fd);
-	a->verify_sec = now_sec() - t0;
 	printf("### BENCH-CW-DETAIL t%d write=%.3fs verify=%.3fs\n",
 	       a->idx, a->write_sec, a->verify_sec);
-	unlink(path);	/* hand overlay pool pages back */
 	free(buf);
 	return NULL;
+
+fail:
+	unlink(path);
+	free(buf);
+	return (void *)1;
 }
 
 /* Aggregate parallel-write throughput: one writer thread per distinct file.
  * The metric is wall-clock time from first thread start to last join. */
-static void bench_concwrite(const char *prefix, int threads, size_t mib_each)
+static void bench_concwrite(const char *prefix, int threads, size_t mib_each,
+			    int rounds)
 {
 	pthread_t *tid = calloc(threads, sizeof(pthread_t));
 	struct conc_arg *args = calloc(threads, sizeof(struct conc_arg));
@@ -384,6 +397,7 @@ static void bench_concwrite(const char *prefix, int threads, size_t mib_each)
 		args[i].prefix = prefix;
 		args[i].idx = i;
 		args[i].mib = mib_each;
+		args[i].rounds = rounds;
 		args[i].verified = 0;
 		if (pthread_create(&tid[i], NULL, conc_thread, &args[i])) {
 			perror("pthread_create");
@@ -396,7 +410,7 @@ static void bench_concwrite(const char *prefix, int threads, size_t mib_each)
 		pthread_join(tid[i], &ret);
 		if (ret != NULL || !args[i].verified)
 			fail = 1;
-		agg_mib += (double)(mib_each << 20) / (1024.0 * 1024.0);
+		agg_mib += (double)(mib_each << 20) * rounds / (1024.0 * 1024.0);
 	}
 	t1 = now_sec();
 	printf("### BENCH concwrite %.1f MiB/s\n", agg_mib / (t1 - t0));
@@ -654,8 +668,9 @@ int main(int argc, char **argv)
 		bench_seqwrite(argv[2], (size_t)atol(argv[3]), atoi(argv[4]));
 	else if (!strcmp(argv[1], "overwrite") && argc == 4)
 		bench_overwrite(argv[2], (size_t)atol(argv[3]));
-	else if (!strcmp(argv[1], "concwrite") && argc == 5)
-		bench_concwrite(argv[2], atoi(argv[3]), (size_t)atol(argv[4]));
+	else if (!strcmp(argv[1], "concwrite") && (argc == 5 || argc == 6))
+		bench_concwrite(argv[2], atoi(argv[3]), (size_t)atol(argv[4]),
+				argc == 6 ? atoi(argv[5]) : 1);
 	else if (!strcmp(argv[1], "statwalk") && argc == 5)
 		bench_statwalk(argv[2], atoi(argv[3]), atoi(argv[4]));
 	else if (!strcmp(argv[1], "recycle") && argc == 6)

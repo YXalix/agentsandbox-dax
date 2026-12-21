@@ -74,6 +74,8 @@ OVER_MIB = 32
 WRITE_MIB = 48
 TREE_FILES = 2048
 CONC_MIB = 32
+CONC_ROUNDS = 8
+RECYCLE_ROUNDS = 48
 REGION_SIZE = 512 << 20
 ROOTFS_SIZE = 768 << 20
 PMEM_ALIGN = 128 << 20
@@ -320,11 +322,14 @@ class Run:
             ("mmappriv", ("/data/seq.bin", 64, iters)),
             ("overwrite", ("/data/over.bin", OVER_MIB)),
             ("seqwrite", ("/tmp/w", WRITE_MIB, iters)),
-            ("concwrite", ("/tmp/c", conc, CONC_MIB)),
-            # 6 rounds x 4 files x 16 MiB over one pool budget: only stays
-            # green when unlink reclamation returns pool pages (a leak
-            # would ENOSPC by round 6).
-            ("recycle", ("/tmp/rc", 16, 4, 6)),
+            # 8 rounds x 4 threads x 32 MiB (128 MiB live per round):
+            # unlink between rounds keeps the 384 MiB pool safe while the
+            # ~250 ms burst averages out host scheduling/HWP dips.
+            ("concwrite", ("/tmp/c", conc, CONC_MIB, CONC_ROUNDS)),
+            # 48 rounds x 4 files x 16 MiB over one pool budget (64 MiB
+            # live per round): ~400 ms burst; only stays green when unlink
+            # reclamation returns pool pages (a leak would ENOSPC).
+            ("recycle", ("/tmp/rc", 16, 4, RECYCLE_ROUNDS)),
             ("statwalk", ("/data/tree", TREE_FILES, iters)),
             # Last: exec-cold drops caches every iteration, so nothing
             # after it would measure a warm state.
