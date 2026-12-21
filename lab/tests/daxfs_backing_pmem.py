@@ -131,7 +131,7 @@ def run(argv=None) -> None:
             after_read = memory(agent)
             faulted = agent.check("/faultfile", "/mnt/root/data/big.bin").text()
             minflt = int(faulted.rsplit("minflt=", 1)[1])
-            need(minflt <= 272, f"16 MiB mmap took {minflt} faults; 16-page fault-around did not engage")
+            need(minflt <= 16, f"16 MiB mmap took {minflt} faults; PMD windows did not engage")
             print(f"### 16 MiB shared mmap completed in {minflt} faults")
             after_mmap = memory(agent)
             inside("/bin/busybox", "--list")
@@ -159,11 +159,28 @@ def run(argv=None) -> None:
             # faults may map the backing PFNs directly, fault-around included.
             faulted = agent.check("/faultfile", "-private", "/mnt/root/data/big.bin").text()
             minflt = int(faulted.rsplit("minflt=", 1)[1])
-            need(minflt <= 272, f"16 MiB private mmap took {minflt} faults; read-only private fault-around did not engage")
+            need(minflt <= 16, f"16 MiB private mmap took {minflt} faults; whole-window sweeps did not engage")
             print(f"### 16 MiB private mmap completed in {minflt} faults")
             for attempt in range(2):
                 agent.check("/faultfile", "-private", "/mnt/root/data/repeat.bin", "0", "0123456789abcdef")
             print("### repeated private mappings of one base file preserve its bytes")
+
+            # A file written through the write path lives in the overlay
+            # pool; write batches of at least one PMD window are 2 MiB
+            # aligned, so PMD faults must engage on mmaps of it as well.
+            agent.check("sh", "-c", "dd if=/dev/urandom of=/mnt/root/data/ovl.bin bs=4M count=4 2>/dev/null")
+            written = agent.check("md5sum", "/mnt/root/data/ovl.bin").text().split()[0]
+            faulted = agent.check("/faultfile", "/mnt/root/data/ovl.bin").text()
+            minflt = int(faulted.rsplit("minflt=", 1)[1])
+            need(minflt <= 16, f"16 MiB mmap of a written file took {minflt} faults; overlay PMD windows did not engage")
+            print(f"### 16 MiB shared mmap of a written (overlay) file completed in {minflt} faults")
+            faulted = agent.check("/faultfile", "-private", "/mnt/root/data/ovl.bin").text()
+            minflt = int(faulted.rsplit("minflt=", 1)[1])
+            need(minflt <= 16, f"16 MiB private mmap of a written file took {minflt} faults; overlay sweeps did not engage")
+            print(f"### 16 MiB private mmap of a written (overlay) file completed in {minflt} faults")
+            got = agent.check("md5sum", "/mnt/root/data/ovl.bin").text().split()[0]
+            need(got == written, f"ovl.bin reads {got}, it was written as {written}")
+            print("### the written file reads back with its written bytes")
 
             agent.check("/faultfile", "/mnt/root/data/f01.bin")
             with guest(

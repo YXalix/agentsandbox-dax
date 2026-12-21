@@ -136,11 +136,14 @@ struct daxfs_inode_info {
 	struct xarray ovl_pages;	/* Local cache: pgoff → overlay page ptr */
 	/*
 	 * pgoff → PFN of page-aligned immutable base data (backing_phys=
-	 * mapping or inline region bytes).  The shared overlay data_epoch
-	 * invalidates the whole inode cache after any kernel publishes a
-	 * copy-up; base_pfns_lock serializes that flush with readers.
+	 * mapping or inline region bytes), and base_pmds: window pgoff →
+	 * base PFN of one contiguous 2 MiB-aligned full window.  The shared
+	 * overlay data_epoch invalidates the whole inode caches after any
+	 * kernel publishes a copy-up; base_pfns_lock serializes that flush
+	 * with readers.
 	 */
 	struct xarray base_pfns;	/* Local cache: pgoff → base data PFN */
+	struct xarray base_pmds;	/* Local cache: window pgoff → run base PFN */
 	rwlock_t base_pfns_lock;
 	u64 base_pfns_epoch;
 };

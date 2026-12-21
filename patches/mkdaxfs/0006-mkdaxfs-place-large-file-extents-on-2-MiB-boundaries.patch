@@ -1,0 +1,73 @@
+From 060ba0cc0013eef30df4c64fa393a8372056e0db Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzzhou@qq.com>
+Date: Mon, 21 Dec 2026 13:04:55 +0800
+Subject: [PATCH] mkdaxfs: place large file extents on 2 MiB boundaries
+
+Regular-file extents that can hold at least one PMD window now start and
+end 2 MiB-aligned so the guest can take PMD faults over them; smaller
+files keep packing at block_size to keep images with many small files
+tight. calculate_offsets() and calculate_base_size() share place_extent()
+so the placed offsets and the image size cannot drift apart.
+---
+ tools/mkdaxfs.c | 26 +++++++++++++++++++++++---
+ 1 file changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/tools/mkdaxfs.c b/tools/mkdaxfs.c
+index 5b14647..24ca5a4 100644
+--- a/tools/mkdaxfs.c
++++ b/tools/mkdaxfs.c
+@@ -383,6 +383,24 @@ static void build_tree(void)
+ 	}
+ }
+ 
++/*
++ * Regular-file extents that can hold at least one PMD window start and end
++ * 2 MiB-aligned so the guest can take PMD faults over them.  Smaller files
++ * keep packing at block_size so images with many small files stay tight.
++ * calculate_offsets() and calculate_base_size() must use the same helper or
++ * the image would be sized smaller than the placed offsets.
++ */
++#define DAXFS_EXTENT_ALIGN (2U * 1024U * 1024U)
++
++static uint64_t place_extent(uint64_t off, uint64_t size)
++{
++	if (size >= DAXFS_EXTENT_ALIGN) {
++		off = ALIGN(off, DAXFS_EXTENT_ALIGN);
++		return off + ALIGN(size, DAXFS_EXTENT_ALIGN);
++	}
++	return off + ALIGN(size, block_size);
++}
++
+ /*
+  * Unified offset calculation for both static and split modes.
+  * In split mode, regular file data goes to backing file offsets.
+@@ -407,13 +425,15 @@ static int calculate_offsets(bool split, bool export)
+ 				e->data_offset = 0;
+ 			} else if (split) {
+ 				e->data_offset = back_offset;
+-				back_offset += ALIGN(e->st.st_size, block_size);
++				back_offset = place_extent(back_offset,
++							   e->st.st_size);
+ 				hl = find_hardlink(e->st.st_dev, e->st.st_ino);
+ 				if (hl)
+ 					hl->data_offset = e->data_offset;
+ 			} else {
+ 				e->data_offset = base_data_offset;
+-				base_data_offset += ALIGN(e->st.st_size, block_size);
++				base_data_offset = place_extent(base_data_offset,
++								e->st.st_size);
+ 				hl = find_hardlink(e->st.st_dev, e->st.st_ino);
+ 				if (hl)
+ 					hl->data_offset = e->data_offset;
+@@ -478,7 +498,7 @@ static size_t calculate_base_size(bool split)
+ 	for (e = files_head; e; e = e->next) {
+ 		if (S_ISREG(e->st.st_mode)) {
+ 			if (!split && !e->is_hardlink)
+-				total += ALIGN(e->st.st_size, block_size);
++				total = place_extent(total, e->st.st_size);
+ 		} else if (S_ISLNK(e->st.st_mode)) {
+ 			total += ALIGN(e->st.st_size + 1, block_size);
+ 		} else if (S_ISDIR(e->st.st_mode) && e->child_count > 0) {
+-- 
+2.56.1
+

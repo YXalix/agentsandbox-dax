@@ -14,6 +14,7 @@
  */
 
 #include <linux/fs.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/hash.h>
 #include "daxfs.h"
@@ -427,6 +428,12 @@ static u64 overlay_pool_alloc(struct daxfs_overlay *ovl, size_t size, u32 type)
  * Batch bump-allocate N data pages from the pool.
  * Returns the base pool offset (first page), or (u64)-1 if out of space.
  * Pages are PAGE_SIZE-aligned and contiguous.
+ *
+ * Runs of at least one PMD window align their start to PMD_SIZE so whole
+ * 2 MiB chunks of the file stay PMD-mappable on mmap faults.  The bump
+ * allocator absorbs the alignment slack (bump space is never reused);
+ * purged runs return to the free list page-by-page, so recycled pages
+ * degrade to plain PTE sweeps rather than losing correctness.
  */
 static u64 overlay_pool_bump_batch(struct daxfs_overlay *ovl,
 				   size_t entry_size, u32 count)
@@ -434,11 +441,15 @@ static u64 overlay_pool_bump_batch(struct daxfs_overlay *ovl,
 	struct daxfs_overlay_header *hdr = ovl->header;
 	u64 pool_size = le64_to_cpu(hdr->pool_size);
 	size_t total = entry_size * count;
+	size_t align = PAGE_SIZE;
 	u64 old_alloc, new_alloc, aligned_off;
+
+	if (count >= (PMD_SIZE >> PAGE_SHIFT))
+		align = PMD_SIZE;
 
 	do {
 		old_alloc = daxfs_load_once64(ovl->mem_model, &hdr->pool_alloc);
-		aligned_off = ALIGN(old_alloc, PAGE_SIZE);
+		aligned_off = ALIGN(old_alloc, align);
 		new_alloc = aligned_off + total;
 		if (new_alloc > pool_size)
 			return (u64)-1;

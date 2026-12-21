@@ -8,6 +8,7 @@
 #include <linux/fs.h>
 #include <linux/memremap.h>
 #include <linux/mm.h>
+#include <linux/huge_mm.h>
 #include <linux/rmap.h>
 #include <linux/uio.h>
 #include <linux/pagemap.h>
@@ -827,6 +828,8 @@ read_again:
 	if (di->base_pfns_epoch != epoch) {
 		xa_destroy(&di->base_pfns);
 		xa_init(&di->base_pfns);
+		xa_destroy(&di->base_pmds);
+		xa_init(&di->base_pmds);
 		di->base_pfns_epoch = epoch;
 	}
 	if (!info->overlay ||
@@ -840,6 +843,314 @@ read_again:
 	write_unlock(&di->base_pfns_lock);
 	result->pfn = 0;
 	goto read_again;
+}
+
+/*
+ * The mm core defers __pte_alloc() until after ->fault (see the comment in
+ * handle_pte_fault), so a fault handler may install huge entries itself —
+ * the filemap finish_fault/do_set_pmd pattern.  daxfs uses that on two
+ * granularity levels:
+ *
+ *  - daxfs_try_pmd: a shared read-only VMA whose whole 2 MiB window is
+ *    inside the VMA and the file and resolves to one 2 MiB aligned physical
+ *    run takes a single special PFN PMD (vmf_insert_pfn_pmd).
+ *  - daxfs_sweep_window: everything else installs up to a full page table
+ *    (512 PTEs) in one fault, skipping entries that are already present.
+ *
+ * Both are read paths only: writes keep their per-page copy-up (overlay
+ * publish or private COW).  Private mappings never take PMDs — their COW
+ * invariant forbids special entries (VM_MAYWRITE survives mprotect), and
+ * this pmem has order-0 struct pages only, so there is no PMD-order folio
+ * to map; swept page PTEs COW through do_wp_page exactly as before.
+ */
+
+#define DAXFS_PMD_PAGES (PMD_SIZE >> PAGE_SHIFT)
+#define DAXFS_FAULT_AROUND_PAGES 16
+
+struct daxfs_window {
+	pgoff_t start_pgoff;
+	unsigned long start_addr;
+	int nr_pages;
+};
+
+/* Clip the 2 MiB window around the fault address to the VMA and to i_size. */
+static bool daxfs_window_of(struct vm_fault *vmf, struct inode *inode,
+			    struct daxfs_window *win)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	pgoff_t isz_pages = DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE);
+	unsigned long haddr = vmf->address & PMD_MASK;
+	unsigned long end;
+
+	win->start_addr = max(haddr, vma->vm_start);
+	end = min(haddr + PMD_SIZE, vma->vm_end);
+	if (win->start_addr >= end)
+		return false;
+	win->nr_pages = (end - win->start_addr) >> PAGE_SHIFT;
+	win->start_pgoff = vma_start_pgoff(vma) +
+		((win->start_addr - vma->vm_start) >> PAGE_SHIFT);
+	if (win->start_pgoff >= isz_pages)
+		return false;
+	win->nr_pages = min_t(int, win->nr_pages,
+			      isz_pages - win->start_pgoff);
+	return win->nr_pages > 0;
+}
+
+static u64 daxfs_data_epoch(struct daxfs_info *info)
+{
+	if (!info->overlay)
+		return 0;
+	return daxfs_load_once64(info->overlay->mem_model,
+				 &info->overlay->header->data_epoch);
+}
+
+/*
+ * Window-granularity cache alongside base_pfns: key = the window's first
+ * page index, value = base PFN of one contiguous 2 MiB-aligned full
+ * window at the cached epoch.  Turns the 512-page contiguity walk into a
+ * single xa_load on every refault of the window.
+ */
+static unsigned long daxfs_pmd_cache_load(struct daxfs_inode_info *di,
+					  u64 epoch, pgoff_t index)
+{
+	unsigned long pfn = 0;
+
+	read_lock(&di->base_pfns_lock);
+	if (di->base_pfns_epoch == epoch)
+		pfn = xa_to_value(xa_load(&di->base_pmds, index));
+	read_unlock(&di->base_pfns_lock);
+	return pfn;
+}
+
+static void daxfs_pmd_cache_store(struct daxfs_inode_info *di, u64 epoch,
+				  pgoff_t index, unsigned long pfn)
+{
+	write_lock(&di->base_pfns_lock);
+	if (di->base_pfns_epoch != epoch) {
+		xa_destroy(&di->base_pfns);
+		xa_init(&di->base_pfns);
+		xa_destroy(&di->base_pmds);
+		xa_init(&di->base_pmds);
+		di->base_pfns_epoch = epoch;
+	}
+	xa_store(&di->base_pmds, index, xa_mk_value(pfn), GFP_ATOMIC);
+	write_unlock(&di->base_pfns_lock);
+}
+
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+static vm_fault_t daxfs_try_pmd(struct vm_fault *vmf, struct inode *inode,
+				struct daxfs_info *info)
+{
+	struct daxfs_window win;
+	struct daxfs_read_result result;
+	unsigned long pfn;
+	u64 epoch;
+	pgoff_t i;
+
+	if (vmf->flags & FAULT_FLAG_WRITE)
+		return 0;
+	if (!pmd_none(*vmf->pmd))
+		return 0;
+	/*
+	 * PMD is the shared-read-only fast path: VM_PFNMAP is required by
+	 * vmf_insert_pfn_pmd and only read-only MAP_SHARED VMAs have it.
+	 * VM_MAYWRITE is the mprotect ceiling, so such a VMA can never
+	 * become writable and write into the shared base image.
+	 */
+	if (!(vmf->vma->vm_flags & VM_MAYSHARE) ||
+	    (vmf->vma->vm_flags & VM_MAYWRITE))
+		return 0;
+	if ((info->pcache && !info->backing_mem) || !i_size_read(inode))
+		return 0;
+	if (!daxfs_window_of(vmf, inode, &win) ||
+	    win.nr_pages != DAXFS_PMD_PAGES)
+		return 0;
+
+	epoch = daxfs_data_epoch(info);
+	pfn = daxfs_pmd_cache_load(DAXFS_I(inode), epoch, win.start_pgoff);
+	if (!pfn) {
+		/* Cheap pre-check before the 512-page contiguity walk. */
+		daxfs_resolve_read(info, inode, win.start_pgoff, &result);
+		daxfs_pcache_put_page(info, result.pcslot);
+		pfn = result.pfn;
+		if (!pfn || !IS_ALIGNED(pfn, DAXFS_PMD_PAGES))
+			return 0;
+		for (i = 1; i < DAXFS_PMD_PAGES; i++) {
+			daxfs_resolve_read(info, inode, win.start_pgoff + i,
+					   &result);
+			daxfs_pcache_put_page(info, result.pcslot);
+			if (!result.pfn || result.pfn != pfn + i)
+				return 0;
+		}
+		if (epoch == daxfs_data_epoch(info))
+			daxfs_pmd_cache_store(DAXFS_I(inode), epoch,
+					      win.start_pgoff, pfn);
+	}
+
+	return vmf_insert_pfn_pmd(vmf, pfn, false);
+}
+#else
+static vm_fault_t daxfs_try_pmd(struct vm_fault *vmf, struct inode *inode,
+				struct daxfs_info *info)
+{
+	(void)vmf; (void)inode; (void)info;
+	return 0;
+}
+#endif /* CONFIG_TRANSPARENT_HUGEPAGE */
+
+/*
+ * Fill the whole page-table window around the fault address in one fault.
+ * Contiguity is not required: pages that do not resolve to a PFN (pcache
+ * slots, holes past i_size) simply keep their single-page fault path.
+ * Private pages are materialized and pinned before the PTE lock sections —
+ * vmemmap materialization allocates with GFP_KERNEL and may sleep.
+ */
+static vm_fault_t daxfs_sweep_window(struct vm_fault *vmf, struct inode *inode,
+				     struct daxfs_info *info)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct daxfs_window win;
+	unsigned long *pfns;
+	vm_fault_t ret = 0;
+	bool shared;
+	unsigned long addr;
+	int i, j, n;
+
+	if ((info->pcache && !info->backing_mem) || !i_size_read(inode))
+		return 0;
+	if (vmf->flags & FAULT_FLAG_WRITE)
+		return 0;
+	if (!daxfs_window_of(vmf, inode, &win))
+		return 0;
+
+	shared = vma->vm_flags & VM_MAYSHARE;
+	pfns = kmalloc_array(DAXFS_PMD_PAGES, sizeof(*pfns), GFP_KERNEL);
+	if (!pfns)
+		return 0;
+
+	n = 0;
+	{
+		u64 epoch = daxfs_data_epoch(info);
+		unsigned long base = daxfs_pmd_cache_load(DAXFS_I(inode), epoch,
+							  win.start_pgoff);
+
+		if (base) {
+			/* Cached window: the run was verified contiguous and
+			 * 2 MiB aligned when stored, so PFNs are arithmetic. */
+			for (i = 0; i < win.nr_pages; i++) {
+				pfns[i] = base + i;
+				n++;
+			}
+		} else {
+			for (i = 0; i < win.nr_pages; i++) {
+				struct daxfs_read_result result;
+
+				daxfs_resolve_read(info, inode,
+						   win.start_pgoff + i, &result);
+				daxfs_pcache_put_page(info, result.pcslot);
+				pfns[i] = result.pfn;
+				n += result.pfn != 0;
+			}
+			/* Remember the window when it turned out PMD-shaped. */
+			if (win.nr_pages == DAXFS_PMD_PAGES && pfns[0] &&
+			    IS_ALIGNED(pfns[0], DAXFS_PMD_PAGES)) {
+				for (i = 1; i < DAXFS_PMD_PAGES; i++)
+					if (!pfns[i] ||
+					    pfns[i] != pfns[0] + i)
+						goto nocache;
+				if (epoch == daxfs_data_epoch(info))
+					daxfs_pmd_cache_store(DAXFS_I(inode),
+							      epoch,
+							      win.start_pgoff,
+							      pfns[0]);
+			}
+nocache:
+			;
+		}
+	}
+	if (!n)
+		goto out;
+
+	/* Same as map_pages: one PT per 2 MiB window at 4 KiB pages. */
+	if (pmd_none(*vmf->pmd) && pte_alloc(vma->vm_mm, vmf->pmd))
+		goto out;
+
+	if (!shared) {
+		for (i = 0; i < win.nr_pages; i++) {
+			if (!pfns[i])
+				continue;
+			if (vmemmap_materialize_page(pfn_to_page(pfns[i]), 0)) {
+				pfns[i] = 0;
+				continue;
+			}
+			folio_get(page_folio(pfn_to_page(pfns[i])));
+		}
+	}
+
+	addr = win.start_addr;
+	for (i = 0; i < win.nr_pages; ) {
+		/* The clipped window never crosses a page table at 4 KiB
+		 * pages, so the whole sweep is one PTE lock section — the
+		 * same shape as filemap's set_pte_range over an order-9
+		 * folio. */
+		int chunk = win.nr_pages - i;
+		pte_t *pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, addr,
+						 &vmf->ptl);
+
+		if (!pte) {
+			if (!shared)
+				for (j = i; j < win.nr_pages; j++)
+					if (pfns[j])
+						folio_put(page_folio(pfn_to_page(pfns[j])));
+			break;
+		}
+		for (j = 0; j < chunk; j++, i++, addr += PAGE_SIZE) {
+			pgprot_t prot = vma->vm_page_prot;
+			pte_t *dst = pte + j;
+			pte_t entry;
+
+			if (!pte_none(ptep_get(dst))) {
+				if (!shared && pfns[i])
+					folio_put(page_folio(pfn_to_page(pfns[i])));
+				continue;
+			}
+			if (!pfns[i])
+				continue;
+			if (!shared) {
+				struct page *page = pfn_to_page(pfns[i]);
+				struct folio *folio = page_folio(page);
+
+				if (folio_test_anon(folio) || page_has_type(page) ||
+				    folio_ref_count_over_limit(folio)) {
+					folio_put(folio);
+					continue;
+				}
+				flush_dcache_folio(folio);
+				flush_icache_pages(vma, page, 1);
+				entry = pte_sw_mkyoung(mk_pte(page, prot));
+				folio_get(folio);
+				inc_mm_counter(vma->vm_mm, mm_counter_file(folio));
+				folio_add_file_rmap_pte(folio, page, vma);
+				set_pte_at(vma->vm_mm, addr, dst, entry);
+				folio_put(folio);
+				update_mmu_cache(vma, addr, dst);
+			} else {
+				if (!pfn_modify_allowed(pfns[i], prot))
+					continue;
+				pfnmap_setup_cachemode_pfn(pfns[i], &prot);
+				entry = pte_mkspecial(pfn_pte(pfns[i], prot));
+				set_pte_at(vma->vm_mm, addr, dst, entry);
+				update_mmu_cache(vma, addr, dst);
+			}
+			if (addr == vmf->address)
+				ret = VM_FAULT_NOPAGE;
+		}
+		pte_unmap_unlock(pte, vmf->ptl);
+	}
+
+out:
+	kfree(pfns);
+	return ret;
 }
 
 static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
@@ -958,6 +1269,21 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 			 * mapping keeps only VM_MAYSHARE, and its faults are
 			 * the special-PFN path (writes are impossible there).
 			 */
+			if (vma->vm_flags & VM_MAYSHARE) {
+				ret = daxfs_try_pmd(vmf, inode, info);
+				if (ret)
+					return ret;
+			}
+			/*
+			 * Whole-window batch: one fault fills up to a full
+			 * page table.  Falls through to the single-page
+			 * inserts below when it did not map the faulting
+			 * page (empty window, allocation failure).
+			 */
+			ret = daxfs_sweep_window(vmf, inode, info);
+			if (ret)
+				return ret;
+
 			if (vma->vm_flags & VM_MAYSHARE)
 				return vmf_insert_pfn_prot(vma, vmf->address,
 						result.pfn, vma->vm_page_prot);
@@ -986,8 +1312,6 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	}
 }
 
-#define DAXFS_FAULT_AROUND_PAGES 16
-
 static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 				      pgoff_t start_pgoff, pgoff_t end_pgoff)
 {
@@ -1005,6 +1329,15 @@ static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 	/* pcache fills can sleep; its single-page fault path remains the fallback. */
 	if ((info->pcache && !info->backing_mem) || !i_size_read(inode))
 		return 0;
+
+	/*
+	 * Read faults are served at window granularity by ->fault
+	 * (daxfs_try_pmd / daxfs_sweep_window); a 16-page batch here would
+	 * claim the fault (NOPAGE) before the sweep ever runs.  Write faults
+	 * keep the small batch to warm the PTEs around the copy-up page.
+	 */
+	if (!(vmf->flags & FAULT_FLAG_WRITE))
+		return daxfs_try_pmd(vmf, inode, info);
 
 	file_end = DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE) - 1;
 	shared = vma->vm_flags & VM_MAYSHARE;
@@ -1028,6 +1361,24 @@ static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 	if (!any)
 		return 0;
 
+	/*
+	 * Materialize and pin private pages before the PTE lock section:
+	 * vmemmap materialization allocates with GFP_KERNEL and may sleep.
+	 * Each pin is either consumed by an installed PTE or released on
+	 * the skip paths in the install loop below.
+	 */
+	if (!shared) {
+		for (i = 0; i < nr_pages; i++) {
+			if (!pfns[i])
+				continue;
+			if (vmemmap_materialize_page(pfn_to_page(pfns[i]), 0)) {
+				pfns[i] = 0;
+				continue;
+			}
+			folio_get(page_folio(pfn_to_page(pfns[i])));
+		}
+	}
+
 	if (pmd_none(*vmf->pmd)) {
 		spinlock_t *ptl;
 
@@ -1046,15 +1397,25 @@ static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 	addr = vma->vm_start +
 		((start_pgoff - vma_start_pgoff(vma)) << PAGE_SHIFT);
 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, addr, &vmf->ptl);
-	if (!vmf->pte)
+	if (!vmf->pte) {
+		if (!shared)
+			for (i = 0; i < nr_pages; i++)
+				if (pfns[i])
+					folio_put(page_folio(pfn_to_page(pfns[i])));
 		return 0;
+	}
 
 	for (i = 0; i < nr_pages; i++, addr += PAGE_SIZE) {
 		pgprot_t prot = vma->vm_page_prot;
 		pte_t *pte = vmf->pte + i;
 		pte_t entry;
 
-		if (!pfns[i] || !pte_none(ptep_get(pte)))
+		if (!pte_none(ptep_get(pte))) {
+			if (!shared && pfns[i])
+				folio_put(page_folio(pfn_to_page(pfns[i])));
+			continue;
+		}
+		if (!pfns[i])
 			continue;
 		if (!shared) {
 			struct page *page = pfn_to_page(pfns[i]);
@@ -1065,15 +1426,16 @@ static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 			 * vma_is_cow_mapping forbids on private VMAs (they keep
 			 * VM_MAYWRITE).  Install the backing page itself
 			 * instead — the insert_page() sequence, open-coded to
-			 * keep the whole batch under one PTE lock.  The vmemmap
-			 * must materialize before any struct-page access (the
-			 * shared FS-DAX vmemmap maps struct pages on demand);
-			 * pages that cannot be mapped this way fall through to
-			 * the single-page fault path.
+			 * keep the whole batch under one PTE lock.  Pinning and
+			 * vmemmap materialization happened before the lock
+			 * section; pages that cannot be mapped this way fall
+			 * through to the single-page fault path.
 			 */
-			if (vmemmap_materialize_page(page, 0))
+			if (folio_test_anon(folio) || page_has_type(page) ||
+			    folio_ref_count_over_limit(folio)) {
+				folio_put(folio);
 				continue;
-			folio_get(folio);
+			}
 			if (folio_test_anon(folio) || page_has_type(page) ||
 			    folio_ref_count_over_limit(folio)) {
 				folio_put(folio);

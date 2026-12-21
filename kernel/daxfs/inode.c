@@ -23,6 +23,7 @@ struct inode *daxfs_alloc_inode(struct super_block *sb)
 	di->data_offset = 0;
 	xa_init(&di->ovl_pages);
 	xa_init(&di->base_pfns);
+	xa_init(&di->base_pmds);
 	rwlock_init(&di->base_pfns_lock);
 	di->base_pfns_epoch = 0;
 
@@ -53,6 +54,7 @@ void daxfs_free_inode(struct inode *inode)
 {
 	xa_destroy(&DAXFS_I(inode)->ovl_pages);
 	xa_destroy(&DAXFS_I(inode)->base_pfns);
+	xa_destroy(&DAXFS_I(inode)->base_pmds);
 	kmem_cache_free(daxfs_inode_cachep, DAXFS_I(inode));
 }
 
