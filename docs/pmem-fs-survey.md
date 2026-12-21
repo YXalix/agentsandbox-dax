@@ -77,7 +77,7 @@ overlay 结构操作（unlink 回收 43%、publish 17%、lookup 10%、alloc 10%�
 |---|---|---|
 | 冷启动/exec 慢、min_flt 量级大 | PMD 大页 fault（fsdax/WineFS） | 数据 extent 2MB 对齐 + PMD fault |
 | 冷路径每 4K 一次完整 fault | fault-around 批量预插（DAX core `dax_insert_entries` 思路） | open/mmap 时批量预热 PTE |
-| 读故障 41.7% 在 `overlay_lookup` | 翻译替代查找（ctFS） | base 页 PFN 缓存层（`base_pfns` xarray 是半成品） |
+| base-PFN 热命中仍先付 overlay hash | 翻译替代查找（ctFS） | `base_pfns` xarray + 共享 `data_epoch` 失效（Step A 已落地） |
 | 写路径 83% overlay 结构操作 | 批量化 + 热路径 DRAM 化（NOVA 索引思路） | publish/unlink-recycle/alloc 批处理 |
 | `write_prealloc` 退化逐页 | （工程问题，无对应论文） | 恢复 >256 页批量化 |
 | 写路径若要更省 | 用户态直写、fsync 级一致（SplitFS） | 可选，弱一致授权下 |

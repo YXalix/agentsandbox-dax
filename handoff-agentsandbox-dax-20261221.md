@@ -1,56 +1,95 @@
-# Handoff: agentsandbox-dax — Phase 1 评测固化完成，Phase 2 项 1 待开工
+# Handoff: agentsandbox-dax — Phase 2 Step 0/Step A/Step B 完成，Step C 待开工
 
-- 写于 2026-12-21 00:15 CST；仓库 `/home/nashzhou/code/agentsandbox-dax`，分支 `main`。
-- **每个断言在写时为真，但接手前先核实**：git status、`python3 -m lab ls`、`build/state/ublk-daemon.pid`、cpu governor（本会话期间反复在 performance/powersave 间切换，收尾时已恢复 powersave）。
+- 更新于 2026-12-21 10:09 CST；仓库 `/home/nashzhou/code/agentsandbox-dax`，分支 `main`。
+- **接手先核实**：`git status`、`python3 -m lab ls`、`build/state/ublk-daemon.pid`、cpu governor。
+- 写时状态：工作树有本文件及下列 10 个实现/测试/文档文件未提交；无 lab guest、无 qemu/asdax/ublk-daemon 残留；20 个 CPU 均为 `powersave`。
+- 当前候选内核 `build/kernel/Image` md5 `bd039cedba8d9c156fc4dc5dfa7d321a`；备份在 `build/ab/daxfs-stepb/Image`。Step B 的 Step A 配对基线 Image 在 `build/ab/daxfs-stepa/Image`（md5 `b129324d8ce524ce930c23dbaa19c01b`）。
 - 用户全程用中文；回复用中文。
 
-## 本会话做了什么（全部实机验证）
+## 本会话完成的工作
 
-1. **Phase 1 评测固化完成**（playbook 定义的四件事）：
-   - ① `lab/bench.py` 加 `pmem-ext4-dax` 形态：host `mkfs.ext4 -d` 灌树 → virtio-pmem → guest `mount -t ext4 -o dax /dev/pmem0`，免 root。内核 `EXT4_FS=y` + `FS_DAX=y` + `FS_DAX_PMD=y` 已具备。
-   - ② `guest/helpers/daxfs-bench.c` 加 `exec-cold`（每 iter drop_caches 的冷 exec，wall ms + 子进程 min_flt/maj_flt，`### BENCH-EC-COLD` 标记是否真冷）和 `open-tree`（readdir 全树 open+fstat，files/s + 自身 fault 增量）；后来又给 mmapread/mmappriv 加了 **minflt 真实 fault 计数**（rusage 差值，`### BENCH-MMFLT` + `mmapread-minflt` 等 EXPECTED 键）——这是判 PMD/mTHP 有没有 engage 的决定性信号。
-   - ③ `lab bench pin|compare` 子命令：pin 把 run 钉成 label+mode 基线（`build/bench/baselines/<slug>.json`，--force 重钉）；compare 逐项对拍，噪声带=基线自身重复次极差/中位数，超带不利移动→regressed（exit 1 可作门禁），单次型标 no-band、未知方向标 info 只报告不判定，schema 不一致 fail，钉住基线与当前 Image md5 不符时打提示。已验证：跨模式对拍、slug 查找、陈旧注记、mismatch exit 1、自比 exit 0、复跑 exit 0。
-   - ④ `docs/verification-playbook.md` 全部口径同步（模式列表、微基准清单、baseline 与对拍用法、金字塔、Phase 0/1 状态、已有结论回填、Phase 2 重排）。
-2. **pmem-vmemmap 假阴性修复**（用户指出的瞬态 FAIL）：物化断言改 3 个全新 256 MiB 范围取中位数（单轮 MemFree 读数被 guest churn 吃掉过：0.2 vs 真实 ~4 MiB）；断言承诺不变，每轮明细打日志。套件 13s→24s，`make smoke` 5/5 稳定两轮。
-3. **读后缓存采样点修复**（我自己引入的 bug）：exec-cold 的 drop_caches 会把 `MEM-AFTER` 采样点之前灌进 page cache 的 ~576 MiB 清掉 → 采样挪到 mmappriv 之后（`MEM-AFTER-READS`），summarize 同时报 after-benches。
-4. **perf kit 修复（它从未工作过）**：`--perf` 的 perf 在 guest 里一直 rc=127——Arch 的 ldd 把 loader 行也打成 `=> ` 格式，loader 从未被解析/打包，ELF 解释器在 guest 全局命名空间缺失。已修：`_perf_kit` 按 `ld-` 前缀识别，PT_INTERP 路径（`/lib64/ld-linux-x86-64.so.2`；arm64 是 `/lib/...`，按宿主 ldd 输出取键）+ 库文件经 `Vm(files=…)` 放进 initramfs，perf exec 带 `LD_LIBRARY_PATH=/usr/lib`。现 guest 里 `perf version 7.3.9-1`，stat/record/perf.data 拉回全通。profiling workload 放大到 256 MiB×4（原 64 MiB×1 只有 ~10 个采样）。
-5. **三形态 ×5 性能矩阵**（governor=performance，同一 Image `15ced3e7`）与两两 compare 全部跑完，结论已回填 playbook「已有结论」，要点：
-   - 读 fault：daxfs mmapread 0.43M pages/s vs ext4-dax 1.66M vs ublk 77M；minflt 实测 65536/65536/**377**——两个 DAX 形态都全 4K（PMD 都没 engage），ublk 是 page cache mTHP 2M folio（~128 次 fault 插 256 MiB）。**daxfs 慢 4 倍是纯内核 fault 路径成本；批量插入的天花板已被 mTHP 标价**。
-   - 写路径热点已变（旧「83% overlay 结构操作」作废勿引用）：`_copy_from_iter` 46%、`mutex_lock` 23%（单线程写吃这么多主锁——待查的新头号嫌疑）、overlay_lookup 7%、pool_free_batch 5%、xas 3%。
-   - daxfs 对 ublk：exec-cold 快 10 倍（0.1 vs 1.1 ms）、seqread/concwrite/recycle 反超；ublk 赢的行全是热缓存现象，L4 代价 = 读后 guest 缓存 +258 MiB（daxfs +0）。OSWorld 口径：daxfs mem_cache 峰值 ~90 MiB vs ublk ~2301 MiB。
-   - **用户定的 Phase 2 优先级：mmap fault 路径第一**（agent 沙箱场景 mmap 占比大，如 OSWorld）。
-6. **基线**：`build/bench/baselines/mflt-{daxfs-backing-pmem,ext4dax-pmem-ext4-dax,ublk-ublk}.json`（新 schema 含全部 minflt 键）；注意 daxfs/ext4dax 是 iters=2（噪声带宽），ublk 是 ×5——**Step 0 应重跑前两个 ×5 并 re-pin**。旧 schema 基线已删。
+### 1. Step 0：×5 基线与 ftrace duration 归因
 
-## Plan（下一会话的主线，与 playbook Phase 2 一致）
+- daxfs/ext4-DAX 都已用 `--iters 5` 重跑并 `lab bench pin --force`：
+  - `build/bench/daxfs-bench-mflt-daxfs-20261221-091257.json` → `mflt-daxfs-backing-pmem`：mmapread **430.5K faults/s**。
+  - `build/bench/daxfs-bench-mflt-ext4dax-20261221-091307.json` → `mflt-ext4dax-pmem-ext4-dax`：mmapread **1746.8K faults/s**。
+  - 两者 `mmapread-minflt=65536`，仍是 256 MiB 全 4K fault；ublk 原 ×5 基线未动。
+- **重要异常**：daxfs mmapread 首轮 1756.8K/s，后续四轮约 412–431K/s；中位数仍约 0.43M，但噪声带膨胀到 ±312%。ftrace 显示 cold 比 warm 慢，不能把首轮快解释成缓存冷/热收益；该现象待查，现有 compare 对这项的噪声带很宽。
+- `lab/bench.py` 的 `--perf` 已从只抓 write_iter 扩成：
+  - `function_graph` 过滤 `daxfs_*`、`overlay_lookup*`、`vmf_insert_pfn_prot`、xarray 函数；符号先从 guest `available_filter_functions` 求交集（直接写 glob 曾因实际符号是 `overlay_lookup.isra.0` 而失败）。
+  - 独立 `data/fault.bin` 连采 cold/warm 各 1024 次 fault；完整 trace 写 `build/bench/ftrace-mmapread-{cold,warm}.txt`，日志输出 `### FTRACE-DUR-{COLD,WARM}` 的 n/total/avg/med/p95。
+  - **不要用 `drop_caches` 当 base_pfns 冷态保证**：它不会清掉 inode 内 xarray；独立、此前未 mmap 的 `fault.bin` 才是可靠 cold。
+- Step 0 原始归因（`daxfs_dax_fault` 中位）：cold **1.670 µs**、warm **0.728 µs**；warm 每次仍先付 `daxfs_overlay_get_page` **0.328 µs**，cold 还在 `daxfs_base_file_data` 内重复做一次 overlay miss。
+- 原始 trace 已另存 `build/bench/ftrace-step0-mmapread-{cold,warm}.txt`；通用文件名会被后续 `--perf` 覆盖。
 
-目标：mmapread 0.43M → 追平 DAX core（1.66M），再向 mTHP 批量形态逼近。判定：micro 走 `lab bench compare` 门禁，验收只认 e2e。
+### 2. Step A：base-PFN 快路径与跨 guest 失效
 
-- **Step 0 基线固化**：daxfs/ext4dax ×5 re-pin；ftrace duration 归因 `daxfs_dax_fault` 单次耗时（function_graph 基础设施已有，ftrace section 目前只抓 write_iter——扩 fault 抓取或手工 lab VM）；把本会话未提交改动提交掉（见下）。
-- **Step A base 页 PFN 缓存层**（ctFS 式翻译替代 overlay_lookup，open/mmap 批量预热）。每项流程固定：`scripts/kernel-ab.sh daxfs:<HEAD>` 出配对基线 → 改 `kernel/daxfs/` → smoke → `lab bench compare mflt-daxfs-backing-pmem <新run>` → replay/OSWorld 抽查 → 结论回填 playbook。
-- **Step B fault-around 式批量插入**（一次 fault 插一批 PTE；天花板 = mTHP 的 77M pages/s）。同流程。
-- **Step C（数据支持才做）**：先查 DAX core PMD 在 bench 形态下不 engage 的原因（mmap 地址/文件偏移对齐？），再决定 daxfs 自实现 PMD 排期。
-- 待查清单：单线程 seqwrite 的 `mutex_lock` 23% 占比；用户提的「OSWorld mmap 占比大」可用 OSWorld agent 采样通道加 `/proc/vmstat` pgfault 采样来定量（现为假设）。
+实现位于 `kernel/daxfs/`，不走补丁：
 
-## 未提交状态（git status，接手先处理）
+- `file.c`：base-PFN 命中前移到 overlay hash 前；新增 `daxfs_base_file_data_impl(..., overlay_done)`，cold fault 已完成 overlay 查询后不再重复 miss。
+- `daxfs_format.h`：overlay header 原保留区取 8 字节为 `data_epoch`，reserved 从 `4096-72` 改为 `4096-80`；**布局大小和格式版本不变**，mkdaxfs 对整个 overlay 清零，所以旧/新镜像初值都为 0，无需 mkdaxfs 新补丁。
+- `overlay.c`：每次成功发布 data page 后用共享 CAS 递增 `data_epoch`；必须 CAS，其他 kernel 不持有本机 `ovl_lock`。
+- `daxfs.h`/`inode.c`：per-inode `base_pfns_lock`（rwlock）+ `base_pfns_epoch`。epoch 改变时整棵 base-PFN xarray 失效；命中与填充都复查共享 epoch，避免跨 guest copy-up 后长期映射旧 base 页。
+- 锁内 `xa_store` 用 `GFP_ATOMIC`；truncate shrink 的 `xa_erase(base_pfns)` 也纳入同一把锁。
+- 没有采用 open/mmap 批量预热：当前 bench 计时从 mmap 后开始，只把成本挪到 mmap 会制造虚假吞吐提升；Step B 应做真正的批量 PTE 插入。
 
-- `M docs/verification-playbook.md`、`M lab/bench.py`、`M lab/cli.py`、`M guest/helpers/daxfs-bench.c`、`M lab/tests/pmem_vmemmap.py`（建议按逻辑分组提交：bench 功能 / vmemmap 修复 / perf kit 修复 / 文档）。
-- `D handoff-agentsandbox-dax-20261219.md`——**不是本会话删的**（我的命令都不触碰仓库根目录；疑似用户自己清理）。提交前问用户：随删除落库 or `git checkout` 恢复。
-- 本会话未做任何 commit（用户未要求）。
+### 3. Step A 实测结果
 
-## 环境与规程（浓缩，细节以 AGENTS.md 为准）
+- 配对基线：`build/bench/daxfs-bench-stepa-base-daxfs-20261221-092211.json`，pinned slug `stepa-base-daxfs-backing-pmem`。
+- 候选：`build/bench/daxfs-bench-stepa-pfn-epoch-20261221-092957.json`，label `stepa-pfn-epoch`。
+- ftrace（候选日志 `build/bench/stepa-pfn-ftrace-driver.log`）：
+  - cold med **1.670 → 1.352 µs**；
+  - warm med **0.728 → 0.313 µs**。
+- 端到端 micro ×5：mmapread **426.7K → 436.3K faults/s（+2.3%）**；`lab bench compare` exit 0，seqwrite −0.6%，其余无判定回归。结论：**overlay hash 已不是剩余约 4 倍差距的主因，通用 mm/fault 路径与逐页插入才是 Step B 的目标**。
+- compare 输出中的 Image md5 不同是预期 A/B 注记，不是 stale baseline。
 
-- x86_64 宿主 + KVM；guest arch 随宿主。测量纪律：governor 固定 performance（跑完恢复 powersave）；只看退出码不接管道 tail（`| tail` 会吞退出码——本会话踩过）；root 跑完 `sudo chown -R` 回 build/{lab,bench,state} + 删 `build/state/ublk-daemon.{pid,sock}`；lab 的 daemon 是私有 socket 不受 build/state 残留影响；`pgrep -f` 会自匹配，用 `[a]` 括号模式。
-- sudo -n 可用；root bench 命令：`sudo -n env "PATH=$PATH" "HOME=$HOME" python3 -m lab bench --mode ublk …`。
+### 4. 正确性与 e2e 验证
 
-## 关键文件索引
+- `make kernel` 通过。
+- `make smoke` 曾在候选内核上 5/5 通过；新增测试后 `python3 -m lab test daxfs-backing-pmem` 通过。
+- `guest/helpers/faultfile.c` 新增可选 `<offset> <text>` mmap 内容校验；原两参数调用不变。
+- `lab/tests/daxfs_backing_pmem.py` 新增：
+  - 本地先填 base-PFN → copy-up → mmap 读到新内容；
+  - 第二台 guest 共享同一可写 region 执行 copy-up → 第一台 guest 的已缓存 mmap 读到新内容。
+- SWE-bench 短轨迹 `vaskoz__dailycodingproblem-go-763` 已用 `--force-rebuild` 重建两份模板并回放：
+  - 33/33 步完成，32 IDENTICAL + 1 STDOUT_DIFF；唯一差异是 `ls -la` 的 `total 16`/`total 99` 块统计，**硬差异 0，verdict PASS**。
+  - 单次 wall：ublk 3.755 s、daxfs 4.467 s；仅作冒烟，不作 L3 性能结论。
+  - 日志 `build/replay/stepa-vaskoz-driver.log`。
+- **当前唯一未绿项**：最终两次完整 `make smoke` 都是 `pmem-vmemmap` 的 EROFS「mkfs、mount、DAX write >8 MiB」MemFree 阈值失败，其余 4 套通过；`python3 -m lab test pmem-vmemmap` 单跑通过。该点不经过 daxfs 改动，按无关瞬态失败保留，未为凑绿修改测试；当前 `build/selftest/last/pmem-vmemmap.log` 仍是 FAIL，接手时如实复核。
+- 结论与 profiling 新口径已回填 `docs/verification-playbook.md`，ctFS 映射更新在 `docs/pmem-fs-survey.md`。
 
-- 模式/schema/compare：`lab/bench.py`（`compare_main`/`pin_main`/`_perf_kit`/`benches`）；CLI 帮助 `lab/cli.py`
-- 微基准：`guest/helpers/daxfs-bench.c`（exec-cold/open-tree/minflt 全在这）
-- 套件：`lab/tests/pmem_vmemmap.py`（中位数物化）
-- 文档唯一真源：`docs/verification-playbook.md`（性能基线与优化方案 + daxfs bench + profiling kit 节均已更新到本会话口径）；仓库规约 `AGENTS.md`
-- 产物：`build/bench/daxfs-bench-{m2,mflt}-*.json/log`、`build/bench/perf-{seqwrite,mmapread}.data`、`build/selftest/last/*.log`
+## 本会话追加：Step B fault-around 批量插入完成
 
-## Suggested skills
+- **持续迭代的最新性能总表在 `docs/verification-playbook.md` 的「最新性能对比（持续更新）」**：含 Step 0/A/B、ext4-DAX、ublk/mTHP 全 micro 指标、B vs A、SWE-bench e2e 与 run/Image 索引；后续步骤必须更新该表。
+- `kernel/daxfs/file.c` 新增共享只读 `daxfs_dax_map_pages`：默认 16 页一批，解析阶段复用 Step A epoch/PFN 逻辑，随后在一个 PTE 锁区间内插入整批；原始页由批量映射覆盖时返回 `VM_FAULT_NOPAGE`，pcache 与不能直接 PFN 插入的页保留 `->fault` fallback。`daxfs_resolve_read` 是单页/批量共同入口。
+- **关键修复**：Step A 的 base-PFN xarray 写入用 `xa_mk_value`，读取漏了 `xa_to_value`。实测首轮 PFN `0x122d00`，第二轮变成编码值 `0x245a01`，映射错误物理页，表现为零校验和、用户态读取极慢以及首轮 1.75M/后续 0.43M 的离群。修正后五轮校验和一致，异常消失。
+- 正式 Step B ×5：`build/bench/daxfs-bench-stepb-fault-around-fixed-20261221-100711.json`，已 pin 为 `stepb-fault-around-fixed-backing-pmem`。与包含 Step A 的 `daxfs-bench-stepa-pfn-epoch-20261221-092957.json` 对拍：mmapread **436.3K→12.578M pages/s（+2782.7%，improved）**，minflt **65536→4097**；cold 首轮 5.093M，后四轮 12.0–12.8M。其余项 compare 无判定回归。早期未修 `xa_to_value` 的 `stepb-fault-around{,-perf}` 和 `stepb-debug-pfn` run 只作归因，勿用于性能结论。
+- 验证：`make kernel`、两次 `make smoke` 均 5/5；`daxfs-backing-pmem` 新增 16 MiB mmap ≤272 faults、同一 base 文件重复映射内容断言，本地/跨 guest copy-up 均通过。
+- SWE-bench vaskoz 已 `--force-rebuild` 重建双模板并回放：33/33 步，32 IDENTICAL + 1 个既有 `ls total` STDOUT_DIFF，硬差异 0、PASS。ublk 3.68 s、daxfs 4.48 s，与 Step A 基本相同；**micro 收益明确，但此 e2e 未体现加速**。日志 `build/replay/stepb-vaskoz-driver.log`。
+- root 下 `uv` 不在 PATH，回放使用 `sudo -E /home/nashzhou/.local/bin/uv run ...`；首次 `sudo -E uv` 仅报 command not found，未启动 guest。
 
-- `handoff`（下次交接时）
-- 无其他特定 skill 需求；调试 guest 用 AGENTS.md「已踩过的坑」+ 本文件规程节。
+## 下一步：Step C PMD / 大页
+
+1. 先查 daxfs 与 ext4-DAX 两个形态 PMD 都不 engage 的条件（文件偏移、VMA 地址、extent/物理连续性、`FS_DAX_PMD`），再决定 daxfs 自实现 PMD；Step B 已超过 DAX core 1.75M，但 mTHP 77M 仍高一个数量级。
+2. 配对基线使用上述 Step B run/Image；micro 走 `lab bench compare`，收益验收只认 e2e。
+3. 旧待查：单线程 seqwrite `mutex_lock` 高占比；OSWorld mmap 占比仍只是假设，可用 agent 通道采 `/proc/vmstat` pgfault 定量。
+
+### kernel-ab 本次踩点
+
+`scripts/kernel-ab.sh daxfs:HEAD` 在「working tree 与 HEAD 完全相同」时能保存 `build/ab/daxfs-053e51f/Image`，但 canonical rebuild 什么也没做，最后按脚本的 md5 检查报 `canonical kernel was not rebuilt`。**这次基线文件有效且已实际用于 ×5**；若 ref 与候选源码相同，不要把该报错误判成基线缺失。
+
+## 未提交状态（写完本 handoff 后）
+
+- `M handoff-agentsandbox-dax-20261221.md`
+- Step A+B：`M kernel/daxfs/{daxfs.h,daxfs_format.h,file.c,inode.c,overlay.c}`
+- ftrace：`M lab/bench.py`
+- 回归：`M guest/helpers/faultfile.c`、`M lab/tests/daxfs_backing_pmem.py`
+- 文档：`M docs/verification-playbook.md`、`M docs/pmem-fs-survey.md`
+- 本会话未做任何 commit（用户未要求）。建议提交分组：Step 0 ftrace / Step A 内核+回归 / 文档+handoff。
+
+## 环境与产物索引
+
+- x86_64 + KVM；测量时 governor 固定 `performance`，结束已恢复 `powersave`；sudo -n 可用。
+- root replay 后已 chown 回 `build/{lab,bench,state,replay}`，清理 `build/state/ublk-daemon.{pid,sock}`；无残留 guest/daemon。
+- 仅 SWE-bench vaskoz 两个模板已强制重建到候选内核；其他模板在内核变更后仍应视为过期，使用前按 `make rebuild-templates` 或对应 `--force-rebuild` 处理。
+- 详细构建/补丁规程看 `AGENTS.md`；各套件与性能结论唯一真源看 `docs/verification-playbook.md`。

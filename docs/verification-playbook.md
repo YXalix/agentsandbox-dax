@@ -32,7 +32,7 @@ with guest(name, memory=..., pmem=[(path, ro)], disks=[...], files={...}) as vm:
 - **pmem 共享 vmemmap**（`pmem_vmemmap.py`）：同一内核下 2 GiB vs 6 GiB pmem 的 MemFree 差 = 每 GiB struct page 开销（共享内核 ≈0，经典 16 KiB/MiB）；再量 DAX mmap 缺页的按需物化（≈4 MiB/256 MiB，二次缺页 ≈0）——物化断言取 **3 个全新 256 MiB 范围的中位数**（单轮 MemFree 读数会被 guest churn 的瞬态噪声吃掉 ±几 MiB，出现过 0.2 MiB 的假阴性；每轮明细打日志，dmesg 无 materialized 计数器可用，不动内核就取中位）。基线内核用 `scripts/kernel-ab.sh 0005` 生成后 `make pmem-smoke PMEM_ARGS="--baseline <Image>"`。
 - **erofs 页缓存共享**（`erofs_ishare.py`）：三块同内容盘（vda/vdb 带 `--xattr-inode-digest`、`inode_share,domain_id=t1` 挂载；vdc 无 digest 普通挂载作对照），看 drop_caches 后的 `Cached` 增量：单文件 ≈8 MiB、同挂载第二份 ≈0、跨镜像 ≈0、普通挂载两份 ≈16 MiB；O_DIRECT 在共享挂载被拒、普通挂载可用；各挂载 md5 与 host 一致。需要 mkfs.erofs ≥ 1.9（`make erofs`）。
 - **两 guest 共享只读 lower**（`daxfs_share.py [erofs|daxfs]`）：两台 VM 映射同一 virtio-pmem 文件各读 80 MiB + mmap 48 MiB；断言 host 单份驻留、`sharing()` 成立、guest `Cached` 不涨、md5 与 host 一致。EROFS FS-DAX 会物化 vmemmap、DAXFS 不会——这项成本只打印不断言。
-- **daxfs 双 pmem**（`daxfs_backing_pmem.py`）：pmem0=region、pmem1=backing.img，`backing_phys=` 直读——读 80 MiB + mmap + 从镜像执行程序后 `Cached`/`Buffers`/`nr_file_pages` 增量为 0、MemFree 掉幅 <4 MiB；并回归烤前 md5 对拍、`MAP_PRIVATE` COW 隔离、非对齐部分页写的 COW 播种、base 目录 `/etc` 上叠挂 tmpfs、`utimensat`（setattr 自死锁回归）。
+- **daxfs 双 pmem**（`daxfs_backing_pmem.py`）：pmem0=region、pmem1=backing.img，`backing_phys=` 直读——读 80 MiB + mmap + 从镜像执行程序后 `Cached`/`Buffers`/`nr_file_pages` 增量为 0、MemFree 掉幅 <4 MiB；并回归烤前 md5 对拍、`MAP_PRIVATE` COW 隔离、非对齐部分页写的 COW 播种、base 目录 `/etc` 上叠挂 tmpfs、`utimensat`（setattr 自死锁回归）。另起第二台 guest 共享同一可写 region，验证本地与跨 guest copy-up 都会让已缓存 base-PFN 的 mmap 读到新内容。
 - **daxfs split 作 guest 根**（`daxfs_split_rootfs.py`，root）：pmem0=region + `/dev/vda`（`lab.ublk` 起私有 daemon，建只读 O_DIRECT loop over backing.img），命令全部以镜像为 root；验证 base 读（marker/seed/busybox）、daxfs 根上挂 proc 与 tmpfs、write()/mmap 写/删除/嵌套目录（guest 报告的 md5 vs `agent.get` 拉回后 host 算的 md5）、全树 md5 列表。
 - **产品路径**（root，`crates/asdax/tests/{cow_isolation_smoke,agent_smoke}.rs`，`#[ignore]`，runner 以 `cargo test … --ignored` 跑；共用脚手架 `crates/asdax/tests/common/`：私有 state/runtime、`Env` 的 `Drop` 兜底防 panic 泄漏 root 进程）：
   - cow：COW 隔离、直接写 `/dev/pmem0` 投毒不污染模板与邻沙箱、teardown 零 STOP_DEV 超时。
@@ -42,25 +42,67 @@ with guest(name, memory=..., pmem=[(path, ro)], disks=[...], files={...}) as vm:
 
 `make bench-daxfs`（= `python3 -m lab bench`，`lab/bench.py` 驱动；`BENCH_LABEL=<名字>`/`--label` 打标签，`BENCH_MODE`/`--mode` = `backing-pmem|ublk|pmem-ext4-dax` 选形态，结果写 `build/bench/daxfs-bench-<label>-<ts>.{json,log}`，JSON schema 与旧 bash 驱动一致）。
 
-- `backing-pmem` 免 root（daxfs 双 pmem 直映射）；`ublk` 需 root（**产品 ublk 基线**：单层可写 ext4 根直接挂 /dev/vda，无 daxfs 无 pmem，`mkfs.ext4 -d` 灌树、daemon `create_loop read_only:false`）；`pmem-ext4-dax` 免 root（**内核 DAX 框架对等基线**：同一 `mkfs.ext4 -d` 灌树，镜像作 virtio-pmem namespace、guest `mount -t ext4 -o dax /dev/pmem0`——同 inode 操作走 DAX core 的 fsdax/PMD/fault-around）。各模式同 workload 同测试直接对拍；bench 的 `ublk` 与 OSWorld 的 `--mode ublk` 同义。
+- `backing-pmem` 免 root（daxfs 双 pmem 直映射）；`ublk` 需 root（**产品 ublk 基线**：单层可写 ext4 根直接挂 /dev/vda，无 daxfs 无 pmem，`mkfs.ext4 -d` 灌树、daemon `create_loop read_only:false`）；`pmem-ext4-dax` 免 root（**内核 DAX 框架对等基线**：同一 `mkfs.ext4 -d` 灌树，镜像作 virtio-pmem namespace、guest `mount -t ext4 -o dax /dev/pmem0`——同 inode 操作走 DAX core 的 fsdax/PMD）。各模式同 workload 同测试直接对拍；bench 的 `ublk` 与 OSWorld 的 `--mode ublk` 同义。
 - 旧 bench 形态 `ublk`（daxfs + backing 走只读 O_DIRECT loop + pcache/kernel_read）已删除，名字现指产品 ublk 基线；bench 产物在 `build/` 下不入库，仓库内不存在历史 JSON 歧义。
 - 镜像构建在 host 侧（busybox 树 + 数据 + `mkdaxfs`/`mkfs.ext4`），guest 用 lab `Vm` 启动后 image 挂 `/mnt/root`、bench 经 agent 以 `root=/mnt/root` chroot 执行；`### BENCH` 输出走 vsock 流回并解析，console 不再是传输介质（dmesg 戳串行问题消失）。
-- guest 端微基准在 `guest/helpers/daxfs-bench.c`（经 `lab.tools.helper` 编译，helper 已加 `-pthread`）：seqread（base read()）、mmapread/mmappriv（MAP_SHARED PFN 直插 vs MAP_PRIVATE 每故障拷贝的 faults/s，**并报 `minflt` = 每轮真实 fault 次数**——判 PMD/fault-around 有没有 engage：256 MiB 应为 65536（全 4K）vs ~128（PMD）vs ~128+杂（mTHP 大 folio））、seqwrite（新文件 copy-up）、overwrite（base 文件写覆盖）、concwrite（多线程写不同文件 + 读回校验，`BENCH_CONC_THREADS`/`--conc-threads` 可调）、recycle（6 轮建/写/删同一池预算，无回收会 ENOSPC）、statwalk（open+fstat+close）、exec-cold（固定 ELF 冷 exec，每 iter drop_caches，报 wall ms + 子进程 min_flt/maj_flt；`### BENCH-EC-COLD` 标记本次是否真冷）、open-tree（readdir 全树逐文件 open+fstat，报 files/s + 自身 fault 增量），并采样读后 guest page cache 增量（采样点在 mmappriv 之后——exec-cold/open-tree 排在 runs 末尾，exec-cold 的 drop_caches 会清掉热态，曾把读后缓存增量打成假 0）。
+- guest 端微基准在 `guest/helpers/daxfs-bench.c`（经 `lab.tools.helper` 编译，helper 已加 `-pthread`）：seqread（base read()）、mmapread/mmappriv（MAP_SHARED PFN 直插 vs MAP_PRIVATE 每故障拷贝的 faults/s，**并报 `minflt` = 每轮真实 fault 次数**——判 PMD/fault-around 有没有 engage：256 MiB 应为 65536（全 4K）vs ~4096（16 页 fault-around）vs ~128（PMD）vs ~128+杂（mTHP 大 folio））、seqwrite（新文件 copy-up）、overwrite（base 文件写覆盖）、concwrite（多线程写不同文件 + 读回校验，`BENCH_CONC_THREADS`/`--conc-threads` 可调）、recycle（6 轮建/写/删同一池预算，无回收会 ENOSPC）、statwalk（open+fstat+close）、exec-cold（固定 ELF 冷 exec，每 iter drop_caches，报 wall ms + 子进程 min_flt/maj_flt；`### BENCH-EC-COLD` 标记本次是否真冷）、open-tree（readdir 全树逐文件 open+fstat，报 files/s + 自身 fault 增量），并采样读后 guest page cache 增量（采样点在 mmappriv 之后——exec-cold/open-tree 排在 runs 末尾，exec-cold 的 drop_caches 会清掉热态，曾把读后缓存增量打成假 0）。
 - **baseline 与对拍**：`python3 -m lab bench pin <run.json>`（`--force` 重钉）把一次 run 钉成该 label+mode 的基线（`build/bench/baselines/<label>-<mode>.json`）；`python3 -m lab bench compare <baseline|slug> <run.json>` 按基准逐项对拍：噪声带 = 基线自身重复次的极差/中位数（无手工阈值），超带的不利移动判 regressed（**exit 1，可作门禁**）、有利移动 improved、带内 flat；单次型基准（concwrite/overwrite/recycle）无重复次标 `no-band`、未知方向（`flt`）标 `info`，只报告不判定；schema 不一致（任一侧缺基准）直接 fail。钉住的基线 Image md5 与当前 `build/kernel/Image` 不一致时打提示——kernel A/B 属预期，否则 re-pin（基线随 Image 重建重钉）。
 - **判定只看退出码**（缺数据/命令失败/verify 失败才失败），数值是测量不是断言；对比时注意 ext4 基线的读写大数字是 guest page cache 现象（稳态读要常驻 cache、写延迟回写，memory 代价见读后增量采样），daxfs 的数字是零缓存直通的真实代价。
 
+### 最新性能对比（持续更新）
+
+**当前状态：Step B 完成（2026-12-21），下一项 Step C（PMD / 大页）。** 每个优化步骤完成 A/B 后必须更新本节的「最新」列、相邻增量、e2e 表和 run 索引；保留此前步骤列，重钉 ext4-DAX/ublk 基线时同步更新参照列。下表均为 x86_64 KVM、governor=performance；重复项取 ×5 中位数，单次型取该 run 数值。K/M 分别表示 10³/10⁶。`B vs A` 来自 `lab bench compare`，单次型 `no-band` 项只列数值变化，不作回归判定。Step 0/A 的 mmapread 受后来发现的 PFN 编码问题影响，只作历史迭代记录；Step B 已修复并增加重复映射内容断言。
+
+| 指标（单位） | Step 0 daxfs | Step A | **Step B（最新）** | B vs A | ext4-DAX | ublk / mTHP |
+|---|---:|---:|---:|---:|---:|---:|
+| seqread（MiB/s） | 23399.0 | 22850.9 | **22837.9** | −0.1% | 22199.7 | 18022.2 |
+| mmapread（Kpages/s） | 430.5 | 436.3 | **12577.8** | **+2782.7% improved** | 1746.8 | 80027.2 |
+| mmapread minflt（flt） | 65536 | 65536 | **4097** | **−93.7%** | 65536 | 377 |
+| mmappriv（Kpages/s） | 1039.2 | 1072.5 | **1066.1** | −0.6% | 1766.5 | 49075.2 |
+| mmappriv minflt（flt） | 16384 | 16384 | **16384** | +0.0% | 16384 | 281 |
+| overwrite（MiB/s） | 1758.8 | 1784.7 | **1756.9** | −1.6% no-band | 3462.0 | 8537.1 |
+| seqwrite（MiB/s） | 3267.5 | 3224.3 | **3221.3** | −0.1% | 476.6 | 10407.9 |
+| concwrite（MiB/s） | 7025.0 | 7357.8 | **7082.4** | −3.7% no-band | 1416.4 | 3204.5 |
+| recycle（MiB/s） | 9959.1 | 9544.0 | **9728.4** | +1.9% no-band | 471.8 | 9149.9 |
+| statwalk（Kops/s） | 2036.0 | 1981.8 | **1983.8** | +0.1% | 1991.5 | 2036.0 |
+| exec-cold（ms） | 0.1 | 0.1 | **0.1** | +0.0% | 0.1 | 1.0 |
+| exec-cold minflt（flt） | 50 | 50 | **51** | +2.0% info | 49 | 28 |
+| exec-cold majflt（flt） | 0 | 0 | **0** | +0.0% info | 0 | 1 |
+| open-tree（Kfiles/s） | 1659.0 | 1658.5 | **1697.5** | +2.4% | 1982.6 | 1980.5 |
+| open-tree minflt / majflt（flt） | 0 / 0 | 0 / 0 | **0 / 0** | info | 0 / 0 | 0 / 0 |
+
+Step B 的 mmapread 逐轮值为 **5.093 / 12.833 / 12.578 / 12.822 / 12.002 Mpages/s**：首轮是 cold，后四轮是 warm；五轮校验和一致。最新 micro 结论为 **fault-around 明确 improved，其他项无判定回归**。
+
+| SWE-bench vaskoz e2e | ublk wall | daxfs wall | 正确性 | 场景结论 |
+|---|---:|---:|---|---|
+| Step A | 3.755 s | 4.467 s | 33 步，硬差异 0，PASS | 单次冒烟 |
+| **Step B（最新）** | **3.68 s** | **4.48 s** | **33 步，硬差异 0，PASS** | **与 Step A 持平，未体现加速** |
+
+数据索引（性能和结论必须能回查到原始 run）：
+
+| 列 / 场景 | 原始 run 或 pinned slug | Image md5 |
+|---|---|---|
+| Step 0 daxfs | `build/bench/daxfs-bench-mflt-daxfs-20261221-091257.json` | `15ced3e74ab2` |
+| Step A | `build/bench/daxfs-bench-stepa-pfn-epoch-20261221-092957.json` | `b129324d8ce5` |
+| **Step B（最新）** | `build/bench/daxfs-bench-stepb-fault-around-fixed-20261221-100711.json`；slug `stepb-fault-around-fixed-backing-pmem` | `bd039cedba8d` |
+| ext4-DAX | `build/bench/daxfs-bench-mflt-ext4dax-20261221-091307.json`；slug `mflt-ext4dax-pmem-ext4-dax` | `15ced3e74ab2` |
+| ublk / mTHP | slug `mflt-ublk-ublk` | `15ced3e74ab2` |
+| Step B e2e | `build/replay/stepb-vaskoz-driver.log` | `bd039cedba8d` |
+
 ### profiling kit
 
-`BENCH_PERF=1`/`--perf` 把宿主 perf 二进制带进镜像、loader/依赖库经 `Vm(files=…)` 放进 initramfs **全局命名空间**（perf 从 guest 全局命名空间跑、指向 `/mnt/root` 下路径，perf 输出不落在被测文件系统里；ELF 解释器按 PT_INTERP 绝对路径在全局根解析——曾因 loader 行被 ldd 的 `=>` 格式吞掉而从未真正跑通，rc=127，已修：ld- 前缀行按 `=>` 两侧分别取 PT_INTERP 路径与实际文件）。跑完常规指标后对写/读故障路径做 `perf stat`（无 PMU 时回退 `cpu-clock,context-switches,page-faults`）+ `perf record -g` + ftrace `function_graph`（过滤 `daxfs_*`，先预热清缓冲再采，避开 exec 自身的缺页流量），热点表打进日志（`### PSTAT/PREPORT/FTRACE`），`perf.data` 经 `agent.get` 拉回 `build/bench/perf-<tag>.data`。profiling workload 已放大到 256 MiB×4——cpu-clock 997 Hz 下 64 MiB×1 只有 ~10 个样本，表不可信。内核侧已开 `CONFIG_FTRACE/DYNAMIC_FTRACE/FUNCTION_GRAPH_TRACER/KPROBES/KPROBE_EVENTS/UPROBE_EVENTS`（x86_64-dax.config 已回填）。
+`BENCH_PERF=1`/`--perf` 把宿主 perf 二进制带进镜像、loader/依赖库经 `Vm(files=…)` 放进 initramfs **全局命名空间**（perf 从 guest 全局命名空间跑、指向 `/mnt/root` 下路径，perf 输出不落在被测文件系统里；ELF 解释器按 PT_INTERP 绝对路径在全局根解析——曾因 loader 行被 ldd 的 `=>` 格式吞掉而从未真正跑通，rc=127，已修：ld- 前缀行按 `=>` 两侧分别取 PT_INTERP 路径与实际文件）。跑完常规指标后对写/读故障路径做 `perf stat`（无 PMU 时回退 `cpu-clock,context-switches,page-faults`）+ `perf record -g` + ftrace `function_graph`（过滤 `daxfs_*`、`overlay_lookup*`、`vmf_insert_pfn_prot` 与 xarray 函数，先预热清缓冲再采，避开 exec 自身的缺页流量）。读故障用独立 `fault.bin` 连采 cold/warm 两轮，完整 trace 写 `build/bench/ftrace-mmapread-{cold,warm}.txt`，日志的 `### FTRACE-DUR-{COLD,WARM}` 给每个函数的 n/total/avg/med/p95（函数时长含子调用，且有 ftrace 自身开销）。其余热点表打进日志（`### PSTAT/PREPORT/FTRACE`），`perf.data` 经 `agent.get` 拉回 `build/bench/perf-<tag>.data`。profiling workload 已放大到 256 MiB×4——cpu-clock 997 Hz 下 64 MiB×1 只有 ~10 个样本，表不可信。内核侧已开 `CONFIG_FTRACE/DYNAMIC_FTRACE/FUNCTION_GRAPH_TRACER/KPROBES/KPROBE_EVENTS/UPROBE_EVENTS`（x86_64-dax.config 已回填）。
 
 **宿主注意**：vPMU 需 `kvm` 模块参数 `enable_pmu=1`（默认 N、sysfs 0444 只能改后重载：`modprobe -r kvm_intel kvm && modprobe kvm enable_pmu=1 && modprobe kvm_intel`，重启失效）；且混合架构 CPU（Alder/Raptor Lake，`X86_FEATURE_HYBRID_CPU`）被内核**无条件强制关 vPMU**（`kvm_init_pmu_capability`），此时只能用软件事件采样——cpu-clock + callchain 足够做热点归因。
 
 已有结论（2026-12-21 重测，×5 中位、governor=performance、perf 采样已放大；**旧「写 83% overlay 结构操作 / 读故障 41.7% overlay_lookup」是旧内核与旧采集口径的结论，勿再引用**）：
 
-- **读 fault 路径**：mmapread daxfs 0.43M pages/s vs ext4-dax（DAX core 对等基线）1.66M——minflt 实测两者都是 65536（256 MiB 全 4K 逐页 fault），差距是纯内核 fault 路径成本（overlay_lookup + xarray + 锁 vs DAX core）。daxfs guest perf 采样 ~80% 在用户态（load/EPT 占比高，内核 ~15%），内核细粒度归因待 ftrace duration。
-- **对手基线的数量级例证**：ublk（buffered ext4）mmapread 77M pages/s，minflt 仅 377——page cache 的 mTHP 2M 大 folio 一次 fault 插 512 页。这是批量插入收益的直接标价。
+- **读 fault 路径**：Step 0 已把 daxfs/ext4-dax 基线重跑 ×5 并 re-pin（同一 Image `15ced3e7`）：中位数 daxfs 0.430M pages/s vs ext4-dax 1.747M，minflt 两者都是 65536（256 MiB 全 4K 逐页 fault）。daxfs 首轮为 1.757M、后续四轮约 0.43M；Step B 已查明这是 base-PFN xarray 读取漏掉 `xa_to_value()` 导致后续轮映射错误物理页，并非缓存冷热现象。Step 0 ftrace（1024 次 fault）当时的归因：cold `daxfs_dax_fault` med 1.670 µs，warm 0.728 µs；warm 每次仍先付 `daxfs_overlay_get_page` 0.328 µs，cold 还在 `daxfs_base_file_data` 内重复做一次 overlay miss。
+- **对手基线的数量级例证**：ublk（buffered ext4）mmapread 80.0M pages/s，minflt 仅 377——page cache 的 mTHP 2M 大 folio 一次 fault 插 512 页。这是批量插入收益的直接标价。
 - **写路径热点**（perf 采样）：`_copy_from_iter` 46%（拷贝下限）、`mutex_lock` 23%（ovl 主锁，单线程下占比过高待查）、`overlay_lookup` 7%、`overlay_pool_free_batch` 5%、xas 3%。`write_prealloc` >256 页退化逐页仍成立。overwrite 上 ext4-dax 快 2.1 倍（原地写 vs copy-up）；seqwrite/recycle daxfs 反超 ext4-dax 6.8/21 倍（无 journal）。
 - **exec 冷启动不是短板**：exec-cold daxfs 0.1 ms vs ublk 1.1 ms（pmem 直映射 exec 快 10 倍）；e2e 的裁判是 OSWorld（gnome-shell 冷启动 50-80 s 是 ARM TCG 旧数据，x86 待测）。
+- **Step A（2026-12-21，PFN 缓存快路径）**：`base_pfns` 热命中前移到 overlay hash 之前；overlay header 的保留 8 字节作为共享 `data_epoch`（格式版本不变，mkdaxfs 零初始化），每次成功发布 copy-up 用跨内核 CAS 递增，per-inode 读写锁负责整棵缓存的失效；cold 路径复用已完成的 overlay 查询，不再重复 miss。候选 ftrace：cold med 1.670→1.352 µs，warm 0.728→0.313 µs；配对 ×5 的端到端 mmapread 426.7K→436.3K faults/s（+2.3%，compare flat），seqwrite −0.6% 且其余项无回归。说明 overlay hash 已不是剩余 4 倍差距的主因，下一步是通用 mm 路径的批量插入。验证：5/5 smoke、跨 guest copy-up 新断言、33 步 SWE-bench 回放硬差异 0（单次 wall 只冒烟不判性能）。
+- **Step B（2026-12-21，fault-around 批量插入）**：共享只读 VMA 新增 `->map_pages`，默认 16 页一批，在一个 PTE 锁区间内直接插入 overlay/base PFN；单页 `->fault` 与批量路径共用 `daxfs_resolve_read`，pcache/非对齐页保留单页 fallback。同步修复 Step A 的 `xa_mk_value`/`xa_to_value` 不对称：旧代码第二轮起把编码值当 PFN（实测 `0x122d00` 变成 `0x245a01`），造成错误物理映射、零校验和和首轮离群。最终 ×5：mmapread **436.3K→12.578M pages/s（+2782.7%，compare improved）**，minflt **65536→4097（−93.7%）**，cold 首轮 5.093M、后四轮 12.0–12.8M，五轮内容校验和一致；已超过 ext4-DAX 的 1.747M，mTHP 的 80.0M 仍是下一数量级参照。回归新增 16 MiB mmap ≤272 faults 与同一 base 文件重复映射内容断言；5/5 smoke、跨 guest copy-up 全绿。SWE-bench vaskoz 33 步回放硬差异 0、PASS，ublk 3.68 s / daxfs 4.48 s（Step A 为 3.755/4.467 s），**此 e2e 未体现加速，不能仅凭 micro 宣称场景收益**。正式 run：`build/bench/daxfs-bench-stepb-fault-around-fixed-20261221-100711.json`，已 pin 为 `stepb-fault-around-fixed-backing-pmem`。
 
 已知约束：concwrite 的墙钟聚合在 pthread create 前后取时间（按线程时长差算会虚高）；vCPU 数默认 4，与线程数匹配，否则量的是 KVM futex 交接不是内核锁。
 
@@ -97,12 +139,12 @@ daxfs 长期性能工作的统一方案。约束背景：agent 沙箱时代一�
 - **Phase 0（不改代码，现有工具直接跑）**：`make bench-daxfs` 跑 `backing-pmem` vs `ublk` × `--perf`；再手工挂 ext4 `-o dax` on pmem 对照一轮。产出第一张归因表。已有结论（上文）覆盖了写路径与读故障；exec/mmap 冷启动盲区已由 `exec-cold` 补上（初测 daxfs 与 pmem-ext4-dax 均 ~0.2 ms、~50 min_flt、0 maj_flt，正式结论待纪律重复次数 ×5）。
 - **Phase 1（评测固化，代码只动 bench 侧；2026-12-20 完成）**：① `lab/bench.py` 的 `pmem-ext4-dax` 形态；② `daxfs-bench.c` 的 `exec-cold`/`open-tree`；③ `lab bench compare`/`pin`（用法见 daxfs bench 节「baseline 与对拍」）；④ 本节即文档。L2 场景编排（bash/python 冷启动、agent exec 回环）仍待做，但其内核侧归因已由 exec-cold/open-tree 覆盖。
 - **Phase 2（优化主战场，每项一个完整 A/B 周期）**，按 2026-12-21 证据与产品场景（agent 沙箱 mmap 占比大）排序：
-  1. **读 fault 路径**（第一优先）：mmapread 每页 4K fault 全走 overlay fault 回调，0.43M pages/s 只有 DAX core 的 1/4——(a) base 页 PFN 缓存层（ctFS 式翻译替代 `overlay_lookup`，open/mmap 时批量预热）；(b) fault-around 式批量插入（一次 fault 插一批 PTE，mTHP 的 77M pages/s 是数量级收益标价）。
+  1. **读 fault 路径**（第一优先）：mmapread 每页 4K fault 全走 overlay fault 回调，0.43M pages/s 只有 DAX core 的 1/4——(a) **Step A 已完成**：base 页 PFN 缓存层（ctFS 式翻译替代 `overlay_lookup`，共享 epoch 失效；结果见上文，open/mmap 预热未采用，因为不能只把成本挪到计时点之外）；(b) **Step B 已完成**：fault-around 式批量插入（16 页一批、单次 PTE 锁；结果见上文）。
   2. **写路径**：`mutex_lock` 23% 占比待查（单线程写为何吃这么多主锁）→ 锁粒度/批量化；`overlay_lookup` 7% + xas 3% 随项 1 的缓存层受益；`write_prealloc` >256 页恢复批量；overwrite 的 copy-up 差距（vs ext4-dax 2.1 倍）。
   3. **2MB extent 对齐 + PMD fault**：两个 pmem 形态的 PMD 都未 engage（minflt=65536 实测，连 DAX core 也没吃到）——先查 DAX core PMD 的 engage 条件（mmap 地址/文件偏移对齐），再决定 daxfs 自实现的排期；收益上限见 mTHP 例证。
   4. （可选，弱一致授权下）写路径 SplitFS 式去日志——seqwrite 已比 ext4-dax 快 6.8 倍，此项空间有限，排最后。
-  每项流程：改 daxfs → `kernel-ab.sh daxfs:<ref>` 配对 → smoke（只看退出码）→ bench compare → replay/OSWorld 抽查 → 结论回填上文"已有结论"。基线：`build/bench/baselines/mflt-{daxfs-backing-pmem,ext4dax-pmem-ext4-dax,ublk-ublk}.json`（×5、新 schema 含全部 minflt 键），`lab bench compare <slug> <新run>` 出门禁。
-- **Phase 3（长期运转）**：优化 PR 必附 compare 输出；baseline 随模板重建重钉；轨迹池按季度扩充，防 workload 过拟合。
+  每项流程：改 daxfs → `kernel-ab.sh daxfs:<ref>` 配对 → smoke（只看退出码）→ bench compare → replay/OSWorld 抽查 → 更新上文"最新性能对比"表并回填"已有结论"。基线：`build/bench/baselines/mflt-{daxfs-backing-pmem,ext4dax-pmem-ext4-dax,ublk-ublk}.json`（×5、新 schema 含全部 minflt 键），`lab bench compare <slug> <新run>` 出门禁。
+- **Phase 3（长期运转）**：优化 PR 必附 compare 输出并更新"最新性能对比"表；baseline 随模板重建重钉；轨迹池按季度扩充，防 workload 过拟合。
 
 ### 指标 → 优化项映射（评测通用性的落点）
 
