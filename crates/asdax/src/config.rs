@@ -22,7 +22,11 @@ fn normalize(path: PathBuf) -> PathBuf {
 fn guest_qemu_default() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../build/bin")
-        .join(crate::qemu::GuestArch::current().qemu_binary())
+        .join(crate::vmm::GuestArch::current().qemu_binary())
+}
+
+fn firecracker_default() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/bin/firecracker")
 }
 
 /// Overridable by option or by the `ASDAX_<NAME>` environment variable.
@@ -30,6 +34,8 @@ fn guest_qemu_default() -> PathBuf {
 pub struct Artefacts {
     #[arg(long, global = true, env = "ASDAX_QEMU", default_value_os_t = guest_qemu_default())]
     pub qemu: PathBuf,
+    #[arg(long, global = true, env = "ASDAX_FIRECRACKER", default_value_os_t = firecracker_default())]
+    pub firecracker: PathBuf,
     #[arg(long, global = true, env = "ASDAX_KERNEL",
           default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/kernel/Image"))]
     pub kernel: PathBuf,
@@ -63,6 +69,7 @@ pub struct Artefacts {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub qemu: PathBuf,
+    pub firecracker: PathBuf,
     pub kernel: PathBuf,
     pub initrd: PathBuf,
     pub ublk_daemon: PathBuf,
@@ -79,6 +86,7 @@ impl Config {
     pub fn new(artefacts: &Artefacts) -> Result<Self> {
         Ok(Self {
             qemu: normalize(artefacts.qemu.clone()),
+            firecracker: normalize(artefacts.firecracker.clone()),
             kernel: normalize(artefacts.kernel.clone()),
             initrd: normalize(artefacts.initrd.clone()),
             ublk_daemon: normalize(artefacts.ublk_daemon.clone()),
@@ -94,7 +102,7 @@ impl Config {
     /// Fail early when the artefacts have not been built.
     pub fn check(&self) -> Result<()> {
         for (what, path) in [
-            (crate::qemu::GuestArch::current().qemu_binary(), &self.qemu),
+            (crate::vmm::GuestArch::current().qemu_binary(), &self.qemu),
             ("guest kernel", &self.kernel),
             ("guest initramfs", &self.initrd),
             ("asdax-ublk-daemon", &self.ublk_daemon),
@@ -185,6 +193,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 pub(crate) fn test_config(state_dir: &str) -> Config {
     Config {
         qemu: "/build/qemu-system-x86_64".into(),
+        firecracker: "/build/firecracker".into(),
         kernel: "/build/Image".into(),
         initrd: "/build/initramfs.cpio.gz".into(),
         ublk_daemon: "/build/asdax-ublk-daemon".into(),

@@ -16,6 +16,9 @@
 # Kernel command line:
 #   aenv_gate=1             wait on the second serial port (/agentenv/gate-tty,
 #                           ttyS1 on pc / ttyAMA1 on arm virt) before mounting
+#   aenv_gate=vsock         wait on a vsock listener (port 1025) instead;
+#                           Firecracker has only one serial port and keeps
+#                           listening vsock sockets alive across snapshots
 #   aenv_root=ublk|pmem|daxfs           (default pmem)
 #   aenv_lower=erofs        filesystem type of the ublk lower (default ext4)
 #   aenv_upper=pmem         pmem mode only: the upper is the second virtio-pmem
@@ -63,6 +66,18 @@ if [ "$GATE" = 1 ]; then
     [ -n "$GATE_TTY" ] || GATE_TTY=/dev/ttyAMA1
     IFS= read -r GO < "$GATE_TTY"
     echo "AENV_GATE_OPENED: $GO"
+elif [ "$GATE" = vsock ]; then
+    # `agent gate` prints AENV_TEMPLATE_READY itself once listening on 1025.
+    /agentenv/agent gate 1025 || die "vsock gate"
+    echo "AENV_GATE_OPENED: vsock"
+    # Restoring a snapshot keeps the template VM's kernel ip= address; switch
+    # eth0 to this sandbox's own /30 TAP link before pivot-init starts envd.
+    if [ -s /run/asdax-net ]; then
+        read -r FC_GUEST_IP FC_HOST_IP < /run/asdax-net
+        $BB ip addr flush dev eth0 2>/dev/null || true
+        $BB ip addr add "$FC_GUEST_IP/30" dev eth0 2>/dev/null || true
+        $BB ip route replace default via "$FC_HOST_IP" dev eth0 2>/dev/null || true
+    fi
 fi
 
 case "$ROOT" in

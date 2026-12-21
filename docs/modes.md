@@ -37,3 +37,24 @@ pagemap 在 pmem 后端 VMA 上解析出相同 PFN、guest `Cached` 读取前后
 `MAP_PRIVATE` 映射同一个 buffered loop 块设备，写入后才产生各 VM 的私有匿名页。内存设备按
 backing 文件和 I/O 模式复用，最后一个沙箱退出时回收；模板本身不再持久占用 ublk。`pmem` 相对
 `ublk` 的内存差异因此可归到 rootfs 通道，不会再混入不同的 RAM COW 后端。
+
+## Firecracker 后端（`--vmm firecracker`）
+
+三个模式都可以改用 Firecracker（`asdax template build --vmm firecracker --accel kvm`）启动与快照，
+快照格式为 Firecracker 原生 `snapshot.vmstate` + `memory.raw`，与 QEMU 模板互不通用：
+
+- **快照与内存共享**：模板 VM 在 gate 前 `PATCH /vm Paused` + `PUT /snapshot/create` 写出
+  `memory.raw`；沙箱 `PUT /snapshot/load` 以 `mem_backend = File` 指向池化 buffered loop
+  （`/dev/ublkbN`），Firecracker 对其建立 `MAP_PRIVATE` 映射（依赖 `patches/firecracker/0001`
+  与上游已有的 `lseek`），宿主 page cache 跨沙箱共享语义与 QEMU 一致。
+- **virtio-pmem**：通过 `PUT /pmem/pmem0|pmem1` 配置，恢复时用 `pmem_overrides` 重定向到各沙箱
+  自己的 COW/upper/backing 路径。`patches/firecracker/0002` 让 pmem 落在 4 GiB 之后、128 MiB
+  对齐的位置，兼容 39 位物理地址 CPU 并保持共享 vmemmap 生效。
+- **网络**：Firecracker 无 slirp，每台 VM 在 `10.211.0.0/16` 中占一个 `/30` TAP（`asdax-<slot>`），
+  宿主进程内 TCP 转发器把 `127.0.0.1:<port>` 转到 guest `<ip>:49983`（尽力而为配置 MASQUERADE
+  供 guest 出网）。快照保留了模板 VM 的内核 `ip=` 地址，因此宿主在放行 vsock gate 时把本沙箱的
+  `<guest_ip> <host_ip>` 传给 `/init`，由它在 pivot 前 `ip addr flush` + `add` + 替换默认路由。
+- **vsock 与 gate**：Firecracker 只有一个串口，模板 gate 改用 `aenv_gate=vsock`（PID 1 运行
+  `/agentenv/agent gate 1025` 监听 vsock，监听就绪后才打印 `AENV_TEMPLATE_READY`；恢复后宿主
+  `CONNECT 1025` 发送 `go`）。沙箱 agent 走宿主 UDS `CONNECT 1024`，不能在读取应答前
+  `shutdown(SHUT_WR)`（Firecracker 会把宿主 EOF 当作双向关闭），服务在转发完终止帧后即结束响应。

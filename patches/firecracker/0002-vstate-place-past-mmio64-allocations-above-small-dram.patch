@@ -1,0 +1,61 @@
+From 1504d023e69896e2d383dfff59cd2fef9e365706 Mon Sep 17 00:00:00 2001
+From: asdax-build <asdax@build.local>
+Date: Mon, 21 Dec 2026 20:28:42 +0800
+Subject: [PATCH] vstate: place past_mmio64 allocations above small DRAM
+
+The default past_mmio64_memory base is 512 GiB on both x86_64 and aarch64
+(256 GiB MMIO64 window starting at 256 GiB).  On x86_64 hosts whose CPUs
+expose 39 physical address bits (e.g. Intel Core i5/i7/i9 desktop parts),
+512 GiB is the exclusive guest physical address limit, so KVM rejects
+virtio-pmem memslots with EINVAL.
+
+When every DRAM region fits below MEM_64BIT_DEVICES_START (256 GiB), rebase
+past_mmio64_memory to the end of DRAM, aligned up to 128 MiB so guest
+FS-DAX vmemmap section sharing remains aligned.  Snapshot restore keeps
+using the persisted ResourceAllocatorState.
+---
+ src/vmm/src/vstate/vm.rs | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
+index 72af2bd..7388d94 100644
+--- a/src/vmm/src/vstate/vm.rs
++++ b/src/vmm/src/vstate/vm.rs
+@@ -525,6 +525,34 @@ impl KvmVm {
+             self.register_memory_region(arcd_region)?
+         }
+ 
++        // Hosts with a narrow physical address space (e.g. 39-bit x86_64
++        // consumer CPUs, where 512 GiB is the exclusive GPA limit) reject
++        // memslots in the default past_mmio64_memory range with EINVAL.  When
++        // all DRAM fits below the 64-bit MMIO window (256 GiB), allocate
++        // pmem/virtio-mem right above DRAM instead, aligned to 128 MiB so
++        // guest FS-DAX vmemmap sharing stays memory-section aligned.
++        let dram_end = self
++            .common
++            .guest_memory
++            .iter()
++            .map(|region| region.start_addr().0 + region.len())
++            .max()
++            .unwrap_or(0);
++        if dram_end <= crate::arch::MEM_64BIT_DEVICES_START {
++            const PMEM_ALIGN: u64 = 128 << 20;
++            let start = dram_end.max(1 << 32).div_ceil(PMEM_ALIGN) * PMEM_ALIGN;
++            if let Some(size) = crate::arch::MEM_64BIT_DEVICES_START.checked_sub(start)
++                && size > 0
++                && let Ok(allocator) = vm_allocator::AddressAllocator::new(start, size)
++            {
++                self.common
++                    .resource_allocator
++                    .lock()
++                    .expect("Poisoned lock")
++                    .past_mmio64_memory = allocator;
++            }
++        }
++
+         Ok(())
+     }
+ 
+-- 
+2.56.1
+

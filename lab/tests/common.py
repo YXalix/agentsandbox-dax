@@ -16,7 +16,7 @@ import traceback
 from typing import Callable, Dict, List, Sequence, Tuple
 
 from lab.agent import Agent, AgentError
-from lab.arch import ROOT, arch
+from lab.arch import ROOT, arch, default_vmm, firecracker_binary
 from lab.ublk import UblkError
 from lab.vm import LAB_DIR, Vm, VmError
 
@@ -53,12 +53,19 @@ def require_root(hint: str = "rerun as root, or through `python3 -m lab test --a
 def prerequisites(extra: Sequence[Tuple[str, str]] = ()) -> None:
     """What every guest test needs, then `extra` as (path, hint) pairs."""
     info = arch()
+    vmm = default_vmm()
+    vmm_req = (
+        (firecracker_binary(), "make firecracker"),
+        ("/dev/kvm", "firecracker guests need KVM"),
+    ) if vmm == "firecracker" else (
+        (f"build/bin/{info.qemu}", "make qemu"),
+        ("/dev/vhost-vsock", "modprobe vhost_vsock (or boot a kernel with CONFIG_VHOST_VSOCK)"),
+    )
     for path, hint in (
         ("build/kernel/Image", "make kernel"),
-        (f"build/bin/{info.qemu}", "make qemu"),
         (info.busybox, "make busybox"),
         (info.agent, "make agent"),
-        ("/dev/vhost-vsock", "modprobe vhost_vsock (or boot a kernel with CONFIG_VHOST_VSOCK)"),
+        *vmm_req,
         *extra,
     ):
         require(os.path.join(ROOT, path) if not path.startswith("/") else path, hint)

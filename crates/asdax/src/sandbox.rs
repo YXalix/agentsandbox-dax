@@ -23,9 +23,10 @@ use uuid::Uuid;
 use crate::Config;
 use crate::overlay;
 use crate::proxy::{self, HttpClient};
-use crate::qemu::{Mode, Root, Vm, VmOptions, diagnose, remove_stale_runtime_dir};
 use crate::template::{self, TemplateMeta};
 use crate::ublk;
+use crate::util;
+use crate::vmm::{AgentTransport, Mode, Root, Vm, VmOptions, diagnose, remove_stale_runtime_dir};
 
 /// envd shipped in the guest initramfs (guest/initramfs/mkinitramfs.sh).
 pub const ENVD_VERSION: &str = "0.6.1";
@@ -61,6 +62,7 @@ struct Sandbox {
     info: SandboxInfo,
     /// Host port forwarded to the guest's envd.
     port: u16,
+    agent_transport: AgentTransport,
     vm: Vm,
 }
 
@@ -98,6 +100,15 @@ impl App {
             .await
             .get(id)
             .map(|sandbox| sandbox.port)
+    }
+
+    /// How to reach the guest agent of a sandbox.
+    pub async fn agent_transport(&self, id: &str) -> Option<AgentTransport> {
+        self.sandboxes
+            .lock()
+            .await
+            .get(id)
+            .map(|sandbox| sandbox.agent_transport.clone())
     }
 
     pub async fn list(&self) -> Vec<SandboxInfo> {
@@ -176,6 +187,7 @@ impl App {
             Sandbox {
                 info: info.clone(),
                 port,
+                agent_transport: vm.agent_transport(),
                 vm,
             },
         );
@@ -477,6 +489,28 @@ impl App {
     }
 }
 
+/// Delete the TAP device a killed Firecracker sandbox left behind.
+async fn remove_stale_tap(dir: &Path) {
+    let Ok(name) = std::fs::read_to_string(dir.join("tap")) else {
+        return;
+    };
+    let name = name.trim();
+    if name.starts_with("asdax-")
+        && name.len() <= 15
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        let _ = util::run(
+            Path::new("ip"),
+            &[
+                std::ffi::OsStr::new("link"),
+                std::ffi::OsStr::new("del"),
+                std::ffi::OsStr::new(name),
+            ],
+        )
+        .await;
+    }
+}
+
 async fn teardown(cfg: &Config, dir: &Path) {
     delete_stale_devices(cfg, dir).await;
     if let Err(error) = std::fs::remove_dir_all(dir) {
@@ -518,7 +552,7 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
         info!("cleaning up {} stale sandbox directories", entries.len());
     }
     for dir in &entries {
-        for name in ["qemu.pid"] {
+        for name in ["qemu.pid", "firecracker.pid"] {
             if let Ok(pid) = std::fs::read_to_string(dir.join(name)) {
                 kill_stale(pid.trim(), dir);
             }
@@ -526,6 +560,7 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
     }
     std::thread::sleep(Duration::from_millis(200));
     for dir in entries {
+        remove_stale_tap(&dir).await;
         remove_stale_runtime_dir(cfg, &dir);
         // Unmount any stale mounts under this directory before deleting
         // ublk devices: STOP_DEV blocks while the backing devices are

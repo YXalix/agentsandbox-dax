@@ -83,6 +83,14 @@
   位宽、0003 超 4 GiB/10 万 inode、0004 overlay v3 哈希桶、0005 overlay v4 回收，与 guest 侧共享同一盘上
   布局），stamp 在 `build/.mkdaxfs-patch-stamp`，`cmp -s` 幂等安装到 `build/bin/mkdaxfs`。**host 侧
   daxfs 内核模块已整体移除**（`patches/host-daxfs/` 已删），`make artifacts` 不再需要宿主内核头文件。
+- **Firecracker 与 QEMU 同机制**：`make firecracker`（`scripts/build-firecracker.sh`）拉取
+  `FIRECRACKER_REPO`（默认上游 `firecracker-microvm/firecracker`）的 `FIRECRACKER_REF`（默认
+  `v1.19.0`），`build/dl/firecracker.git`（`pristine` tag）+ `build/firecracker` worktree，经
+  `scripts/apply-patches.sh` 叠加 `patches/firecracker/`（stamp `build/.firecracker-patch-stamp`），
+  用 Bootlin musl 工具链（`build/toolchain/musl-<arch>`，缺失自动拉取）编静态 musl 二进制（保留官方
+  seccomp 策略；GNU target 会回退到空 seccomp），`cmp -s` 安装到 `build/bin/firecracker`。
+  模板侧用 `asdax template build --vmm firecracker --accel kvm`（Firecracker 无 TCG），`meta.json`
+  的 `vmm` 字段缺省按 `qemu` 读；两种 VMM 的快照互不通用。
 - x86_64 宿主交叉构建 arm64 guest：`build-kernel.sh` 无 aarch64 gcc 时自动拉 Bootlin 到
   `build/toolchain/aarch64`（kbuild 不要命令行传 `CROSS_COMPILE=` 覆盖脚本内 export；缺 `bc` 自动编）；
   `build-envd.sh` 缺 `go` 拉 `go1.26.12`，交叉构建用 `go version -m` 校验；`mkinitramfs.sh` 无法执行
@@ -125,6 +133,18 @@
   `mv resolv.conf` 曾让所有 daxfs 沙箱卡启动）。排查启动卡死：asdax 独占 `qmp.sock`，改用临时加 `set -x`
   的 pivot-init 重建模板看 console，对卡住的进程 `cat /proc/<pid>/{stat,syscall,wchan,stack}`（280 =
   utimensat）。
+- **Firecracker 与 QEMU 的运行差异**（`crates/asdax/src/{vmm,qemu,firecracker}.rs`）：
+  - 只有一个串口：gate 用 `aenv_gate=vsock`（`agent gate 1025` 在 `listen()` 之后才打印
+    `AENV_TEMPLATE_READY`，消除宿主提前快照的竞态；监听 socket 能跨快照 vsock reset 存活）。
+  - 无 slirp：每台 VM 在 `10.211.0.0/16` 分一个 `/30` TAP（`asdax-<slot>`）+ 进程内 TCP 转发器
+    `127.0.0.1:<port>` → `<guest_ip>:49983`。**快照保留了模板 VM 的 `ip=` 地址**，宿主放行 gate 时
+    发送 `go <guest_ip> <host_ip>`，`/init` 在 pivot 前 `ip addr flush` + `add` + 换默认路由。
+  - vsock 走宿主 UDS（`CONNECT <port>\n` → `OK ...\n`），**不依赖 `/dev/vhost-vsock`**，且读应答前
+    **禁止 `shutdown(SHUT_WR)`**（Firecracker 把宿主 EOF 当双向关闭）；`agent::relay` 解析帧并在
+    终止帧（`RC`/`END`/`OK`/`PONG`/`BYE`/`ERR`）后主动结束 HTTP body。
+  - 设备路径经 API 传入而非命令行：`template delete` 的占用检测对 Firecracker 改查 `/proc/<pid>/fd`
+    与 `maps`。x86_64 39 位物理地址 CPU 上 pmem 默认 GPA 512 GiB 会被 KVM 拒（`EINVAL`），靠
+    `patches/firecracker/0002` 把 `past_mmio64` 移到 DRAM 末尾（4 GiB 起、128 MiB 对齐）。
 - busybox 装进 initramfs/rootfs 必须显式目标名 `bin/busybox`（lab/`mk-testroot.sh`/`mkinitramfs.sh` 都已
   处理）：`cp busybox-amd64 <dir>/bin/` 会落成 `bin/busybox-amd64`，applet 符号链接全悬空，guest 报
   `Failed to execute /init (error -2)`。
@@ -144,5 +164,7 @@
 - `make smoke`（免 root 快集）/ `make smoke-all`（追加 root 集）= `python3 -m lab test [--all]`；单套
   `python3 -m lab test <name> [-- --keep]`。runner **只看退出码**（`0`=过、`97`=前置缺失 SKIP+HINT、其余
   =FAIL），日志在 `build/selftest/last/<suite>.log`。
+- Firecracker：`python3 -m lab test product-firecracker`（产品路径三种模式）；`LAB_VMM=firecracker
+  python3 -m lab test`（lab 快集改跑 Firecracker）；`python3 -m lab up --vmm firecracker`。
 - 各套断言与阈值、lab 测试写法、daxfs bench（`make bench-daxfs`）、OSWorld 模式 ab、SWE-bench 轨迹回放（
   `traces/swe-bench/` + `dev/replay.py`）的完整手册：**`docs/verification-playbook.md`**。

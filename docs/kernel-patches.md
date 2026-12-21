@@ -32,6 +32,15 @@ x86_64 侧：`0002` 内置 `select ARCH_SUPPORTS_VMEMMAP_REMAP if X86_64`，`000
 - `patches/qemu/0002`：上游 virtio-pmem 没有注册 vmstate，补上——快照恢复后第一次 DAX flush 否则会因 vring 序号失配报 `virtio pmem device needs a reset` + 写 EIO。只读 erofs 挂载永不 flush，所以旧模板（`pmem` 只读 lower）发现不了这个问题；`--upper-pmem` 与 daxfs COW region 这类可写 pmem 必须依赖它。改完 QEMU 后所有模板必须 `--force` 重建。
 - 诊断时手动复现 restore 要三件事齐备：`migrate-set-capabilities x-ignore-shared` → `migrate-incoming` → RAM backend 文件必须预填模板 `memory.raw` 内容（x-ignore-shared 会跳过迁移流里的共享页，空文件直接 FPAC Oops）。
 
+## Firecracker 补丁
+
+Firecracker 与 QEMU 共用同一套源码+补丁机制：`make firecracker`（`scripts/build-firecracker.sh`）浅拉 `FIRECRACKER_REPO`（默认 `https://github.com/firecracker-microvm/firecracker`）的 `FIRECRACKER_REF`（默认 `v1.19.0`）到 `build/dl/firecracker.git` 并打 `pristine` tag，`build/firecracker` worktree 经 `scripts/apply-patches.sh` 叠加 `patches/firecracker/*.patch`（stamp 在 `build/.firecracker-patch-stamp`），编译静态 musl 二进制（缺 musl 工具链时自动拉 Bootlin 到 `build/toolchain/musl-<arch>`，无需 Docker，保留官方默认 seccomp 策略），按内容比较安装到 `build/bin/firecracker`。
+
+- `patches/firecracker/0001`：`PmemMmap::new` 改用 `lseek(SEEK_END)` 取代 `fstat` 获取后端大小。块设备（ublk/loop）的 `st_size` 恒为 0，上游因此拒绝把块设备作 virtio-pmem 后端（`daxfs --backing-pmem` 的 pmem0/pmem1 都是 ublk 设备）。上游 v1.19.0 的 virtio-blk 与快照内存文件已经用 `lseek`，唯独漏了 pmem。
+- `patches/firecracker/0002`：当所有 DRAM 都位于 256 GiB（`MEM_64BIT_DEVICES_START`）以下时，把 `past_mmio64_memory` 的起点从默认的 512 GiB 移到 DRAM 末尾并按 128 MiB 对齐。上游 x86_64/aarch64 布局把 256–512 GiB 留作 MMIO64 窗口，pmem 从 512 GiB 开始分配；而 39 位物理地址的 x86_64 桌面 CPU（如 i5-14600KF，`1 << 39` = 512 GiB 为排他上限）会被 `KVM_SET_USER_MEMORY_REGION` 以 `EINVAL` 拒绝。128 MiB 对齐同时保证 guest 共享 FS-DAX vmemmap 按 memory section 对齐生效。快照恢复仍使用快照内保存的 `ResourceAllocatorState`，不受影响。
+
+改完 Firecracker 或补丁后，Firecracker 模板同样需 `--force` 重建（或 `make rebuild-templates`）。
+
 ## 补丁工作流（重做系列补丁、文件格式）
 
 重做系列中间/末尾补丁的固定流程（删 0007/0010 时验证过；daxfs 已不在补丁系列里，只用于核心内核

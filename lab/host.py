@@ -77,8 +77,8 @@ def resident(path: str) -> int:
         view.close()
 
 
-def qemu_pids() -> List[int]:
-    """Every QEMU on the host, found by executable (wrappers share a cmdline)."""
+def vmm_pids() -> List[int]:
+    """Every QEMU or Firecracker on the host, found by executable."""
     pids = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -87,9 +87,13 @@ def qemu_pids() -> List[int]:
             exe = os.readlink(f"/proc/{entry}/exe")
         except OSError:
             continue
-        if os.path.basename(exe).startswith("qemu-system"):
+        name = os.path.basename(exe)
+        if name.startswith("qemu-system") or name == "firecracker":
             pids.append(int(entry))
     return sorted(pids)
+
+
+qemu_pids = vmm_pids
 
 
 def mappings(pid: int, needle: str) -> List[Tuple[int, int]]:

@@ -11,7 +11,7 @@ export CARGO_BUILD_JOBS = $(JOBS)
 export JOBS
 
 .PHONY: check check-workspace test test-workspace fmt fmt-check build release
-.PHONY: qemu kernel busybox envd agent initramfs ublk-daemon regctl erofs daxfs artifacts
+.PHONY: qemu firecracker kernel busybox envd agent initramfs ublk-daemon regctl erofs daxfs artifacts
 .PHONY: smoke smoke-all rebuild-templates pmem-smoke bench-daxfs
 
 check:
@@ -41,6 +41,10 @@ release:
 
 qemu:
 	cd "$(ROOT)" && scripts/build-qemu.sh
+
+# Patched Firecracker VMM (static musl build, no Docker needed).
+firecracker:
+	cd "$(ROOT)" && scripts/build-firecracker.sh
 
 kernel:
 	cd "$(ROOT)" && scripts/build-kernel.sh
@@ -76,7 +80,7 @@ ublk-daemon:
 regctl:
 	cd "$(ROOT)" && scripts/fetch-regctl.sh
 
-artifacts: qemu kernel initramfs ublk-daemon regctl erofs daxfs
+artifacts: qemu firecracker kernel initramfs ublk-daemon regctl erofs daxfs
 
 # The regression suites (lab/tests): the fast ones need no root, and each
 # is judged by its exit code alone.  `python3 -m lab test --list` describes

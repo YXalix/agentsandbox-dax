@@ -66,3 +66,15 @@ def arch() -> Arch:
 def default_accel() -> str:
     """KVM whenever the host has /dev/kvm; x86_64 guests accept nothing else."""
     return "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+
+
+def firecracker_binary() -> str:
+    return os.path.join(ROOT, "build", "bin", "firecracker")
+
+
+def default_vmm() -> str:
+    """The VMM for lab guests: `LAB_VMM`, else qemu."""
+    vmm = os.environ.get("LAB_VMM", "qemu")
+    if vmm not in ("qemu", "firecracker"):
+        raise SystemExit(f"unsupported lab VMM: {vmm} (want qemu|firecracker)")
+    return vmm

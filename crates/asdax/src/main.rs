@@ -1,10 +1,11 @@
-//! asdax: QEMU microVM sandboxes with centrally managed ublk memory and
-//! ext4/overlayfs root filesystems served by ublk, virtio-pmem or daxfs.
+//! asdax: microVM sandboxes (QEMU or Firecracker) with centrally managed ublk
+//! memory and ext4/overlayfs root filesystems served by ublk, virtio-pmem or daxfs.
 
 mod agent;
 mod api;
 mod client;
 mod config;
+mod firecracker;
 mod oci;
 mod overlay;
 mod proxy;
@@ -14,6 +15,7 @@ mod sandbox;
 mod template;
 mod ublk;
 mod util;
+mod vmm;
 
 use std::net::SocketAddr;
 
@@ -26,7 +28,7 @@ use crate::config::{Artefacts, Config};
 #[command(
     name = "asdax",
     version,
-    about = "QEMU + ublk COW + ext4/overlayfs sandbox service speaking the E2B API"
+    about = "QEMU/Firecracker + ublk COW + ext4/overlayfs sandbox service speaking the E2B API"
 )]
 struct Cli {
     #[command(flatten)]

@@ -2,6 +2,7 @@
 //
 //   agent vsock <port>         listen on AF_VSOCK; one process per connection
 //   agent serial <device>      serve a virtio-serial port (one byte stream)
+//   agent gate <port>          block in accept() on AF_VSOCK until one line arrives
 //
 // Several transports may be given; each but the last runs in its own process.
 // The wire format is a text line followed by as many raw bytes as the line
@@ -426,12 +427,55 @@ static void serve_vsock(unsigned long port) {
     }
 }
 
+/* Template gate for VMMs with a single serial port (Firecracker).  Listening
+ * sockets survive Firecracker's snapshot/restore vsock reset, whereas an
+ * established connection would be torn down on resume. */
+static void gate_vsock(unsigned long port) {
+    int l = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_vm a = {
+        .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = port,
+    };
+    if (l < 0 || bind(l, (void *)&a, sizeof a) || listen(l, 1)) {
+        fprintf(stderr, "agent gate: vsock %lu: %s\n", port, strerror(errno));
+        _exit(1);
+    }
+    /* Only announce readiness once the listener is armed, so the host cannot
+     * snapshot the VM before the gate socket exists. */
+    if (say(STDOUT_FILENO, "AENV_TEMPLATE_READY\n")) _exit(1);
+    int fd;
+    do {
+        fd = accept4(l, 0, 0, SOCK_CLOEXEC);
+    } while (fd < 0 && (errno == EINTR || errno == ECONNABORTED));
+    if (fd < 0) {
+        fprintf(stderr, "agent gate: accept: %s\n", strerror(errno));
+        _exit(1);
+    }
+    char line[LINE_MAX];
+    int rc = read_line(fd, line);
+    if (rc == 0 && !strncmp(line, "go ", 3) && line[3]) {
+        /* Snapshot restore keeps the template VM's kernel ip= configuration;
+         * hand the sandbox's own link addresses to /init. */
+        int out = open("/run/asdax-net", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (out < 0 || writen(out, line + 3, strlen(line + 3)) || writen(out, "\n", 1)) {
+            if (out >= 0) close(out);
+            _exit(1);
+        }
+        close(out);
+    }
+    close(fd);
+    close(l);
+    _exit(rc < 0 ? 1 : 0);
+}
+
 static void serve(const char *transport, const char *arg) {
     char *end;
     unsigned long port;
     if (!strcmp(transport, "vsock") && (port = strtoul(arg, &end, 10)) && !*end && port < 65536)
         serve_vsock(port);
-    else if (!strcmp(transport, "serial"))
+    else if (!strcmp(transport, "gate") && (port = strtoul(arg, &end, 10)) && !*end && port < 65536) {
+        gate_vsock(port);
+        return;
+    } else if (!strcmp(transport, "serial"))
         serve_serial(arg);
     fprintf(stderr, "agent: unknown transport %s %s\n", transport, arg);
     _exit(2);
@@ -440,7 +484,7 @@ static void serve(const char *transport, const char *arg) {
 int main(int argc, char **argv) {
     /* program name plus transport/argument pairs */
     if (argc < 3 || argc % 2 != 1) {
-        fprintf(stderr, "usage: %s vsock <port> [serial <device>]...\n", argv[0]);
+        fprintf(stderr, "usage: %s vsock <port> [serial <device>]... | gate <port>\n", argv[0]);
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);

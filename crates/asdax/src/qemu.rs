@@ -1,168 +1,30 @@
 //! QEMU command lines and process life cycle.
 
-use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep};
-use uuid::Uuid;
 
 use crate::config::Config;
 use crate::qmp::Qmp;
 use crate::template::TemplateMeta;
 use crate::ublk;
 use crate::util;
+use crate::vmm::{
+    AgentTransport, GuestArch, Mode, Root, RuntimeDir, VmOptions, VmPaths, remove_devices,
+    upper_pmem_size,
+};
 
 /// Port envd listens on inside the guest (see guest/initramfs/pivot-init).
 pub const ENVD_PORT: u16 = 49983;
 
-/// What the guest sees as its root filesystem.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    /// Single-layer rootfs: one per-sandbox COW ublk device, mounted
-    /// read-write directly; no upper disk, no overlayfs.
-    Ublk,
-    /// The shared EROFS lower in a virtio-pmem device: the guest mounts it
-    /// with `dax=always`, so reads land directly on the host page cache the
-    /// QEMU of every sandbox of the template maps.
-    Pmem,
-    /// daxfs split image as the whole root filesystem: superblock, base
-    /// metadata, overlay and pcache in a writable virtio-pmem region, file
-    /// data on either a read-only virtio-blk disk served by a ublk loop or
-    /// (with `--backing-pmem`) a second shared read-only virtio-pmem device.
-    Daxfs,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Accel {
-    Tcg,
-    Kvm,
-}
-
-impl Mode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Ublk => "ublk",
-            Self::Pmem => "pmem",
-            Self::Daxfs => "daxfs",
-        }
-    }
-}
-
-impl Accel {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Tcg => "tcg",
-            Self::Kvm => "kvm",
-        }
-    }
-}
-
-/// Guest CPU architecture: x86_64 guests run `-M pc` under KVM, aarch64
-/// guests run `-M virt` (TCG or KVM).  Defaults to the host arch so the
-/// native flow needs no configuration; `ASDAX_GUEST_ARCH` overrides it for
-/// the aarch64 cross-TCG builds.  Stored in the template meta because the
-/// sandbox VM must be started with the same machine type its snapshot was
-/// taken from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GuestArch {
-    #[default]
-    Aarch64,
-    X86_64,
-}
-
-impl GuestArch {
-    /// The arch of this build/runtime: env override, else the host arch.
-    pub fn current() -> Self {
-        match std::env::var("ASDAX_GUEST_ARCH").as_deref() {
-            Ok("x86_64") => Self::X86_64,
-            Ok("aarch64") | Ok("arm64") | Err(_) => match std::env::consts::ARCH {
-                "x86_64" => Self::X86_64,
-                "aarch64" | "arm64" => Self::Aarch64,
-                other => panic!("unsupported host arch for asdax: {other}"),
-            },
-            Ok(other) => panic!("invalid ASDAX_GUEST_ARCH={other} (want aarch64|x86_64)"),
-        }
-    }
-
-    /// QEMU machine type of the guest (the snapshot binds to it).
-    pub fn machine(self) -> &'static str {
-        match self {
-            Self::Aarch64 => "virt",
-            Self::X86_64 => "pc",
-        }
-    }
-
-    /// PCI slot assignment: `[net, primary root device, secondary device,
-    /// daxfs backing, guest agent]`.  The pc machine's PIIX3 chipset occupies
-    /// slot 1 (and its default VGA slot 2 until `-nodefaults`), while arm virt
-    /// keeps `0x1..` free — so x86 shifts every pinned address up by one slot.
-    pub fn pci_slots(self) -> [&'static str; 5] {
-        match self {
-            Self::Aarch64 => ["0x1", "0x2", "0x3", "0x4", "0x5"],
-            Self::X86_64 => ["0x2", "0x3", "0x4", "0x5", "0x6"],
-        }
-    }
-
-    /// Boot console of the guest kernel (first `-serial`).
-    pub fn console(self) -> &'static str {
-        match self {
-            Self::Aarch64 => "ttyAMA0",
-            Self::X86_64 => "ttyS0",
-        }
-    }
-
-    pub fn qemu_binary(self) -> &'static str {
-        match self {
-            Self::Aarch64 => "qemu-system-aarch64",
-            Self::X86_64 => "qemu-system-x86_64",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum Root {
-    /// Writable ext4 on /dev/vda, a per-sandbox COW ublk device the guest
-    /// mounts as its whole root filesystem.
-    Ublk { device: PathBuf },
-    /// The shared read-only EROFS lower in a virtio-pmem device and a
-    /// writable upper on /dev/vda.
-    Pmem { lower: PathBuf, upper: PathBuf },
-    /// The daxfs split root: metadata, overlay and pcache in a per-sandbox
-    /// virtio-pmem region, file data on /dev/vda or a shared read-only
-    /// virtio-pmem device (`--backing-pmem`).
-    Daxfs { region: PathBuf, backing: PathBuf },
-}
-
 fn file_uri(path: &Path) -> String {
     format!("file:{}", path.display())
-}
-
-/// Size of the writable upper pmem device: the template's disk capacity,
-/// padded to the [`crate::template::PMEM_ALIGN`] alignment
-/// `ublk::create_pmem_upper` gives the backing file.  Zero when the upper
-/// stays on its virtio-blk disk.
-fn upper_pmem_size(meta: &TemplateMeta) -> u64 {
-    const ALIGN: u64 = crate::template::PMEM_ALIGN;
-    if meta.upper_pmem {
-        meta.disk.div_ceil(ALIGN) * ALIGN
-    } else {
-        0
-    }
-}
-
-struct VmPaths<'a> {
-    state_dir: &'a Path,
-    runtime_dir: &'a Path,
 }
 
 /// One QEMU invocation.  The template VM and every sandbox of a template must
@@ -409,62 +271,18 @@ fn extend_common_args(
     ]);
 }
 
-pub struct VmOptions<'a> {
-    pub port: u16,
-    pub root: &'a Root,
-    pub memory: &'a Path,
-    pub devices: Vec<ublk::Device>,
-    pub shared_devices: Vec<ublk::SharedDevice>,
-    pub incoming: bool,
-}
-
-struct RuntimeDir {
-    path: PathBuf,
-}
-
-impl RuntimeDir {
-    fn create(cfg: &Config, state_dir: &Path) -> Result<Self> {
-        let path = cfg.runtime_dir.join(Uuid::new_v4().simple().to_string());
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(&path)?;
-        let runtime = Self { path };
-        let link = state_dir.join("runtime");
-        let _ = std::fs::remove_file(&link);
-        symlink(&runtime.path, &link)?;
-        Ok(runtime)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for RuntimeDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-pub fn remove_stale_runtime_dir(cfg: &Config, state_dir: &Path) {
-    let Ok(path) = std::fs::read_link(state_dir.join("runtime")) else {
-        return;
-    };
-    if path.starts_with(&cfg.runtime_dir) {
-        let _ = std::fs::remove_dir_all(path);
-    }
-}
-
-/// A running VM.
-pub struct Vm {
+/// A running QEMU VM.
+pub struct QemuVm {
     pub qemu: Child,
+    port: u16,
+    console_log: PathBuf,
     devices: Vec<ublk::Device>,
     shared_devices: Vec<ublk::SharedDevice>,
     runtime_dir: RuntimeDir,
     qmp: Qmp,
 }
 
-impl Vm {
+impl QemuVm {
     /// Start the processes for one VM; `dir` holds the sockets and logs.
     pub async fn start(
         cfg: &Config,
@@ -524,11 +342,21 @@ impl Vm {
 
         Ok(Self {
             qemu,
+            port,
+            console_log: dir.join("console.log"),
             devices,
             shared_devices,
             runtime_dir,
             qmp,
         })
+    }
+
+    pub fn agent_transport(&self) -> AgentTransport {
+        AgentTransport::VsockCid(self.port)
+    }
+
+    pub async fn wait_ready(&mut self, needle: &str, limit: Duration) -> Result<()> {
+        util::wait_console(&self.console_log, needle, &mut self.qemu, limit).await
     }
 
     /// Freeze the VM at the gate and write its state to `path`.
@@ -599,25 +427,6 @@ impl Vm {
     }
 }
 
-async fn remove_devices(
-    cfg: &Config,
-    devices: Vec<ublk::Device>,
-    shared_devices: Vec<ublk::SharedDevice>,
-) {
-    for device in devices {
-        let id = device.id;
-        if let Err(error) = device.remove(cfg).await {
-            tracing::warn!("removing ublk device {id}: {error:#}");
-        }
-    }
-    for device in shared_devices {
-        let id = device.id;
-        if let Err(error) = device.remove(cfg).await {
-            tracing::warn!("releasing shared ublk device {id}: {error:#}");
-        }
-    }
-}
-
 fn ensure_file(path: &Path) -> Result<()> {
     if !path.is_file() {
         bail!("snapshot {} not found", path.display());
@@ -625,29 +434,11 @@ fn ensure_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The last lines of a VM's logs, for error messages.
-pub fn diagnose(dir: &Path) -> String {
-    let mut out = String::new();
-    for log in ["console.log", "qemu.log"] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(log)) {
-            if text.is_empty() {
-                continue;
-            }
-            let mut tail: Vec<&str> = text.lines().rev().take(15).collect();
-            tail.reverse();
-            out.push_str(&format!(
-                "--- {log} (last lines) ---\n{}\n",
-                tail.join("\n")
-            ));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::template::ImageSettings;
+    use crate::vmm::{Accel, Vmm};
 
     fn config() -> Config {
         crate::config::test_config("/state")
@@ -657,6 +448,7 @@ mod tests {
         TemplateMeta {
             name: "base".into(),
             mode: Mode::Ublk,
+            vmm: Vmm::Qemu,
             memory_mib: 128,
             smp: 2,
             accel: Accel::Tcg,
@@ -1148,39 +940,5 @@ mod tests {
             serde_json::from_str::<GuestArch>("\"aarch64\"").unwrap(),
             GuestArch::Aarch64
         );
-    }
-
-    #[test]
-    fn runtime_dir_is_removed_on_drop() {
-        let root = std::env::temp_dir().join(format!("asdax-runtime-test-{}", Uuid::new_v4()));
-        let state_dir = root.join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let mut cfg = config();
-        cfg.runtime_dir = root.join("run");
-        let path = {
-            let runtime = RuntimeDir::create(&cfg, &state_dir).unwrap();
-            assert_eq!(
-                std::fs::read_link(state_dir.join("runtime")).unwrap(),
-                runtime.path
-            );
-            runtime.path.clone()
-        };
-        assert!(!path.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn stale_runtime_dir_is_removed_through_state_link() {
-        let root = std::env::temp_dir().join(format!("asdax-runtime-test-{}", Uuid::new_v4()));
-        let state_dir = root.join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let mut cfg = config();
-        cfg.runtime_dir = root.join("run");
-        let runtime = RuntimeDir::create(&cfg, &state_dir).unwrap();
-        let path = runtime.path.clone();
-        std::mem::forget(runtime);
-        remove_stale_runtime_dir(&cfg, &state_dir);
-        assert!(!path.exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

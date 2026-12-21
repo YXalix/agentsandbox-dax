@@ -1,9 +1,10 @@
 # agentsandbox-dax
 
-`agentsandbox-dax` 是验证沙箱内存与文件页共享收益的独立 Rust 项目：用 QEMU、ublk、ext4、
-overlayfs、virtio-pmem 和 daxfs 提供兼容 E2B SDK 2.46.0 的沙箱创建、命令执行和销毁接口，命令行
-工具名为 `asdax`。当前目标：验证多个沙箱从同一个模板恢复时，通过共享宿主机 page cache
-（virtio-pmem FS-DAX 或 daxfs）减少各 guest 重复保存 rootfs、可执行文件和动态库页面的内存开销。
+`agentsandbox-dax` 是验证沙箱内存与文件页共享收益的独立 Rust 项目：用 QEMU 或 Firecracker
+（`--vmm` 选择）、ublk、ext4、overlayfs、virtio-pmem 和 daxfs 提供兼容 E2B SDK 2.46.0 的沙箱创建、
+命令执行和销毁接口，命令行工具名为 `asdax`。当前目标：验证多个沙箱从同一个模板恢复时，通过共享
+宿主机 page cache（virtio-pmem FS-DAX 或 daxfs）减少各 guest 重复保存 rootfs、可执行文件和动态库
+页面的内存开销。
 
 深入文档（`docs/`）：各模式内存模型与约束 [docs/modes.md](docs/modes.md)；daxfs 设计与内核机制
 [docs/design/daxfs-mode.md](docs/design/daxfs-mode.md)；内核/QEMU 补丁及补丁工作流
@@ -45,7 +46,10 @@ page cache（各 QEMU `MAP_PRIVATE` 映射同一 buffered loop）。权限模型
   continuous 生命周期，尚未实现 pause/resume。
 - guest 架构默认跟随宿主（`ASDAX_GUEST_ARCH` 可覆盖）：x86_64 宿主只支持 `--accel kvm`，aarch64
   宿主（或 x86_64 上强制 aarch64 交叉构建）TCG 做功能验证、性能测试需要 KVM。模板必须按实际
-  加速器与架构重建，`x86_64 + TCG` 在模板构建时直接报错。
+  VMM、加速器与架构重建，`x86_64 + TCG` 在模板构建时直接报错。
+- `--vmm firecracker`（仅 KVM）使用 Firecracker 原生快照与 vsock：每台沙箱分配独立 `/30` TAP
+  （`10.211.0.0/16`）并由宿主进程内转发器提供 `127.0.0.1:<port>` 入口，无需 slirp；详见
+  [docs/modes.md](docs/modes.md#firecracker-后端---vmm-firecracker)。
 - envd 用 `-isnotfc` 启动，不用 Firecracker MMDS；OSWorld 等大型桌面镜像需先验证 init、桌面与
   输入环境，BusyBox 小镜像不能证明兼容性。
 
@@ -67,10 +71,11 @@ make check-workspace   # 另有 test-workspace / fmt-check
 ```
 
 主要产物（名字跟随 guest 架构；`build/kernel/Image` 是当前架构的内核）：`target/release/asdax`、
-`build/bin/asdax-ublk-daemon`、`build/bin/qemu-system-x86_64|aarch64`、
-`build/bin/envd-amd64|arm64`、`build/bin/agent-amd64|arm64`（guest agent，静态链接，打包进
-initramfs）、`build/kernel/Image`、`build/initramfs.cpio.gz`、`build/bin/mkdaxfs`（`make daxfs`，
-patched 上游 daxfs 工具树，与宿主内核版本无关）。
+`build/bin/asdax-ublk-daemon`、`build/bin/qemu-system-x86_64|aarch64`（`make qemu`）、
+`build/bin/firecracker`（`make firecracker`，默认上游 v1.19.0 静态 musl 构建，补丁在
+`patches/firecracker/`）、`build/bin/envd-amd64|arm64`、`build/bin/agent-amd64|arm64`
+（guest agent，静态链接，打包进 initramfs）、`build/kernel/Image`、`build/initramfs.cpio.gz`、
+`build/bin/mkdaxfs`（`make daxfs`，patched 上游 daxfs 工具树，与宿主内核版本无关）。
 
 内核源码树 `build/linux-7.3.8` 由 tarball 叠加 `patches/kernel/` 构成；daxfs 文件系统本身是仓库内
 真实源码 `kernel/daxfs/`：改 daxfs 直接改这里再 `make kernel`，不要改源码树里的 `fs/daxfs/` 副本
@@ -92,8 +97,10 @@ target/release/asdax template build \
   --memory 1G --smp 2 --disk 2G
 ```
 
-以上默认使用 TCG（aarch64）。x86_64 宿主上 guest 即 x86_64，`--accel kvm` 是必需项；asdax 自动
-处理 pc 机型的 `-nodefaults`、PCI 槽位上移与串口 `ttyS0`/`ttyS1`。不要复用 TCG 或其他架构的快照。
+以上默认使用 QEMU + TCG（aarch64）。x86_64 宿主上 guest 即 x86_64，`--accel kvm` 是必需项；asdax
+自动处理 pc 机型的 `-nodefaults`、PCI 槽位上移与串口 `ttyS0`/`ttyS1`。要改用 Firecracker microVM，
+加 `--vmm firecracker --accel kvm` 即可（如 `--vmm firecracker --accel kvm --mode pmem --lower erofs
+--upper-pmem`，三种模式均支持）。不要复用其他 VMM、TCG 或其他架构的快照。
 从镜像构建时把 `--rootfs build/testroot` 换成例如 `--image alpine:3.20`：`regctl` 直接拉取并逐层
 应用（含 OCI whiteout），按 `--lower` 做成只读 lower，镜像按 digest 缓存在 `build/state/cache/`。
 不再需要的模板用 `asdax template delete <name>` 删除。
@@ -133,9 +140,10 @@ python3 dev/sdk-smoke.py test-pmem-up`（带 `ASDAX_API_URL`）。
 
 模板与沙箱状态都在 `build/state/` 下：`templates/<name>/{meta.json, memory.raw, snapshot.vmstate,
 rootfs.ext4}`；`sandboxes/<id>/{rootfs-cow.raw（ublk 稀疏私有 COW）, upper.ext4（pmem 非
---upper-pmem 的可写 upper）, qemu.log, console.log, runtime -> /tmp/asdax/<uuid>}`。`qmp.sock`/
-`gate.sock` 在 `runtime` 指向的短路径（checkout 超过 `SUN_LEN` 限制也能启动），运行目录随 VM 销毁
-自动删除；各路径可用 `ASDAX_*` 环境变量或全局参数覆盖（`asdax --help`）。
+--upper-pmem 的可写 upper）, qemu.log 或 firecracker.log + firecracker.pid + tap, console.log,
+runtime -> /tmp/asdax/<uuid>}`。`qmp.sock`/`gate.sock`（QEMU）或 `fc.sock`/`vsock.sock`
+（Firecracker）在 `runtime` 指向的短路径（checkout 超过 `SUN_LEN` 限制也能启动），运行目录随 VM
+销毁自动删除；各路径可用 `ASDAX_*` 环境变量或全局参数覆盖（`asdax --help`）。
 
 ## 测试与基准
 
@@ -143,8 +151,10 @@ rootfs.ext4}`；`sandboxes/<id>/{rootfs-cow.raw（ublk 稀疏私有 COW）, uppe
   `python3 -m lab test [--all]`；单套 `python3 -m lab test <name> -- --keep`（失败保留现场），判定
   只看退出码，`--list` 自描述。lab（Python 包，仅标准库）不经模板和快照直接起 guest、经 guest
   agent 执行命令与取文件，是冒烟与基准的统一 harness：`python3 -m lab up|exec|get|put|console|ls|down`。
+- **Firecracker 回归**：`python3 -m lab test product-firecracker`（产品路径，三种模式快照恢复与
+  共享）；`LAB_VMM=firecracker python3 -m lab test` 让 lab 快集改用 Firecracker。
 - **daxfs 性能基准**：`make bench-daxfs`（`BENCH_LABEL`/`BENCH_MODE`/`BENCH_PERF=1`，结果落
-  `build/bench/`）；**模板重建**：`make rebuild-templates`——内核/QEMU 变更后按各模板 meta.json
+  `build/bench/`）；**模板重建**：`make rebuild-templates`——内核/VMM 变更后按各模板 meta.json
   记录的原 argv 重放，`--check` 只报新鲜度；**A/B 基线内核**：`scripts/kernel-ab.sh <补丁号|daxfs:<ref>>`。
 - 各套件断言、lab 测试写法与全套手册见 [docs/verification-playbook.md](docs/verification-playbook.md)；
   手工工具：`dev/sdk-smoke.py`、`dev/pmem-shared-smoke.sh`（双沙箱 pmem 共享证明）。

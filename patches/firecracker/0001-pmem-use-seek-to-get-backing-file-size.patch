@@ -1,0 +1,50 @@
+From f0299c7c576c53476e111ac32336750f885f98b6 Mon Sep 17 00:00:00 2001
+From: asdax-build <asdax@build.local>
+Date: Mon, 21 Dec 2026 20:01:12 +0800
+Subject: [PATCH] pmem: use lseek(SEEK_END) to get backing file size
+
+fstat reports st_size == 0 for block devices, so PmemMmap::new rejected
+ublk and loop devices with BackingFileZeroSize.  Use lseek(SEEK_END),
+matching DiskProperties::file_size and memory_regions_from_ranges_file_backed.
+
+Adaptation for Firecracker v1.19.0 in agentsandbox-dax: allows shared
+read-only and per-sandbox COW ublk devices as virtio-pmem backends
+(daxfs --backing-pmem).
+---
+ src/vmm/src/devices/virtio/pmem/device.rs | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/vmm/src/devices/virtio/pmem/device.rs b/src/vmm/src/devices/virtio/pmem/device.rs
+index 0b4803e..086c2ea 100644
+--- a/src/vmm/src/devices/virtio/pmem/device.rs
++++ b/src/vmm/src/devices/virtio/pmem/device.rs
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ use std::fs::OpenOptions;
++use std::io::{Seek, SeekFrom};
+ use std::ops::Deref;
+ use std::os::fd::AsRawFd;
+ use std::sync::Arc;
+@@ -181,12 +182,16 @@ impl PmemMmap {
+     const ALIGNMENT: u64 = Pmem::ALIGNMENT;
+ 
+     pub fn new(path: &str, read_only: bool) -> Result<Self, PmemError> {
+-        let file = OpenOptions::new()
++        let mut file = OpenOptions::new()
+             .read(true)
+             .write(!read_only)
+             .open(path)
+             .map_err(PmemError::BackingFile)?;
+-        let file_len = file.metadata().unwrap().len();
++        // Use `lseek(SEEK_END)` rather than `fstat`: a block device (e.g. a
++        // ublk or loop device) reports `st_size == 0`, whereas
++        // `lseek(SEEK_END)` returns its actual capacity.  Regular files
++        // behave identically under both.
++        let file_len = file.seek(SeekFrom::End(0)).map_err(PmemError::BackingFile)?;
+         if file_len == 0 {
+             return Err(PmemError::BackingFileZeroSize);
+         }
+-- 
+2.56.1
+

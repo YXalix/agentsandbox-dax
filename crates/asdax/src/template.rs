@@ -24,9 +24,9 @@ use tracing::{error, info, warn};
 use crate::config::{Config, parse_size, validate_name};
 use crate::oci;
 use crate::overlay;
-use crate::qemu::{Accel, GuestArch, Mode, Root, Vm, VmOptions, diagnose};
 use crate::ublk;
 use crate::util;
+use crate::vmm::{Accel, GuestArch, Mode, Root, Vm, VmOptions, Vmm, diagnose};
 
 pub const SNAPSHOT: &str = "snapshot.vmstate";
 pub const MEMORY: &str = "memory.raw";
@@ -57,6 +57,9 @@ pub struct BuildRecord {
 pub struct TemplateMeta {
     pub name: String,
     pub mode: Mode,
+    /// VMM that took the snapshot; `qemu` for templates predating the field.
+    #[serde(default)]
+    pub vmm: Vmm,
     pub memory_mib: u32,
     pub smp: u32,
     pub accel: Accel,
@@ -224,6 +227,10 @@ pub struct BuildArgs {
     #[arg(long, value_enum, default_value_t = Mode::Pmem)]
     pub mode: Mode,
 
+    /// Virtual machine monitor to boot and snapshot the template with
+    #[arg(long, value_enum, default_value_t = Vmm::Qemu)]
+    pub vmm: Vmm,
+
     /// Guest memory, a whole number of MiB
     #[arg(long, default_value = "1G", value_parser = parse_size)]
     pub memory: u64,
@@ -304,6 +311,13 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     if args.accel == Accel::Kvm {
         anyhow::ensure!(Path::new("/dev/kvm").exists(), "--accel kvm needs /dev/kvm");
     }
+    // Firecracker is a KVM-only VMM on both architectures.
+    if args.vmm == Vmm::Firecracker {
+        anyhow::ensure!(
+            args.accel == Accel::Kvm,
+            "firecracker needs --accel kvm (no TCG backend)"
+        );
+    }
     // x86_64 guests are KVM-only: the x86 kernel/QEMU pair is built for KVM
     // hardware, and TCG would only make sense for the aarch64 cross builds.
     anyhow::ensure!(
@@ -338,6 +352,8 @@ fn build_record(args: &BuildArgs) -> BuildRecord {
         args.name.clone(),
         "--mode".to_string(),
         args.mode.name().to_string(),
+        "--vmm".to_string(),
+        args.vmm.name().to_string(),
         "--memory".to_string(),
         size_arg(args.memory),
         "--smp".to_string(),
@@ -390,6 +406,7 @@ fn template_meta(
     Ok(TemplateMeta {
         name: args.name.clone(),
         mode: args.mode,
+        vmm: args.vmm,
         memory_mib: u32::try_from(args.memory >> 20)?,
         smp: args.smp,
         accel: args.accel,
@@ -654,13 +671,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         )
         .await?;
         let captured = async {
-            util::wait_console(
-                &scratch.join("console.log"),
-                GATE_READY,
-                &mut vm.qemu,
-                Duration::from_secs(600),
-            )
-            .await?;
+            vm.wait_ready(GATE_READY, Duration::from_secs(600)).await?;
             vm.snapshot(&snapshot).await
         }
         .await;
@@ -836,9 +847,10 @@ pub fn list(cfg: &Config) -> Result<()> {
             }
         };
         println!(
-            "{:<24} {:<6} mem {:>5} MiB  smp {}  {:<3}  snapshot {:>6} MiB",
+            "{:<24} {:<6} {:<11} mem {:>5} MiB  smp {}  {:<3}  snapshot {:>6} MiB",
             name,
             meta.mode.name(),
+            meta.vmm.name(),
             meta.memory_mib,
             meta.smp,
             meta.accel.name(),
@@ -890,7 +902,9 @@ async fn remove(cfg: &Config, name: &str) -> Result<()> {
         }
     };
     let runtime_devices = match meta.as_ref() {
-        Some(meta) if meta.mode == Mode::Ublk || meta.backing_pmem => {
+        Some(meta)
+            if meta.vmm == Vmm::Firecracker || meta.mode == Mode::Ublk || meta.backing_pmem =>
+        {
             runtime_device_ids(cfg, &dir, meta).await?
         }
         _ => Vec::new(),
@@ -960,10 +974,10 @@ fn users_with_devices(
         .chain(runtime_devices.iter().copied())
         .map(ublk::device_path)
         .collect();
-    // A pmem sandbox's QEMU names the shared image as the mem-path of its
-    // pmem backend. Ublk sandboxes are found through the pool's device paths;
+    // A pmem sandbox names the shared image as the mem-path of its pmem
+    // backend. Ublk sandboxes are found through the pool's device paths;
     // daxfs sandboxes only see their region copy.  A daxfs template with
-    // --backing-pmem has its backing image mapped by every sandbox QEMU.
+    // --backing-pmem has its backing image mapped by every sandbox VMM.
     if meta.mode == Mode::Pmem {
         devices.push(meta.backing.clone());
     }
@@ -972,6 +986,9 @@ fn users_with_devices(
     {
         devices.push(daxfs_backing.clone());
     }
+    // Firecracker receives device paths over its API socket rather than on
+    // its command line, so it is matched by its open files and mappings.
+    let memory = dir.join(MEMORY);
     let mut users = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = entry
@@ -981,14 +998,47 @@ fn users_with_devices(
         else {
             continue;
         };
-        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline"))
-            && uses(&cmdline, &entry.path(), &dir, &devices)
-        {
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let used = uses(&cmdline, &entry.path(), &dir, &devices)
+            || (meta.vmm == Vmm::Firecracker
+                && opens_files(&entry.path(), &dir, &memory, &devices));
+        if used {
             users.push((pid, program(&cmdline)));
         }
     }
     users.sort_unstable();
     users
+}
+
+/// Whether a process holds an open descriptor or mapping of the template's
+/// memory, backing images, or runtime ublk devices.
+fn opens_files(proc: &Path, dir: &Path, memory: &Path, devices: &[PathBuf]) -> bool {
+    let matches = |path: &Path| {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        path.starts_with(dir) || path == memory || devices.iter().any(|device| path == *device)
+    };
+    for entry in std::fs::read_dir(proc.join("fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(target) = std::fs::read_link(entry.path())
+            && matches(&target)
+        {
+            return true;
+        }
+    }
+    if let Ok(maps) = std::fs::read_to_string(proc.join("maps")) {
+        for line in maps.lines() {
+            if let Some(path) = line.split_whitespace().nth(5)
+                && !path.starts_with('[')
+                && matches(Path::new(path.strip_suffix(" (deleted)").unwrap_or(path)))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// How a process calls itself: the last component of its first argument.
@@ -1091,10 +1141,11 @@ mod tests {
             customize: None,
             lower: LowerFs::Ext4,
             mode: Mode::Daxfs,
+            vmm: Vmm::Qemu,
             memory: 4 << 30,
             smp: 2,
             // x86_64 guests are KVM-only, so the accel must follow the host.
-            accel: if crate::qemu::GuestArch::current() == crate::qemu::GuestArch::X86_64 {
+            accel: if GuestArch::current() == GuestArch::X86_64 {
                 Accel::Kvm
             } else {
                 Accel::Tcg
@@ -1113,7 +1164,7 @@ mod tests {
     /// aarch64 cross-TCG flow.
     #[test]
     fn x86_64_guests_reject_tcg() {
-        if crate::qemu::GuestArch::current() != crate::qemu::GuestArch::X86_64 {
+        if GuestArch::current() != GuestArch::X86_64 {
             return;
         }
         let args = BuildArgs {
@@ -1123,6 +1174,7 @@ mod tests {
             customize: None,
             lower: LowerFs::Ext4,
             mode: Mode::Ublk,
+            vmm: Vmm::Qemu,
             memory: 1 << 30,
             smp: 2,
             accel: Accel::Tcg,
@@ -1147,6 +1199,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(meta.lower_fs, LowerFs::Ext4);
+        assert_eq!(meta.vmm, Vmm::Qemu);
+    }
+
+    /// Firecracker has no TCG backend on either architecture.
+    #[test]
+    fn firecracker_rejects_tcg() {
+        let args = BuildArgs {
+            name: "fc-no-tcg".into(),
+            image: None,
+            rootfs: Some("/tmp/rootfs".into()),
+            customize: None,
+            lower: LowerFs::Erofs,
+            mode: Mode::Pmem,
+            vmm: Vmm::Firecracker,
+            memory: 1 << 30,
+            smp: 2,
+            accel: Accel::Tcg,
+            env: Vec::new(),
+            disk: 8 << 30,
+            upper_pmem: false,
+            backing_pmem: false,
+            overlay_pool: 64 << 20,
+            force: false,
+        };
+        let err = validate_build(&args).unwrap_err();
+        assert!(err.to_string().contains("firecracker needs --accel kvm"));
+    }
+
+    /// A Firecracker process names its devices through the API socket, so
+    /// template users are found through open file descriptors instead.
+    #[test]
+    fn finds_firecracker_users_by_open_descriptors() {
+        let root = temp_root("fc-users").canonicalize().unwrap();
+        let dir = root.join("base");
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("rootfs.erofs");
+        std::fs::write(&image, b"erofs").unwrap();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exec 9<\"$1\"; read never", "sh"])
+            .arg(&image)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let proc = PathBuf::from(format!("/proc/{}", child.id()));
+        let mut users = false;
+        for _ in 0..100 {
+            if opens_files(&proc, &dir, &dir.join(MEMORY), &[]) {
+                users = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(users);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A template with an unreadable meta or no snapshot is skipped with a
@@ -1198,6 +1306,7 @@ mod tests {
         TemplateMeta {
             name: "base".into(),
             mode: Mode::Pmem,
+            vmm: Vmm::Qemu,
             memory_mib: 1024,
             smp: 2,
             accel: Accel::Tcg,

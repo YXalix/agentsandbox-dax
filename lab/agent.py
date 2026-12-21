@@ -88,6 +88,27 @@ class Agent:
         return cls(sock)
 
     @classmethod
+    def fc_vsock(cls, uds_path: str, port: int = PORT, timeout: float = 5.0) -> "Agent":
+        """Connect to the agent through Firecracker's host-side vsock UDS."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(uds_path)
+            sock.sendall(f"CONNECT {port}\n".encode())
+            reply = bytearray()
+            while not reply.endswith(b"\n"):
+                chunk = sock.recv(1)
+                if not chunk or len(reply) >= 64:
+                    raise AgentError("firecracker vsock muxer closed during CONNECT")
+                reply += chunk
+            if not reply.startswith(b"OK "):
+                raise AgentError(f"firecracker vsock muxer refused CONNECT {port}: {bytes(reply)!r}")
+        except (OSError, AgentError):
+            sock.close()
+            raise
+        return cls(sock)
+
+    @classmethod
     def serial(cls, path: str, timeout: float = 5.0) -> "Agent":
         """Connect to the agent through a virtio-serial chardev socket."""
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -117,8 +138,13 @@ class Agent:
         last: Optional[BaseException] = None
         while True:
             try:
-                agent = cls.vsock(target) if transport == "vsock" else cls.serial(target)
-            except OSError as error:
+                if transport == "vsock":
+                    # An int target is a host AF_VSOCK cid (QEMU vhost-vsock);
+                    # a str target is Firecracker's vsock Unix socket path.
+                    agent = cls.vsock(target) if isinstance(target, int) else cls.fc_vsock(target)
+                else:
+                    agent = cls.serial(target)
+            except (OSError, AgentError) as error:
                 last = error
                 agent = None
             if agent is not None:

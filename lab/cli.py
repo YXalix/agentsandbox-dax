@@ -61,6 +61,7 @@ def up(args: argparse.Namespace) -> int:
         init=args.init,
         transport=args.transport,
         boot_timeout=args.boot_timeout,
+        vmm=args.vmm,
     )
     started = time.monotonic()
     try:
@@ -206,6 +207,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="vsock",
         choices=("vsock", "serial"),
         help="how the host reaches the guest agent (default: %(default)s)",
+    )
+    p.add_argument(
+        "--vmm",
+        default=None,
+        choices=("qemu", "firecracker"),
+        help="VMM to boot the guest with (default: LAB_VMM or qemu)",
     )
     p.add_argument("--boot-timeout", type=float, default=120.0, help="seconds to wait for boot")
     p.set_defaults(run=up)

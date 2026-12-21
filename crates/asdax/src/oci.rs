@@ -615,9 +615,9 @@ fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
 /// OCI platform architecture of the guest: the image runs inside the VM, so
 /// it must match the guest arch, not the host (ASDAX_GUEST_ARCH overrides).
 fn host_arch() -> Result<&'static str> {
-    match crate::qemu::GuestArch::current() {
-        crate::qemu::GuestArch::Aarch64 => Ok("arm64"),
-        crate::qemu::GuestArch::X86_64 => Ok("amd64"),
+    match crate::vmm::GuestArch::current() {
+        crate::vmm::GuestArch::Aarch64 => Ok("arm64"),
+        crate::vmm::GuestArch::X86_64 => Ok("amd64"),
     }
 }
 

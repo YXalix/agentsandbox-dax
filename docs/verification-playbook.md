@@ -11,6 +11,7 @@ AGENTS.md 只保留入口指针，细节以本文为准。
 - root 套件由 runner 自动 `sudo -n -E` 重入，并把 `target/debug`、`build/lab`、`build/selftest` 属主改回调用者。
 - 单套：`python3 -m lab test <name> [-- --keep]`（失败时保留 guest 供 `python3 -m lab console|exec <name>` 查看），或直接 `python3 -m lab.tests.<module> [参数]`。
 - `--list` 自描述；注册表在 `lab/tests/__init__.py`（新增套件 = 新模块 + 一行 `Suite`）。
+- **Firecracker 后端**：`LAB_VMM=firecracker python3 -m lab test` 让全部 fast 套件改用 Firecracker（KVM + 静态 musl 二进制，经宿主 vsock UDS 连 agent，无需 `/dev/vhost-vsock`）；手工起 guest 用 `python3 -m lab up --vmm firecracker`。
 - guest 侧 C 小工具在 `guest/helpers/*.c`（`lab.tools.helper(name)` 按 guest arch 静态编译到 `build/lab/helpers/<arch>/`）。
 
 ### lab 测试写法
@@ -34,9 +35,10 @@ with guest(name, memory=..., pmem=[(path, ro)], disks=[...], files={...}) as vm:
 - **两 guest 共享只读 lower**（`daxfs_share.py [erofs|daxfs]`）：两台 VM 映射同一 virtio-pmem 文件各读 80 MiB + mmap 48 MiB；断言 host 单份驻留、`sharing()` 成立、guest `Cached` 不涨、md5 与 host 一致。EROFS FS-DAX 会物化 vmemmap、DAXFS 不会——这项成本只打印不断言。
 - **daxfs 双 pmem**（`daxfs_backing_pmem.py`）：pmem0=region、pmem1=backing.img，`backing_phys=` 直读——读 80 MiB + mmap + 从镜像执行程序后 `Cached`/`Buffers`/`nr_file_pages` 增量为 0、MemFree 掉幅 <4 MiB；并回归烤前 md5 对拍、`MAP_PRIVATE` COW 隔离、非对齐部分页写的 COW 播种、base 目录 `/etc` 上叠挂 tmpfs、`utimensat`（setattr 自死锁回归）。另起第二台 guest 共享同一可写 region，验证本地与跨 guest copy-up 都会让已缓存 base-PFN 的 mmap 读到新内容。
 - **daxfs split 作 guest 根**（`daxfs_split_rootfs.py`，root）：pmem0=region + `/dev/vda`（`lab.ublk` 起私有 daemon，建只读 O_DIRECT loop over backing.img），命令全部以镜像为 root；验证 base 读（marker/seed/busybox）、daxfs 根上挂 proc 与 tmpfs、write()/mmap 写/删除/嵌套目录（guest 报告的 md5 vs `agent.get` 拉回后 host 算的 md5）、全树 md5 列表。
-- **产品路径**（root，`crates/asdax/tests/{cow_isolation_smoke,agent_smoke}.rs`，`#[ignore]`，runner 以 `cargo test … --ignored` 跑；共用脚手架 `crates/asdax/tests/common/`：私有 state/runtime、`Env` 的 `Drop` 兜底防 panic 泄漏 root 进程）：
-  - cow：COW 隔离、直接写 `/dev/pmem0` 投毒不污染模板与邻沙箱、teardown 零 STOP_DEV 超时。
-  - agent：模板带 vsock 设备、恢复 VM 的 cid=端口、中继+404、exec/push/pull、超时、双沙箱互不串线。
+- **产品路径**（root，`crates/asdax/tests/{cow_isolation_smoke,agent_smoke,firecracker_smoke}.rs`，`#[ignore]`，runner 以 `cargo test … --ignored` 跑；共用脚手架 `crates/asdax/tests/common/`：私有 state/runtime、`Env` 的 `Drop` 兜底防 panic 泄漏 root 进程）：
+  - cow（`product-cow-isolation`）：COW 隔离、直接写 `/dev/pmem0` 投毒不污染模板与邻沙箱、teardown 零 STOP_DEV 超时。
+  - agent（`product-agent`）：模板带 vsock 设备、恢复 VM 的 cid=端口、中继+404、exec/push/pull、超时、双沙箱互不串线。
+  - firecracker（`product-firecracker`）：`--vmm firecracker` 在 `ublk` / `pmem --upper-pmem` / `daxfs --backing-pmem` 三种模式下建模板、双沙箱恢复快照；断言 guest `eth0` 只有本沙箱 `/30`（与宿主 TAP 一致，不残留模板 VM 的 `ip=`）、vsock UDS 中继 PING/exec/push/pull、写隔离、`pmem` 双沙箱共享同一 `rootfs.erofs` inode 与同一 `MAP_PRIVATE` 内存 loop、`template delete` 在使用中拒绝、销毁后 TAP 无残留；缺 `build/bin/firecracker` 或非 root/无 KVM 时退出 97 SKIP。
 
 ## daxfs 性能基准
 

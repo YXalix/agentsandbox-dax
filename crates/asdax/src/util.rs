@@ -85,7 +85,7 @@ pub async fn wait_console(
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            anyhow::bail!("qemu exited with {status} before '{needle}'");
+            anyhow::bail!("VMM exited with {status} before '{needle}'");
         }
         anyhow::ensure!(
             Instant::now() < deadline,

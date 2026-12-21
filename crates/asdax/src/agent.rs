@@ -25,6 +25,7 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 
 use crate::sandbox::{App, NotFound};
+use crate::vmm::AgentTransport;
 
 /// Port the agent listens on inside the guest.
 pub const PORT: u16 = 1024;
@@ -241,7 +242,14 @@ fn connect_vsock(cid: u32, port: u16) -> io::Result<OwnedFd> {
 }
 
 /// The agent's end of a VM's vsock.
-pub async fn connect(cid: u16) -> Result<UnixStream> {
+pub async fn connect(transport: &AgentTransport) -> Result<UnixStream> {
+    match transport {
+        AgentTransport::VsockCid(cid) => connect_cid(*cid).await,
+        AgentTransport::UnixSocket(uds) => crate::firecracker::connect_vsock_port(uds, PORT).await,
+    }
+}
+
+async fn connect_cid(cid: u16) -> Result<UnixStream> {
     let stream = timeout(
         CONNECT_LIMIT,
         tokio::task::spawn_blocking(move || connect_vsock(u32::from(cid), PORT)),
@@ -264,15 +272,20 @@ pub async fn connect(cid: u16) -> Result<UnixStream> {
 /// request is written whole before the answer is read: the agent only starts
 /// working once it has all of it, so the two never block each other.
 pub async fn relay(app: &App, id: &str, request: Body) -> Result<Body> {
-    let port = app
-        .port(id)
+    let transport = app
+        .agent_transport(id)
         .await
         .ok_or_else(|| NotFound(format!("sandbox {id} not found")))?;
-    let mut agent = connect(port).await?;
+    let mut agent = connect(&transport).await?;
     let mut request = body_reader(request.into_data_stream());
     tokio::io::copy(&mut request, &mut agent).await?;
-    agent.shutdown().await?;
-    Ok(Body::from_stream(bytes_of(agent)))
+    // Every request announces its byte length in the header, so the agent
+    // never waits for EOF.  On Firecracker, shutting down the host UDS write
+    // side would close the receive direction too, so only half-close AF_VSOCK.
+    if matches!(transport, AgentTransport::VsockCid(_)) {
+        agent.shutdown().await?;
+    }
+    Ok(Body::from_stream(answer_of(agent)))
 }
 
 /// An HTTP body read as a byte stream, the way the agent's answers come back.
@@ -318,16 +331,93 @@ impl AsyncRead for BodyReader {
     }
 }
 
-fn bytes_of(agent: UnixStream) -> impl futures::Stream<Item = io::Result<Bytes>> + Send + 'static {
-    futures::stream::try_unfold(agent, |mut agent| async move {
-        let mut chunk = vec![0u8; 64 << 10];
-        let read = agent.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(None);
+/// Tracks frame boundaries in an agent answer so the relay can finish the
+/// HTTP body at the terminal frame (`RC`, `END`, `OK`, `PONG`, `BYE`, `ERR`).
+/// Firecracker's vsock UDS has no half-close: the guest agent would otherwise
+/// wait for another request forever instead of closing the stream.
+#[derive(Default)]
+struct AnswerFraming {
+    head: Vec<u8>,
+    payload_left: usize,
+    done_after_payload: bool,
+    done: bool,
+}
+
+impl AnswerFraming {
+    /// Number of bytes of `buf` that belong to this answer.
+    fn take(&mut self, buf: &[u8]) -> usize {
+        if self.done {
+            return 0;
         }
-        chunk.truncate(read);
-        Ok(Some((Bytes::from(chunk), agent)))
-    })
+        let mut used = 0;
+        while used < buf.len() {
+            if self.payload_left > 0 {
+                let take = self.payload_left.min(buf.len() - used);
+                self.payload_left -= take;
+                used += take;
+                if self.payload_left == 0 && self.done_after_payload {
+                    self.done = true;
+                    break;
+                }
+                continue;
+            }
+            let byte = buf[used];
+            used += 1;
+            if byte != b'\n' {
+                if self.head.len() >= LINE_MAX {
+                    self.done = true;
+                    break;
+                }
+                self.head.push(byte);
+                continue;
+            }
+            let (op, len) = {
+                let line = String::from_utf8_lossy(&self.head);
+                let mut words = line.split_whitespace();
+                let op = words.next().unwrap_or("").to_string();
+                let len = words
+                    .next()
+                    .and_then(|word| word.parse::<usize>().ok())
+                    .unwrap_or(0);
+                (op, len)
+            };
+            self.head.clear();
+            match op.as_str() {
+                "FILE" => {}
+                "O" | "E" | "CHUNK" => self.payload_left = len,
+                "ERR" => {
+                    self.payload_left = len;
+                    self.done_after_payload = true;
+                    self.done = len == 0;
+                }
+                _ => {
+                    self.done = true;
+                    break;
+                }
+            }
+        }
+        used
+    }
+}
+
+fn answer_of(agent: UnixStream) -> impl futures::Stream<Item = io::Result<Bytes>> + Send + 'static {
+    futures::stream::try_unfold(
+        (agent, AnswerFraming::default()),
+        |(mut agent, mut framing)| async move {
+            if framing.done {
+                return Ok(None);
+            }
+            let mut chunk = vec![0u8; 64 << 10];
+            let read = agent.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok(None);
+            }
+            chunk.truncate(read);
+            let used = framing.take(&chunk);
+            chunk.truncate(used);
+            Ok(Some((Bytes::from(chunk), (agent, framing))))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -395,6 +485,36 @@ mod tests {
             42
         );
         assert_eq!((out, err), (b"o\n".to_vec(), b"e\n".to_vec()));
+    }
+
+    #[test]
+    fn framing_stops_at_the_terminal_frame_across_chunks() {
+        let mut framing = AnswerFraming::default();
+        let wire = b"O 3\noutE 1\neRC 7\nEXTRA";
+        let mut fed = 0;
+        let mut out = Vec::new();
+        for &byte in wire {
+            let used = framing.take(&[byte]);
+            if used == 1 {
+                out.push(byte);
+                fed += 1;
+            } else {
+                assert!(framing.done);
+                break;
+            }
+        }
+        assert!(framing.done);
+        assert_eq!(fed, wire.len() - b"EXTRA".len());
+        assert_eq!(out, b"O 3\noutE 1\neRC 7\n");
+
+        let mut framing = AnswerFraming::default();
+        let err = b"ERR 10\nno /bin/shNEXT";
+        assert_eq!(framing.take(err), err.len() - 4);
+        assert!(framing.done);
+
+        let mut framing = AnswerFraming::default();
+        assert_eq!(framing.take(b"FILE\nCHUNK 4\nwxyzCHUNK 1\n=END\n"), 30);
+        assert!(framing.done);
     }
 
     #[test]

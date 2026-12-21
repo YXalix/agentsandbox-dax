@@ -35,4 +35,5 @@ SUITES = (
     Suite("daxfs-split-rootfs", "root", "split DAXFS as the guest root: metadata in pmem, data on ublk", needs=(("build/bin/asdax-ublk-daemon", "make ublk-daemon"),)),
     Suite("product-cow-isolation", "root", "the service: COW isolation, poison containment, teardown", needs=(("build/bin/asdax-ublk-daemon", "make ublk-daemon"),), rust="cow_isolation_smoke"),
     Suite("product-agent", "root", "the guest agent over vsock: exec/pull/push on a restored sandbox", needs=(("build/bin/asdax-ublk-daemon", "make ublk-daemon"),), rust="agent_smoke"),
+    Suite("product-firecracker", "root", "Firecracker microVM: snapshot restore, TAP ip switch, sharing, agent relay", needs=(("build/bin/asdax-ublk-daemon", "make ublk-daemon"),), rust="firecracker_smoke"),
 )

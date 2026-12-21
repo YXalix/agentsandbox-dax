@@ -14,19 +14,21 @@ keep working with `lab exec`.  With SMOKE_KEEP set, a test that fails inside
 State lives under build/lab/<name>/ (console.log, qemu.log, vm.json).
 """
 
+import http.client
 import json
 import os
 import random
 import shutil
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
 from typing import Mapping, Optional, Sequence, Tuple
 
 from .agent import Agent, AgentError
-from .arch import ROOT, Arch, arch, default_accel
+from .arch import ROOT, Arch, arch, default_accel, default_vmm, firecracker_binary
 
 LAB_DIR = os.path.join(ROOT, "build", "lab")
 MIB = 1 << 20
@@ -91,6 +93,7 @@ class Vm:
         boot_timeout: float = 120.0,
         files: Mapping[str, str] = {},
         replace: bool = False,
+        vmm: Optional[str] = None,
     ):
         """`pmem` and `disks` take `(path, read_only)` pairs, in PCI order;
         `files` maps a guest path to a host file packed into the initramfs.
@@ -99,10 +102,15 @@ class Vm:
             raise VmError(f"invalid guest name {name!r}")
         if transport not in ("vsock", "serial"):
             raise VmError(f"unknown transport {transport!r} (vsock or serial)")
+        self.vmm = vmm or default_vmm()
+        if self.vmm not in ("qemu", "firecracker"):
+            raise VmError(f"unknown VMM {self.vmm!r} (qemu or firecracker)")
+        if self.vmm == "firecracker" and transport == "serial":
+            raise VmError("firecracker has no virtio-serial; use --transport vsock")
         self.name = name
         self.memory = memory
         self.smp = smp
-        self.accel = accel or default_accel()
+        self.accel = accel or ("kvm" if self.vmm == "firecracker" else default_accel())
         self.cpu = cpu or ("host" if self.accel == "kvm" else "max")
         self.kernel = kernel or os.path.join(ROOT, "build", "kernel", "Image")
         self.pmem = [tuple(d) for d in pmem]
@@ -118,6 +126,9 @@ class Vm:
         self.console = os.path.join(self.dir, "console.log")
         self.qemu_log = os.path.join(self.dir, "qemu.log")
         self.serial_socket = os.path.join(self.dir, "agent.sock")
+        self.fc_log = os.path.join(self.dir, "firecracker.log")
+        self.api_socket = os.path.join(self.dir, "fc.sock")
+        self.vsock_socket = os.path.join(self.dir, "vsock.sock")
         self.registry = os.path.join(self.dir, "vm.json")
         self.pid: Optional[int] = None
         self.cid: Optional[int] = None
@@ -131,7 +142,7 @@ class Vm:
 
     @staticmethod
     def orphans() -> dict:
-        """Running lab QEMUs by name, registry or not (argv says which guest)."""
+        """Running lab VMs by name, registry or not (argv says which guest)."""
         found = {}
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
@@ -141,12 +152,16 @@ class Vm:
                     argv = f.read().split(b"\0")
             except OSError:
                 continue
-            if not argv or not os.path.basename(argv[0].decode(errors="replace")).startswith("qemu-system"):
+            if not argv:
                 continue
+            exe = os.path.basename(argv[0].decode(errors="replace"))
             for arg in argv:
                 text = arg.decode(errors="replace")
-                if text.startswith(f"file:{LAB_DIR}/") and text.endswith("/console.log"):
+                if exe.startswith("qemu-system") and text.startswith(f"file:{LAB_DIR}/") and text.endswith("/console.log"):
                     found[os.path.basename(os.path.dirname(text[5:]))] = int(entry)
+                    break
+                if exe == "firecracker" and text.startswith(f"{LAB_DIR}/") and text.endswith("/fc.sock"):
+                    found[os.path.basename(os.path.dirname(text))] = int(entry)
                     break
         return found
 
@@ -180,8 +195,8 @@ class Vm:
             state = vm._read_state()
         except OSError as error:
             raise VmError(f"guest {name!r} is not up (python3 -m lab up --name {name})") from error
-        for field in ("memory", "smp", "accel", "cpu", "kernel", "append", "init", "transport"):
-            setattr(vm, field, state.get(field))
+        for field in ("memory", "smp", "accel", "cpu", "kernel", "append", "init", "transport", "vmm"):
+            setattr(vm, field, state.get(field, "qemu" if field == "vmm" else None))
         vm.pmem = [tuple(d) for d in state.get("pmem", ())]
         vm.disks = [tuple(d) for d in state.get("disks", ())]
         vm.pid = state["pid"]
@@ -221,11 +236,17 @@ class Vm:
                 pass
         if self.alive():
             raise VmError(f"guest {self.name!r} is already up")
-        for path in (self.kernel, os.path.join(ROOT, self.info.agent),
-                     os.path.join(ROOT, self.info.busybox)):
+        paths = [self.kernel, os.path.join(ROOT, self.info.agent), os.path.join(ROOT, self.info.busybox)]
+        if self.vmm == "firecracker":
+            paths.append(firecracker_binary())
+            if self.accel != "kvm":
+                raise VmError("firecracker guests only run under KVM")
+        else:
+            paths.append(os.path.join(ROOT, "build", "bin", self.info.qemu))
+        for path in paths:
             if not os.path.exists(path):
-                raise VmError(f"missing {path} (make kernel agent busybox)")
-        if self.transport == "vsock" and not os.access("/dev/vhost-vsock", os.W_OK):
+                raise VmError(f"missing {path} (make kernel agent busybox firecracker)")
+        if self.vmm == "qemu" and self.transport == "vsock" and not os.access("/dev/vhost-vsock", os.W_OK):
             raise VmError(
                 "/dev/vhost-vsock is not writable: load vhost_vsock, or pass --transport serial"
             )
@@ -235,33 +256,42 @@ class Vm:
         initrd = self._build_initramfs()
         limit = timeout or self.boot_timeout
         # A cid is host-wide; on the rare clash QEMU exits at once, so try again.
-        for attempt in range(4):
+        for attempt in range(1 if self.vmm == "firecracker" else 4):
             self.cid = random.randrange(1 << 16, 1 << 31)
             self._launch(initrd)
             try:
                 self._agent = Agent.connect(
                     self.transport,
-                    self.cid if self.transport == "vsock" else self.serial_socket,
+                    self._agent_target(),
                     timeout=limit,
                     exited=lambda: self._proc.poll() is not None,
                 )
                 break
             except AgentError as error:
-                if not re.search(r"cid", _tail(self.qemu_log), re.I) or attempt == 3:
+                log = _tail(self.qemu_log if self.vmm == "qemu" else self.fc_log)
+                if self.vmm == "qemu" and re.search(r"cid", log, re.I) and attempt < 3:
                     self.kill()
-                    raise VmError(
-                        f"guest {self.name!r} did not boot: {error}\n"
-                        f"--- console.log ---{_tail(self.console)}"
-                        f"--- qemu.log ---{_tail(self.qemu_log)}"
-                    ) from error
+                    continue
+                self.kill()
+                raise VmError(
+                    f"guest {self.name!r} did not boot: {error}\n"
+                    f"--- console.log ---{_tail(self.console)}"
+                    f"--- vmm.log ---{log}"
+                ) from error
         with open(self.registry, "w") as f:
             json.dump(self._state(), f, indent=1)
         return self
+
+    def _agent_target(self):
+        if self.transport != "vsock":
+            return self.serial_socket
+        return self.vsock_socket if self.vmm == "firecracker" else self.cid
 
     def _state(self) -> dict:
         return {
             "pid": self.pid,
             "cid": self.cid,
+            "vmm": self.vmm,
             "transport": self.transport,
             "memory": self.memory,
             "smp": self.smp,
@@ -276,6 +306,93 @@ class Vm:
         }
 
     def _launch(self, initrd: str) -> None:
+        if self.vmm == "firecracker":
+            self._launch_firecracker(initrd)
+        else:
+            self._launch_qemu(initrd)
+
+    def _fc_request(self, method: str, path: str, body: Optional[dict] = None) -> None:
+        class Uds(http.client.HTTPConnection):
+            def connect(inner):
+                inner.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                inner.sock.settimeout(10)
+                inner.sock.connect(self.api_socket)
+
+        conn = Uds("localhost")
+        payload = json.dumps(body) if body is not None else None
+        try:
+            conn.request(method, path, payload, {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+            if resp.status >= 300:
+                raise VmError(f"firecracker {method} {path}: {resp.status} {data.decode(errors='replace')}")
+        finally:
+            conn.close()
+
+    def _launch_firecracker(self, initrd: str) -> None:
+        info = self.info
+        for stale in (self.api_socket, self.vsock_socket):
+            if os.path.exists(stale):
+                os.remove(stale)
+        log = open(self.fc_log, "w")
+        try:
+            self._proc = subprocess.Popen(
+                [firecracker_binary(), "--api-sock", self.api_socket],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            log.close()
+        self.pid = self._proc.pid
+
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self._fc_request("GET", "/")
+                break
+            except (OSError, http.client.HTTPException, VmError):
+                if self._proc.poll() is not None:
+                    raise VmError(f"firecracker exited early:\n{_tail(self.fc_log)}")
+                if time.monotonic() > deadline:
+                    raise VmError("timed out waiting for the firecracker API socket")
+                time.sleep(0.02)
+
+        self._fc_request("PUT", "/serial", {"serial_out_path": self.console})
+        self._fc_request("PUT", "/machine-config", {
+            "vcpu_count": self.smp,
+            "mem_size_mib": _parse_size(self.memory) // MIB,
+            "smt": False,
+        })
+        self._fc_request("PUT", "/boot-source", {
+            "kernel_image_path": self.kernel,
+            "initrd_path": initrd,
+            "boot_args": f"console={info.console} panic=-1 reboot=k {self.append}".strip(),
+        })
+        for index, (path, read_only) in enumerate(self.pmem):
+            self._fc_request("PUT", f"/pmem/pmem{index}", {
+                "id": f"pmem{index}",
+                "path_on_host": path,
+                "root_device": False,
+                "read_only": read_only,
+            })
+        for index, (path, read_only) in enumerate(self.disks):
+            self._fc_request("PUT", f"/drives/disk{index}", {
+                "drive_id": f"disk{index}",
+                "path_on_host": path,
+                "is_root_device": False,
+                "is_read_only": read_only,
+            })
+        self._fc_request("PUT", "/vsock/vsock0", {
+            "guest_cid": self.cid,
+            "uds_path": self.vsock_socket,
+        })
+        self._fc_request("PUT", "/entropy", {})
+        self._fc_request("PUT", "/actions", {"action_type": "InstanceStart"})
+
+    def _launch_qemu(self, initrd: str) -> None:
         info = self.info
         slot = info.first_slot
         memory = self.memory
@@ -384,7 +501,7 @@ class Vm:
             try:
                 self._agent = Agent.connect(
                     self.transport,
-                    self.cid if self.transport == "vsock" else self.serial_socket,
+                    self._agent_target(),
                     timeout=3.0,
                 )
             except AgentError:
@@ -394,9 +511,20 @@ class Vm:
                 self._agent.poweroff()
             except (AgentError, OSError):
                 pass
+        if self.vmm == "firecracker":
+            # x86_64 Firecracker has no ACPI S5 poweroff; SIGTERM stops it cleanly.
+            grace = min(grace, 1.0)
         deadline = time.monotonic() + grace
         while self.alive() and time.monotonic() < deadline:
             time.sleep(0.1)
+        if self.alive() and self.vmm == "firecracker":
+            try:
+                os.kill(self.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 3.0
+            while self.alive() and time.monotonic() < deadline:
+                time.sleep(0.1)
         if self.alive():
             self.kill()
         self._forget()
@@ -440,7 +568,7 @@ class Vm:
                 raise VmError(f"guest {self.name!r} is not up")
             self._agent = Agent.connect(
                 self.transport,
-                self.cid if self.transport == "vsock" else self.serial_socket,
+                self._agent_target(),
                 timeout=5.0,
             )
         return self._agent

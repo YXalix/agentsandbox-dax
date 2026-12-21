@@ -8,7 +8,7 @@
 #
 #   scripts/rebuild-templates.sh [--check] [--all] [name...]
 #     --check   report snapshot freshness only (snapshot.vmstate vs the
-#               current kernel and QEMU mtimes); no rebuild
+#               current kernel and VMM binary mtimes); no rebuild
 #     --all     rebuild every template, not just stale ones
 #     names     rebuild only these templates
 #   Default: rebuild the stale ones.  Needs root (ublk daemon + mounts).
@@ -52,7 +52,10 @@ p = pathlib.Path(meta_path)
 meta = json.loads(p.read_text())
 name = meta["name"]
 arch = meta.get("arch", "aarch64")
-qemu = f"qemu-system-{'x86_64' if arch == 'x86_64' else 'aarch64'}"
+if meta.get("vmm", "qemu") == "firecracker":
+    vmm_bin = "firecracker"
+else:
+    vmm_bin = f"qemu-system-{'x86_64' if arch == 'x86_64' else 'aarch64'}"
 snapshot = p.parent / "snapshot.vmstate"
 def mtime(path):
     try:
@@ -60,7 +63,7 @@ def mtime(path):
     except OSError:
         return 0
 fresh = (mtime(snapshot) > mtime(f"{sys.argv[2]}/build/kernel/Image")
-         and mtime(snapshot) > mtime(f"{sys.argv[2]}/build/bin/{qemu}"))
+         and mtime(snapshot) > mtime(f"{sys.argv[2]}/build/bin/{vmm_bin}"))
 record = "yes" if meta.get("build") else "no"
 print(f"{name}\t{arch}\t{fresh}\t{record}")
 EOF
