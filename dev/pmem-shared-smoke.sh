@@ -7,10 +7,13 @@
 #
 #   dev/pmem-shared-smoke.sh [template name, default pmem-shared]
 #
-# Uses TCG, so plan for a few minutes per sandbox.  Cleans up the sandboxes,
-# the template and its serve unless PMEM_SHARED_KEEP=1 is set.
+# Uses KVM when /dev/kvm is writable, else TCG (x86_64 guests require KVM).
+# Cleans up the sandboxes, the template and its serve unless
+# PMEM_SHARED_KEEP=1 is set.
 set -euo pipefail
 P="$(cd "$(dirname "$0")/.." && pwd)"
+. "$P/scripts/arch.sh"
+ACCEL="${ACCEL:-$([ -w /dev/kvm ] && echo kvm || echo tcg)}"
 TPL="${1:-pmem-shared}"
 W="$P/build/pmem-shared"
 ASDAX="$P/target/release/asdax"
@@ -42,7 +45,7 @@ echo "data set ready: $(du -sh "$W/rootfs/data" | cut -f1)"
 # --- template: EROFS lower in a virtio-pmem device ---
 "$ASDAX" template build \
     --rootfs "$W/rootfs" --name "$TPL" \
-    --mode pmem --lower erofs \
+    --mode pmem --lower erofs --accel "$ACCEL" \
     --memory 512M --smp 2 --disk 1G --force
 
 # --- serve on a port of its own (the pmem mode needs this binary) ---

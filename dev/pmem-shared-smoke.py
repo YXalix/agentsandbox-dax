@@ -30,6 +30,10 @@ from e2b import Sandbox
 API_URL = os.environ.get("ASDAX_API_URL", "http://127.0.0.1:8931")
 OPTS = {"api_key": "local", "api_url": API_URL, "sandbox_url": API_URL}
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from lab.arch import arch  # noqa: E402
+
 PAGE = os.sysconf("SC_PAGE_SIZE")
 
 # Reads everything above 8k on the overlay (i.e. the EROFS lower through
@@ -70,14 +74,16 @@ def qemu_pids(image: Path) -> list[int]:
     """PIDs of QEMU processes that map `image` as their pmem backend."""
     pids = []
     needle = str(image).encode()
+    qemu_name = arch().qemu
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
         try:
+            exe = os.readlink(entry / "exe")
             cmdline = (entry / "cmdline").read_bytes()
         except OSError:
             continue
-        if b"qemu-system-aarch64" in cmdline and needle in cmdline:
+        if os.path.basename(exe).removesuffix(" (deleted)") == qemu_name and needle in cmdline:
             pids.append(int(entry.name))
     return sorted(pids)
 
