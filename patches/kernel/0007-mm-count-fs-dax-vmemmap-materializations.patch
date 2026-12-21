@@ -1,0 +1,71 @@
+From 518e196638ceafc6f92cab7f206cd9ff0aa18030 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzzhou@qq.com>
+Date: Mon, 21 Dec 2026 16:21:44 +0800
+Subject: [PATCH] mm: count fs-dax vmemmap materializations
+
+Each __vmemmap_materialize_page() that actually replaces the shared
+read-only vmemmap PTE allocates one private page that is never freed,
+but the only observable effect was a couple-of-MiB wobble in global
+MemFree -- indistinguishable from KASLR/slab churn, so the pmem-vmemmap
+suite had to judge a jittery proxy with a hand-set threshold.  Count
+real materializations in a vm_event counter ("vmemmap_materialized"
+in /proc/vmstat) so tests can assert the exact mechanism: buffered pmem
+I/O and DAX writes materialize nothing, and one full pass over an N-byte
+DAX file materializes exactly N * sizeof(struct page) / PAGE_SIZE^2
+vmemmap pages (64 struct pages per 4 KiB vmemmap page), with a second
+pass adding zero.
+
+7.3.8 adaptation: none beyond enum placement after NRSWPOUT.
+---
+ include/linux/vm_event_item.h | 1 +
+ mm/sparse-vmemmap.c           | 2 ++
+ mm/vmstat.c                   | 1 +
+ 3 files changed, 4 insertions(+)
+
+diff --git a/include/linux/vm_event_item.h b/include/linux/vm_event_item.h
+index 2628ccda0..142ee9691 100644
+--- a/include/linux/vm_event_item.h
++++ b/include/linux/vm_event_item.h
+@@ -179,6 +179,7 @@ enum vm_event_item { PGPGIN, PGPGOUT, PSWPIN, PSWPOUT,
+ 		NRSWPIN,
+ 		NRSWPOUT,
+ #endif /* CONFIG_SWAP */
++		VMEMMAP_MATERIALIZED,
+ 		NR_VM_EVENT_ITEMS
+ };
+ 
+diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
+index f0871a68b..f0cf4c7a9 100644
+--- a/mm/sparse-vmemmap.c
++++ b/mm/sparse-vmemmap.c
+@@ -28,6 +28,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/sched.h>
+ #include <linux/pgalloc.h>
++#include <linux/vmstat.h>
+ 
+ #include <asm/dma.h>
+ #include <asm/tlbflush.h>
+@@ -328,6 +329,7 @@ static int __vmemmap_materialize_page(struct page *page)
+ 	set_pte_at(&init_mm, addr, pte, mk_pte(candidate, PAGE_KERNEL));
+ 	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
+ 	put_page(template);
++	count_vm_event(VMEMMAP_MATERIALIZED);
+ out:
+ 	spin_unlock(&init_mm.page_table_lock);
+ 
+diff --git a/mm/vmstat.c b/mm/vmstat.c
+index cb5771453..0c711d5f2 100644
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -1449,6 +1449,7 @@ const char * const vmstat_text[] = {
+ 	[I(NR_TLB_LOCAL_FLUSH_ALL)]		= "nr_tlb_local_flush_all",
+ 	[I(NR_TLB_LOCAL_FLUSH_ONE)]		= "nr_tlb_local_flush_one",
+ #endif /* CONFIG_DEBUG_TLBFLUSH */
++	[I(VMEMMAP_MATERIALIZED)]	= "vmemmap_materialized",
+ 
+ #ifdef CONFIG_SWAP
+ 	[I(SWAP_RA)]				= "swap_ra",
+-- 
+2.56.1
+
