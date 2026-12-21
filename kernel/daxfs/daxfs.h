@@ -217,6 +217,9 @@ extern size_t daxfs_copy_to_iter(struct daxfs_info *info, void *src,
 				 size_t len, struct iov_iter *to);
 extern size_t daxfs_copy_from_iter(struct daxfs_info *info, void *dst,
 				   size_t len, struct iov_iter *from);
+extern size_t daxfs_copy_from_iter_flushcache(struct daxfs_info *info,
+					      void *dst, size_t len,
+					      struct iov_iter *from);
 extern u64 daxfs_mem_offset(struct daxfs_info *info, void *ptr);
 extern phys_addr_t daxfs_mem_phys(struct daxfs_info *info, u64 offset);
 
@@ -299,6 +302,12 @@ extern void *daxfs_overlay_alloc_page(struct daxfs_info *info, u64 ino,
 				      u64 pgoff, u64 *pool_off_out);
 extern void *daxfs_overlay_publish_page(struct daxfs_info *info, u64 ino,
 					u64 pgoff, u64 pool_off, void *page);
+extern int daxfs_overlay_insert_page(struct daxfs_info *info, u64 ino,
+				     u64 pgoff, u64 pool_off,
+				     void **existing_out);
+extern void daxfs_overlay_advance_epoch(struct daxfs_info *info);
+extern void daxfs_overlay_free_pages_batch(struct daxfs_info *info,
+					   const u64 *offs, u32 n);
 extern int daxfs_overlay_alloc_pages_batch(struct daxfs_info *info, u64 ino,
 					   u64 start_pgoff, u32 count,
 					   void **pages, u64 *pool_offs);

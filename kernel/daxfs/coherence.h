@@ -106,4 +106,22 @@ static inline void daxfs_observe_fence(enum daxfs_mem_model model)
 	}
 }
 
+/*
+ * Order cache-bypassing (non-temporal / flushcache) data stores before a
+ * subsequent publishing CAS.  Weakly-ordered stores are not covered by
+ * smp_wmb() (on x86 that is only a compiler barrier): the publish path in
+ * overlay.c uses this before the bucket CAS whenever the page content may
+ * have been written with daxfs_copy_from_iter_flushcache() or
+ * memcpy_flushcache().  The sfence is cheap when no write-combining
+ * buffers are pending.
+ */
+static inline void daxfs_write_fence(void)
+{
+#ifdef CONFIG_X86
+	asm volatile("sfence" ::: "memory");
+#else
+	smp_wmb();
+#endif
+}
+
 #endif /* _DAXFS_COHERENCE_H */

@@ -16,6 +16,7 @@
 #include <linux/dma-buf.h>
 #include <linux/splice.h>
 #include <linux/prefetch.h>
+#include <linux/string.h>
 #include "daxfs.h"
 
 /*
@@ -323,121 +324,244 @@ static void daxfs_drop_private_copies(struct inode *inode, loff_t pos,
 }
 
 /*
- * Batch-preallocate overlay pages for a range of new (uncached) pages.
- * Scans the write range, identifies pages not yet in the xarray cache,
- * and allocates them in a single pool bump.  Pages are COW'd and cached.
+ * Batch-write engine.
  *
- * One bump reservation covers the whole slice (a single CAS vs a per-page
- * freelist/bump walk), so large writes must not fall back to the per-page
- * path.  Slices keep the kmalloc arrays and the contiguous-pool
- * requirement bounded while covering a write of any size; a slice whose
- * bump fails falls back to the per-page path in the write loop.
+ * The per-page path pays, for every 4 KiB page, a miss-probing DAX hash
+ * lookup (~0.35 us), two ovl_lock sections, a base-image COW copy that
+ * full-page writes immediately overwrite, and a 4 KiB-granularity
+ * copy_from_iter plus drop_private_copies.  Measured on the C2 kernel this
+ * sums to ~1.3 us/page for zero-cache passthrough writes (see
+ * docs/verification-playbook.md, Step C3).
+ *
+ * daxfs_write_batch handles a whole all-new range instead:
+ *
+ *   1. reserve the pages in one go — one bump reservation, or recycled
+ *      free-list pops once the bump high-water is exhausted (the steady
+ *      state for write-unlink-rewrite workloads, where the old prealloc
+ *      batch path silently never ran at all);
+ *   2. copy base image data only into the page head/tail the write does
+ *      not cover — fully covered pages are written exactly once;
+ *   3. one copy_from_iter per contiguous run of reserved pool pages;
+ *   4. publish every page under a single ovl_lock section with one
+ *      data_epoch advance, then drop private mapping copies once for the
+ *      whole slice.
+ *
+ * A page becomes visible to other kernels only after its final content is
+ * in place: before step 4 a concurrent reader resolves it to base image
+ * data (the pre-write state), never to uninitialised pool bytes.  The old
+ * prealloc design published pages first and filled them afterwards,
+ * exposing in-flight content to same-kernel readers through the ovl_pages
+ * cache.
+ *
+ * Returns bytes written.  A short count (including 0) hands the remainder
+ * to the per-page path: the range is mixed cached/uncached, the pool or
+ * hash table is exhausted, or a copy faulted — the iov_iter is rewound to
+ * the start of the unfinished slice so the fallback re-executes it.
  */
-#define DAXFS_PREALLOC_SLICE_PAGES 4096u
+#define DAXFS_WRITE_SLICE_PAGES 4096u
 
-static void daxfs_write_prealloc_range(struct daxfs_info *info,
-				       struct inode *inode,
-				       u64 first_pgoff, u32 npages)
+/*
+ * Fill the parts of @page that the write will not cover with base-image
+ * data, zero-filling past EOF and for files with no base image.
+ * [w_start, w_end) is the byte range of the page the write covers.
+ */
+static void daxfs_write_fill_uncovered(struct daxfs_info *info,
+				       struct inode *inode, void *page,
+				       loff_t pg_pos, loff_t w_start,
+				       loff_t w_end)
+{
+	if (w_start > pg_pos) {
+		size_t want = w_start - pg_pos, got = 0;
+		s32 slot = -1;
+		void *src = daxfs_base_file_data(info, inode, pg_pos, want,
+						 &got, &slot);
+
+		if (src && got)
+			memcpy_flushcache(page, src, got);
+		if (got < want)
+			memset(page + got, 0, want - got);
+		daxfs_pcache_put_page(info, slot);
+	}
+	if (w_end < pg_pos + PAGE_SIZE) {
+		size_t skip = w_end - pg_pos;
+		size_t want = pg_pos + PAGE_SIZE - w_end, got = 0;
+		s32 slot = -1;
+		void *src = daxfs_base_file_data(info, inode, w_end, want,
+						 &got, &slot);
+
+		if (src && got)
+			memcpy_flushcache(page + skip, src, got);
+		if (got < want)
+			memset(page + skip + got, 0, want - got);
+		daxfs_pcache_put_page(info, slot);
+	}
+}
+
+static size_t daxfs_write_batch(struct daxfs_info *info, struct inode *inode,
+				loff_t pos, size_t len, struct iov_iter *from)
 {
 	struct daxfs_inode_info *di = DAXFS_I(inode);
+	loff_t end = pos + len;
+	u64 first = pos >> PAGE_SHIFT;
+	u32 want = ((end - 1) >> PAGE_SHIFT) - first + 1;
+	u32 slice = min_t(u32, want, DAXFS_WRITE_SLICE_PAGES);
 	void **pages;
-	u64 *pool_offs;
-	u32 i, reserved;
+	u64 *offs;
+	size_t handled = 0;
+	u32 i;
+	u32 reserved;
+	struct iov_iter slice_iter;
 
-	if (npages <= 1)
-		return;
-
-	/* Only batch when ALL pages in the range are new */
-	for (i = 0; i < npages; i++) {
-		if (xa_load(&di->ovl_pages, first_pgoff + i))
-			return; /* Some pages cached — let per-page path handle */
-	}
-
-	pages = kmalloc_array(npages, sizeof(void *), GFP_KERNEL);
-	pool_offs = kmalloc_array(npages, sizeof(u64), GFP_KERNEL);
-	if (!pages || !pool_offs) {
-		kfree(pages);
-		kfree(pool_offs);
-		return;
-	}
-
-	/* Batch allocate entries from pool (no hash insert yet).  The pool
-	 * free-list pop is one of the non-transactional sequences guarded by
-	 * ovl_lock; the copies below run outside it. */
-	daxfs_ovl_lock(info);
-	reserved = daxfs_overlay_alloc_pages_batch(info, inode->i_ino,
-						   first_pgoff, npages,
-						   pages, pool_offs);
-	daxfs_ovl_unlock(info);
-	if (reserved == 0)
+	pages = kmalloc_array(slice, sizeof(void *), GFP_KERNEL);
+	offs = kmalloc_array(slice, sizeof(u64), GFP_KERNEL);
+	if (!pages || !offs)
 		goto out;
 
-	/*
-	 * Fill each reserved page, then publish all of them under one
-	 * ovl_lock section.  Skip base image lookup when inode has no
-	 * base data.
-	 */
-	for (i = 0; i < npages; i++) {
-		void *page = pages[i];
-		u64 pgoff = first_pgoff + i;
+	while (handled < len) {
+		loff_t cur = pos + handled;
+		u64 base = cur >> PAGE_SHIFT;
+		u32 n = min_t(u32, ((end - 1) >> PAGE_SHIFT) - base + 1, slice);
+		u32 npub = 0;
+		loff_t w;
 
-		if (!page)
-			continue;
+		/* Batch only when every page of the slice is new here. */
+		for (i = 0; i < n; i++)
+			if (xa_load(&di->ovl_pages, base + i))
+				goto out;
 
-		if (info->base_inodes && inode->i_ino >= 1 &&
-		    inode->i_ino <= info->base_inode_count) {
-			size_t base_len = 0;
-			void *base_data;
-			s32 pcslot = -1;
+		daxfs_ovl_lock(info);
+		reserved = daxfs_overlay_alloc_pages_batch(info, inode->i_ino,
+							   base, n, pages, offs);
+		daxfs_ovl_unlock(info);
+		if (!reserved)
+			goto out;	/* pool exhausted */
 
-			base_data = daxfs_base_file_data(info, inode,
-					(loff_t)pgoff << PAGE_SHIFT,
-					PAGE_SIZE, &base_len, &pcslot);
-			if (base_data && base_len > 0)
-				memcpy(page, base_data,
-				       min(base_len, (size_t)PAGE_SIZE));
-			if (base_len < PAGE_SIZE)
-				memset(page + base_len, 0,
-				       PAGE_SIZE - base_len);
-			daxfs_pcache_put_page(info, pcslot);
-		} else {
-			memset(page, 0, PAGE_SIZE);
+		slice_iter = *from;
+
+		/* Base data only where the write leaves the page uncovered. */
+		for (i = 0; i < reserved; i++) {
+			loff_t pg_pos = (loff_t)(base + i) << PAGE_SHIFT;
+			loff_t w_start = max_t(loff_t, pg_pos, cur);
+			loff_t w_end = min_t(loff_t, pg_pos + PAGE_SIZE, end);
+
+			if (!pages[i])
+				goto free_reserved;
+			if (w_start > pg_pos || w_end < pg_pos + PAGE_SIZE)
+				daxfs_write_fill_uncovered(info, inode, pages[i],
+							   pg_pos, w_start,
+							   w_end);
+		}
+
+		/* One copy per contiguous run of reserved pool pages. */
+		w = cur;
+		i = 0;
+		while (i < reserved) {
+			u32 j = i, intra = w & (PAGE_SIZE - 1);
+			size_t run;
+
+			while (j + 1 < reserved &&
+			       pages[j + 1] == pages[j] + PAGE_SIZE)
+				j++;
+			run = min_t(loff_t, end,
+				    (((loff_t)(base + j) << PAGE_SHIFT) +
+				     PAGE_SIZE)) - w;
+			if (daxfs_copy_from_iter_flushcache(info, pages[i] + intra,
+							    run, from) != run)
+				goto free_reserved;
+			w += run;
+			i = j + 1;
+		}
+
+		/* Publish under one lock; one epoch advance for the slice. */
+		daxfs_ovl_lock(info);
+		for (i = 0; i < reserved; i++) {
+			u64 pgoff = base + i;
+			void *win = NULL;
+			int r = daxfs_overlay_insert_page(info, inode->i_ino,
+							  pgoff, offs[i], &win);
+
+			if (r == 0) {
+				xa_store(&di->ovl_pages, pgoff, pages[i],
+					 GFP_KERNEL);
+				npub++;
+				continue;
+			}
+			if (r == -EEXIST && win) {
+				/*
+				 * Another kernel published concurrently.
+				 * Our copy of the written range wins, their
+				 * bytes outside it survive — the same
+				 * last-writer-wins-per-range semantics as
+				 * the per-page path.
+				 */
+				loff_t pg_pos = (loff_t)pgoff << PAGE_SHIFT;
+				loff_t w_start = max_t(loff_t, pg_pos, cur);
+				loff_t w_end = min_t(loff_t, pg_pos + PAGE_SIZE,
+						     end);
+
+				memcpy((char *)win + (w_start - pg_pos),
+				       (char *)pages[i] + (w_start - pg_pos),
+				       w_end - w_start);
+				daxfs_overlay_free_pages_batch(info, &offs[i], 1);
+				xa_store(&di->ovl_pages, pgoff, win, GFP_KERNEL);
+				npub++;
+				continue;
+			}
+			/*
+			 * Hash full (or the winner's entry was concurrently
+			 * tombstoned by another host): recycle the
+			 * unpublished tail here; the per-page path then
+			 * finishes or fails with the error it would have
+			 * hit anyway.
+			 */
+			{
+				u32 k = 0;
+
+				for (; i < reserved; i++)
+					if (pages[i])
+						offs[k++] = offs[i];
+				daxfs_overlay_free_pages_batch(info, offs, k);
+			}
+			break;
+		}
+		if (npub)
+			daxfs_overlay_advance_epoch(info);
+		daxfs_ovl_unlock(info);
+
+		if (npub != reserved) {
+			/* Redo the slice per-page (published prefix receives
+			 * identical bytes again — xa_load hits). */
+			*from = slice_iter;
+			goto out;
+		}
+
+		{
+			loff_t slice_end = min_t(loff_t, end,
+				(((loff_t)(base + reserved) << PAGE_SHIFT)));
+
+			daxfs_drop_private_copies(inode, cur, slice_end - cur);
+			handled = slice_end - pos;
 		}
 	}
 
-	/* Publish AFTER pages are fully initialised */
+out:
+	kfree(offs);
+	kfree(pages);
+	return handled;
+
+free_reserved:
+	*from = slice_iter;
 	daxfs_ovl_lock(info);
-	for (i = 0; i < npages; i++) {
-		void *page = pages[i];
-		u64 pgoff = first_pgoff + i;
+	{
+		u32 k = 0;
 
-		if (!page)
-			continue;
-
-		page = daxfs_overlay_publish_page(info, inode->i_ino,
-						  pgoff, pool_offs[i], page);
-		if (page)
-			xa_store(&di->ovl_pages, pgoff, page, GFP_KERNEL);
+		for (i = 0; i < reserved; i++)
+			if (pages[i])
+				offs[k++] = offs[i];
+		daxfs_overlay_free_pages_batch(info, offs, k);
 	}
 	daxfs_ovl_unlock(info);
-
-out:
-	kfree(pool_offs);
-	kfree(pages);
-}
-
-static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
-				 u64 first_pgoff, u64 last_pgoff)
-{
-	u32 npages = last_pgoff - first_pgoff + 1;
-	u32 done = 0;
-
-	while (done < npages) {
-		u32 n = min_t(u32, npages - done, DAXFS_PREALLOC_SLICE_PAGES);
-
-		daxfs_write_prealloc_range(info, inode, first_pgoff + done, n);
-		done += n;
-	}
+	goto out;
 }
 
 static ssize_t __daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from);
@@ -473,6 +597,7 @@ static ssize_t __daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	size_t len;
 	size_t total = 0;
 	ssize_t ret;
+	bool batch_ok = true;
 
 	/*
 	 * Enforces s_maxbytes, RLIMIT_FSIZE and O_LARGEFILE. It also performs
@@ -487,81 +612,99 @@ static ssize_t __daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	len = ret;
 	pos = iocb->ki_pos;
 
-	/* Batch-preallocate overlay pages for multi-page writes */
-	{
-		u64 first_pgoff = pos >> PAGE_SHIFT;
-		u64 last_pgoff = (pos + len - 1) >> PAGE_SHIFT;
-
-		if (last_pgoff > first_pgoff)
-			daxfs_write_prealloc(info, inode,
-					     first_pgoff, last_pgoff);
-	}
-
 	while (len > 0) {
 		u64 pgoff = pos >> PAGE_SHIFT;
-		u32 intra = pos & (PAGE_SIZE - 1);
-		size_t chunk = min(len, (size_t)(PAGE_SIZE - intra));
-		size_t copied;
-		void *page;
+		u64 last_pgoff = (pos + len - 1) >> PAGE_SHIFT;
 
-		page = daxfs_overlay_get_page_cached(info, inode, pgoff);
-		if (!page) {
-			u64 pool_off;
+		/*
+		 * Whole all-new ranges go through the batch engine.  A 0
+		 * return means "not batchable" (mixed cached range, pool
+		 * exhausted): don't retry this write_iter, the per-page
+		 * path below handles the remainder.
+		 */
+		if (info->overlay && batch_ok && last_pgoff > pgoff) {
+			size_t n = daxfs_write_batch(info, inode, pos, len, from);
 
-			/* Allocate new overlay page (pool only, not published).
-			 * Pool free-list pop is exclusive, so it holds ovl_lock;
-			 * the COW fill below runs outside it. */
-			daxfs_ovl_lock(info);
-			page = daxfs_overlay_alloc_page(info, inode->i_ino,
-							pgoff, &pool_off);
-			daxfs_ovl_unlock(info);
-			if (!page)
-				return total ? total : -ENOSPC;
-
-			/*
-			 * Fill new overlay page before publishing.
-			 * Full-page writes need no base data copy.
-			 */
-			if (chunk < PAGE_SIZE) {
-				size_t base_len = 0;
-				void *base_data;
-				s32 pcslot = -1;
-
-				base_data = daxfs_base_file_data(info,
-					inode,
-					(loff_t)pgoff << PAGE_SHIFT,
-					PAGE_SIZE, &base_len, &pcslot);
-				if (base_data && base_len > 0)
-					memcpy(page, base_data,
-					       min(base_len, (size_t)PAGE_SIZE));
-				daxfs_pcache_put_page(info, pcslot);
-
-				if (base_len < PAGE_SIZE)
-					memset(page + base_len, 0,
-					       PAGE_SIZE - base_len);
+			if (n) {
+				total += n;
+				pos += n;
+				len -= n;
+				continue;
 			}
-
-			/* Publish to hash table AFTER COW is complete */
-			daxfs_ovl_lock(info);
-			page = daxfs_overlay_publish_page(info, inode->i_ino,
-							  pgoff, pool_off,
-							  page);
-			daxfs_ovl_unlock(info);
-			if (!page)
-				return total ? total : -ENOSPC;
-
-		xa_store(&DAXFS_I(inode)->ovl_pages, pgoff, page,
-			 GFP_KERNEL);
+			batch_ok = false;
 		}
 
-		copied = daxfs_copy_from_iter(info, page + intra, chunk, from);
-		daxfs_drop_private_copies(inode, pos, chunk);
-		if (copied != chunk)
-			return total ? total : -EFAULT;
+		{
+			u32 intra = pos & (PAGE_SIZE - 1);
+			size_t chunk = min(len, (size_t)(PAGE_SIZE - intra));
+			size_t copied;
+			void *page;
 
-		pos += chunk;
-		len -= chunk;
-		total += chunk;
+			/*
+			 * Bare cache probe: on a miss the page is almost
+			 * certainly absent from the overlay too, so skip the
+			 * DAX hash lookup and let publish's -EEXIST adoption
+			 * handle the rare cross-kernel race.
+			 */
+			page = xa_load(&DAXFS_I(inode)->ovl_pages, pgoff);
+			if (!page) {
+				u64 pool_off;
+
+				/* Allocate new overlay page (pool only, not published).
+				 * Pool free-list pop is exclusive, so it holds ovl_lock;
+				 * the COW fill below runs outside it. */
+				daxfs_ovl_lock(info);
+				page = daxfs_overlay_alloc_page(info, inode->i_ino,
+								pgoff, &pool_off);
+				daxfs_ovl_unlock(info);
+				if (!page)
+					return total ? total : -ENOSPC;
+
+				/*
+				 * Fill new overlay page before publishing.
+				 * Full-page writes need no base data copy.
+				 */
+				if (chunk < PAGE_SIZE) {
+					size_t base_len = 0;
+					void *base_data;
+					s32 pcslot = -1;
+
+					base_data = daxfs_base_file_data(info,
+						inode,
+						(loff_t)pgoff << PAGE_SHIFT,
+						PAGE_SIZE, &base_len, &pcslot);
+					if (base_data && base_len > 0)
+						memcpy(page, base_data,
+						       min(base_len, (size_t)PAGE_SIZE));
+					daxfs_pcache_put_page(info, pcslot);
+
+					if (base_len < PAGE_SIZE)
+						memset(page + base_len, 0,
+						       PAGE_SIZE - base_len);
+				}
+
+				/* Publish to hash table AFTER COW is complete */
+				daxfs_ovl_lock(info);
+				page = daxfs_overlay_publish_page(info, inode->i_ino,
+								  pgoff, pool_off,
+								  page);
+				daxfs_ovl_unlock(info);
+				if (!page)
+					return total ? total : -ENOSPC;
+
+			xa_store(&DAXFS_I(inode)->ovl_pages, pgoff, page,
+				 GFP_KERNEL);
+			}
+
+			copied = daxfs_copy_from_iter(info, page + intra, chunk, from);
+			daxfs_drop_private_copies(inode, pos, chunk);
+			if (copied != chunk)
+				return total ? total : -EFAULT;
+
+			pos += chunk;
+			len -= chunk;
+			total += chunk;
+		}
 	}
 
 	/* Update inode size if extending */

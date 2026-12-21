@@ -221,6 +221,21 @@ size_t daxfs_copy_from_iter(struct daxfs_info *info, void *dst, size_t len,
 	return _copy_from_iter(dst, len, from);
 }
 
+/*
+ * Cache-bypassing variant for large writes into DAX pool pages: avoids
+ * read-for-ownership on cold pool memory (write-combining stores).  The
+ * caller must order these stores before publishing via the overlay
+ * publish path (daxfs_write_fence inside daxfs_overlay_insert_page).
+ */
+size_t daxfs_copy_from_iter_flushcache(struct daxfs_info *info, void *dst,
+				       size_t len, struct iov_iter *from)
+{
+	if (WARN_ON_ONCE(!daxfs_in_region(info, dst, len)))
+		return 0;
+
+	return _copy_from_iter_flushcache(dst, len, from);
+}
+
 /**
  * daxfs_mem_offset - Convert pointer to offset
  * @info: filesystem info structure

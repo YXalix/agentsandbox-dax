@@ -381,6 +381,44 @@ static u64 overlay_pool_alloc_free(struct daxfs_overlay *ovl, u32 type)
 }
 
 /*
+ * Pop up to @n entries from the per-type free list, returning the count.
+ * Each pop is still its own CAS loop (other kernels push and pop
+ * concurrently); the caller's ovl_lock only serializes against this
+ * kernel, turning the head CAS into a mostly-wait-free retry.
+ */
+static u32 overlay_pool_alloc_free_batch(struct daxfs_overlay *ovl, u32 type,
+					 u64 *offs, u32 n)
+{
+	__le64 *head = overlay_free_head(ovl, type);
+	u32 k = 0;
+
+	if (!head)
+		return 0;
+
+	while (k < n) {
+		u64 old_tagged, new_tagged, off, next_raw;
+
+		old_tagged = daxfs_load_once64(ovl->mem_model, head);
+		if (freelist_is_end(old_tagged))
+			break;
+
+		off = freelist_offset(old_tagged);
+		daxfs_observe_fence(ovl->mem_model);
+		/* Link stores raw offset */
+		next_raw = daxfs_load_once64(ovl->mem_model,
+					     (__le64 *)(ovl->pool + off));
+		new_tagged = freelist_make(next_raw, old_tagged);
+		if (daxfs_cas64(ovl->mem_model, head,
+				old_tagged, new_tagged) != old_tagged)
+			continue;	/* raced with another kernel */
+
+		offs[k++] = off;
+	}
+
+	return k;
+}
+
+/*
  * Bump-allocate space from the pool.
  * Returns pool-relative offset, or (u64)-1 if out of space.
  *
@@ -651,39 +689,108 @@ void *daxfs_overlay_alloc_page(struct daxfs_info *info, u64 ino, u64 pgoff,
  * data_epoch so cached base PFNs are revalidated on every kernel.
  * Returns NULL only on hash-table-full.
  */
+/*
+ * Advance the shared data_epoch by one.
+ *
+ * Readers recheck the epoch after a cached-PFN hit; a CAS is required
+ * because publishers on other kernels do not take our ovl_lock.  Batch
+ * publishers advance it once for a whole group of pages — the epoch only
+ * needs to differ between "before our publishes" and "after".
+ */
+void daxfs_overlay_advance_epoch(struct daxfs_info *info)
+{
+	struct daxfs_overlay *ovl = info->overlay;
+	u64 old, prev;
+
+	if (!ovl)
+		return;
+
+	old = daxfs_load_once64(ovl->mem_model,
+				&ovl->header->data_epoch);
+	do {
+		prev = daxfs_cas64(ovl->mem_model,
+				   &ovl->header->data_epoch, old, old + 1);
+		if (prev == old)
+			break;
+		old = prev;
+	} while (true);
+}
+
+/*
+ * Publish a previously allocated data page to the hash table, WITHOUT
+ * advancing data_epoch (batch callers advance it once per group via
+ * daxfs_overlay_advance_epoch).
+ *
+ * Must be called AFTER the page data is fully initialised so that
+ * other hosts never see uninitialised data.
+ *
+ * Returns 0 when the page was published, -EEXIST when another host
+ * already published this (ino, pgoff) — *existing_out receives their
+ * page, or NULL if a concurrent cross-host purge tombstoned it before
+ * the lookup — or -ENOSPC on hash-table-full.
+ */
+int daxfs_overlay_insert_page(struct daxfs_info *info, u64 ino, u64 pgoff,
+			      u64 pool_off, void **existing_out)
+{
+	struct daxfs_overlay *ovl = info->overlay;
+	u64 key;
+	int ret;
+
+	if (existing_out)
+		*existing_out = NULL;
+	if (!ovl || pgoff > DAXFS_OVL_MAX_PGOFF)
+		return -ENOSPC;
+
+	key = DAXFS_OVL_KEY_DATA(ino, pgoff);
+
+	/* Ensure page data is globally visible before publishing key.  The
+	 * sfence pairs with cache-bypassing (flushcache) page fills. */
+	daxfs_publish_fence(ovl->mem_model);
+	daxfs_write_fence();
+
+	ret = overlay_insert(ovl, key, pool_off, NULL, false);
+	if (ret == -EEXIST) {
+		if (existing_out)
+			*existing_out = overlay_lookup(ovl, info, key);
+		return -EEXIST;
+	}
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+/*
+ * Return a batch of data pages to the free list with a single head CAS.
+ * Caller must hold ovl_lock (see overlay_pool_free_batch).
+ */
+void daxfs_overlay_free_pages_batch(struct daxfs_info *info,
+				    const u64 *offs, u32 n)
+{
+	if (info->overlay && n)
+		overlay_pool_free_batch(info->overlay, offs, n);
+}
+
 void *daxfs_overlay_publish_page(struct daxfs_info *info, u64 ino,
 				 u64 pgoff, u64 pool_off, void *page)
 {
 	struct daxfs_overlay *ovl = info->overlay;
-	u64 key = DAXFS_OVL_KEY_DATA(ino, pgoff);
+	void *existing;
 	int ret;
 
-	/* Ensure page data is globally visible before publishing key */
-	daxfs_publish_fence(ovl->mem_model);
+	if (!ovl)
+		return NULL;
 
-	ret = overlay_insert(ovl, key, pool_off, NULL, false);
+	ret = daxfs_overlay_insert_page(info, ino, pgoff, pool_off,
+					&existing);
 	if (ret == -EEXIST) {
 		overlay_pool_free(ovl, pool_off, DAXFS_OVL_DATA);
-		return overlay_lookup(ovl, info, key);
+		return existing;
 	}
 	if (ret)
 		return NULL;
 
-	/* Readers recheck this after a cached-PFN hit.  A CAS is required
-	 * because publishers on other kernels do not take our ovl_lock. */
-	{
-		u64 old = daxfs_load_once64(ovl->mem_model,
-					    &ovl->header->data_epoch);
-		u64 prev;
-
-		do {
-			prev = daxfs_cas64(ovl->mem_model,
-					   &ovl->header->data_epoch, old, old + 1);
-			if (prev == old)
-				break;
-			old = prev;
-		} while (true);
-	}
+	daxfs_overlay_advance_epoch(info);
 
 	return page;
 }
@@ -788,12 +895,19 @@ void daxfs_overlay_purge_inode(struct daxfs_info *info, u64 ino, u64 nr_pages)
  * Batch-allocate N data pages from the pool for consecutive pgoffs,
  * WITHOUT publishing to the hash table.
  *
- * Uses a single atomic bump for all N pages. Since data pages are
- * raw PAGE_SIZE allocations (no header), the resulting pages are
- * contiguous in memory, enabling large sequential reads later.
+ * Prefers one bump reservation (contiguous pages, keeping later mmap
+ * windows PMD-shaped); when the bump region is exhausted (its high-water
+ * never rewinds) falls back to popping recycled pages from the free list.
+ * Free-list pages come in arbitrary order — the caller must not assume
+ * contiguity and may receive fewer pages than requested.
+ *
+ * Uses a single atomic bump for the whole reservation when possible.
+ * Since data pages are raw PAGE_SIZE allocations (no header), bump-
+ * allocated pages are contiguous in memory, enabling large sequential
+ * reads later.
  *
  * pages[i] receives the data pointer; pool_offs[i] the pool offset.
- * Returns the number of successfully reserved entries.
+ * Returns the number of successfully reserved entries (may be < count).
  */
 int daxfs_overlay_alloc_pages_batch(struct daxfs_info *info, u64 ino,
 				    u64 start_pgoff, u32 count,
@@ -808,8 +922,19 @@ int daxfs_overlay_alloc_pages_batch(struct daxfs_info *info, u64 ino,
 
 	base_pool_off = overlay_pool_bump_batch(ovl, info->block_size,
 						count);
-	if (base_pool_off == (u64)-1)
-		return 0;
+	if (base_pool_off == (u64)-1) {
+		u32 nvalid = 0, got;
+
+		/* Only pop for pgoffs that can actually be published. */
+		while (nvalid < count &&
+		       start_pgoff + nvalid <= DAXFS_OVL_MAX_PGOFF)
+			nvalid++;
+		got = overlay_pool_alloc_free_batch(ovl, DAXFS_OVL_DATA,
+						    pool_offs, nvalid);
+		for (i = 0; i < got; i++)
+			pages[i] = ovl->pool + pool_offs[i];
+		return got;
+	}
 
 	for (i = 0; i < count; i++) {
 		u64 pgoff = start_pgoff + i;
