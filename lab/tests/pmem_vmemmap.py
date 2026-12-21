@@ -18,12 +18,15 @@ so only the mmap path shows this cost.
 built without the shared-vmemmap patches, see `scripts/kernel-ab.sh`) and
 compares the two.
 
-MemFree is read once it has stopped moving: a burst of buffered block
-writes leaves it tens of MiB low for some seconds, and mkfs is such a
-burst.  The write/fault deltas wobble a couple of MiB with guest churn
-even after that, so the materialization claim is judged on the median of
-three fresh 256 MiB ranges — the first fault of a range is unrepeatable,
-so each round faults its own file.
+The materialization claims are exact /proc/vmstat mechanism deltas —
+patch 0007 counts every real vmemmap materialization under
+"vmemmap_materialized": a 256 MiB write must move the counter by zero,
+one full pass over a fresh 256 MiB file must move it by exactly 1024
+(one 4 KiB vmemmap page per 64 struct pages = 256 KiB of pmem), and a
+second pass by zero.  No MemFree sampling and no settling is involved;
+the only MemFree comparison left is the per-GiB sharing claim above,
+which has no counter (struct pages are shared precisely when nothing
+allocates) and a wide margin (0-3 MiB observed vs 64 MiB classic).
 """
 
 import os
@@ -32,11 +35,37 @@ import time
 
 from lab import tools
 from lab.arch import ROOT
-from lab.tests.common import Work, drop_caches, guest, meminfo, need, prerequisites
+from lab.tests.common import Work, guest, meminfo, need, prerequisites
 
 NAME = "pmem-vmemmap"
 MIB = 1024  # MemFree is in kB
 SIZES = (2 << 30, 6 << 30)  # the pmem devices whose costs are compared
+
+VMMAT = "vmemmap_materialized"
+# A 4 KiB vmemmap page holds PAGE_SIZE / sizeof(struct page) = 64 struct
+# pages, i.e. covers 256 KiB of pmem.  One full pass over a 256 MiB DAX
+# file therefore materializes exactly 256 MiB / 256 KiB = 1024 data
+# windows (the 16 KiB-per-MiB fault-time cost of the sharing design).
+EXPECTED_MATERIALIZED = (256 << 20) // (4096 // 64 * 4096)
+# The first access to a fresh file also dirties a couple of filesystem
+# metadata blocks on the pmem device (inode atime/extent blocks); block-IO
+# on pmem uses the block device's page cache, whose struct pages must be
+# materialized before they can be dirtied.  That is bounded by the
+# metadata of one 256 MiB file (a handful of 4 KiB blocks), never by the
+# file data — a data-path regression materializes +1024 per file instead.
+METADATA_SLACK = 8
+
+
+def vmstat_count(agent) -> int:
+    return int(agent.check("grep", f"^{VMMAT} ", "/proc/vmstat").text().split()[1])
+
+
+def synced_count(agent) -> int:
+    """Counter after writeback: materialization of dirtied pmem metadata
+    blocks happens in the kworker, so phases are bracketed with sync to
+    make the count deterministic."""
+    agent.check("sync")
+    return vmstat_count(agent)
 
 
 def settled(agent) -> int:
@@ -68,11 +97,15 @@ def per_gib(kernel: str, work: Work) -> int:
 
 
 def faulting(kernel: str, work: Work) -> dict:
-    """MemFree through mkfs, a DAX mount, and three fresh 256 MiB
-    write+fault rounds.  Each round faults its own file — a range's first
-    fault materializes once, so the round is what cannot repeat.  The
-    median carries the assertion; MemFree deltas wobble with guest churn.
-    """
+    """vmemmap_materialized counters through mkfs, a DAX mount, writes
+    and mmap faults.  The claims are exact /proc/vmstat mechanism deltas
+    (patch 0007), not MemFree samples: mkfs/mount/writes must
+    materialize nothing (block IO and the DAX write path never touch
+    pmem struct pages), one full pass over a fresh 256 MiB file must
+    materialize exactly EXPECTED_MATERIALIZED pages (fault-time
+    materialization at 256 KiB of pmem per vmemmap page), and a second
+    pass over the same file must add zero — the counter is monotonic
+    evidence that the fault-time cost is paid exactly once."""
     with guest(
         NAME,
         memory="1G",
@@ -84,31 +117,55 @@ def faulting(kernel: str, work: Work) -> dict:
         agent.check("mke2fs", "-F", "-b", "4096", "-i", "1048576", "/dev/pmem0")
         agent.check("mkdir", "-p", "/pm")
         agent.check("mount", "-t", "ext2", "-o", "dax", "/dev/pmem0", "/pm")
-        drop_caches(agent)
-        points = {"boot": settled(agent)}
         agent.check("sh", "-c", "echo pmem-dax-works > /pm/hello.txt")
+        base = synced_count(agent)
+        print(f"### {VMMAT} after mkfs+mount+hello: {base}")
         rounds = []
+        prev = base
         for i in range(3):
             name = f"big-{i}.bin"
             agent.check("dd", "if=/dev/zero", "of=/pm/" + name, "bs=1M", "count=256")
-            drop_caches(agent)
-            write = settled(agent)
-            agent.check("/faultfile", "/pm/" + name)
-            drop_caches(agent)
-            fault = settled(agent)
-            agent.check("/faultfile", "/pm/" + name)
-            drop_caches(agent)
-            again = settled(agent)
-            rounds.append({"write": write, "fault": fault, "again": again})
-            print(
-                f"### round {i}: faulting 256 MiB cost {(write - fault) / MIB:+.1f} MiB, "
-                f"second pass {(fault - again) / MIB:+.1f} MiB"
+            created = synced_count(agent)
+            need(
+                created - prev <= METADATA_SLACK,
+                f"create #{i} materialized {created - prev} vmemmap pages "
+                f"(expected <= {METADATA_SLACK}: file data is copied straight "
+                "into pmem and must not materialize)",
             )
-        rounds.sort(key=lambda r: r["write"] - r["fault"])
-        points.update(rounds[1])  # the median round
+            agent.check("/faultfile", "/pm/" + name)
+            once = synced_count(agent)
+            agent.check("/faultfile", "/pm/" + name)
+            twice = synced_count(agent)
+            paid, again = once - created, twice - once
+            print(
+                f"### round {i}: create +{created - prev}, first pass {paid} "
+                f"(expected {EXPECTED_MATERIALIZED}), second pass +{again}"
+            )
+            need(
+                EXPECTED_MATERIALIZED <= paid <= EXPECTED_MATERIALIZED + METADATA_SLACK,
+                f"round {i}: first pass materialized {paid} vmemmap pages, expected "
+                f"{EXPECTED_MATERIALIZED} (256 MiB data) + <= {METADATA_SLACK} (metadata)",
+            )
+            need(
+                again == 0,
+                f"round {i}: second pass materialized {again} more vmemmap pages",
+            )
+            rounds.append((paid, again))
+            prev = twice
+        # Pure data path: overwriting existing blocks allocates nothing and
+        # touches no metadata, so the counter must not move at all.
+        agent.check("dd", "if=/dev/zero", "of=/pm/big-0.bin", "bs=1M", "count=256",
+                    "conv=notrunc")
+        overwritten = synced_count(agent)
+        print(f"### overwrite: +{overwritten - prev} (expected 0)")
+        need(
+            overwritten == prev,
+            f"overwrite materialized {overwritten - prev} vmemmap pages "
+            "(expected 0: pure data path)",
+        )
         content = agent.check("cat", "/pm/hello.txt").text()
         need(content == "pmem-dax-works\n", f"the DAX mount read back {content!r}")
-        return points
+        return {"rounds": rounds}
 
 
 def run(argv=None) -> None:
@@ -135,17 +192,7 @@ def run(argv=None) -> None:
             f"{extra} GiB more pmem cost more than 16 MiB: the struct pages of the range "
             "are allocated up front instead of shared",
         )
-        points = faulting(image, work)
-        paid = points["write"] - points["fault"]
-        print(
-            f"### faulting 256 MiB through mmap cost {paid / MIB:.1f} MiB (median of 3; "
-            f"16 KiB per MiB would be 4.0), a second pass "
-            f"{(points['fault'] - points['again']) / MIB:+.1f} MiB"
-        )
-        need(1 * MIB <= paid <= 8 * MIB, "faulting 256 MiB did not cost the expected ~4 MiB of struct pages")
-        need(points["fault"] - points["again"] < MIB, "the second pass over the same pages paid again")
-        need(points["boot"] - points["write"] < 8 * MIB,
-            f"mkfs, mount and a DAX write cost {points['boot'] - points['write'] / MIB:.1f} MiB (> 8 MiB)")
+        faulting(image, work)
         if baseline:
             classic = per_gib(baseline, work)
             gain = (classic - shared) * extra
