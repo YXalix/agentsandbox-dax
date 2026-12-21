@@ -15,6 +15,10 @@ Checked here:
   - the image still holds the bytes mkdaxfs baked (66 base files);
   - a writable MAP_PRIVATE mapping of a base file takes a private copy
     and leaves the file alone;
+  - a writable MAP_SHARED mapping of a base file copies up on the first
+    store even after read faults mapped the base pages (both direct
+    PROT_WRITE and PROT_READ + mprotect), visible to pread and to a second
+    guest sharing the region;
   - a read-only MAP_PRIVATE mapping maps the backing PFNs directly
     (16-page fault-around, about 256 faults for 16 MiB) and sees copy-up
     updates on its next fault;
@@ -42,6 +46,9 @@ MIB = 1024
 REGION = 256 << 20
 MARKER = "backing-pmem-v1"
 COW_TEXT = "DIRECT-BACKING-COW-OK"
+SHCOW_TEXT = "SHARED-MMAP-COW-OK"
+SHCOW_MPROT_TEXT = "SHARED-MPROTECT-COW-OK"
+SHCOW_CROSS_TEXT = "SHARED-CROSS-COW-OK"
 
 
 def build(work: Work) -> dict:
@@ -96,7 +103,7 @@ def run(argv=None) -> None:
     prerequisites(extra=[(tools.tool("mkdaxfs"), "make daxfs")])
     with Work(NAME) as work:
         built = build(work)
-        files = {f"/{name}": tools.helper(name) for name in ("faultfile", "privcow")}
+        files = {f"/{name}": tools.helper(name) for name in ("faultfile", "privcow", "shcow")}
         with guest(
             NAME, memory="512M", files=files,
             pmem=[(built["region"], False), (built["backing"], True)],
@@ -155,6 +162,19 @@ def run(argv=None) -> None:
                 agent.check("/faultfile", "/mnt/root/data/repeat.bin", "0", "0123456789abcdef")
             print("### repeated shared mappings of one base file preserve its bytes")
 
+            # mm downgrades vm_page_prot to read-only for shared writable
+            # VMAs with ->pfn_mkwrite (vma_wants_writenotify), so read faults
+            # map base pages read-only and the first store copies up.
+            got = agent.check("/shcow", "/mnt/root/data/f02.bin", "100", SHCOW_TEXT).text().strip()
+            need(got.startswith("SHCOW-OK"), f"shared writable mmap COW failed: {got!r}")
+            agent.check("/faultfile", "/mnt/root/data/f02.bin", "100", SHCOW_TEXT)
+            got = agent.check(
+                "/shcow", "/mnt/root/data/repeat.bin", "100", SHCOW_MPROT_TEXT, "mprotect"
+            ).text().strip()
+            need(got.startswith("SHCOW-OK"), f"mprotect shared mmap COW failed: {got!r}")
+            agent.check("/faultfile", "/mnt/root/data/repeat.bin", "100", SHCOW_MPROT_TEXT)
+            print("### shared writable MAP_SHARED read-then-write copies up (direct and mprotect)")
+
             # Read-only private mappings cannot gain write permission, so
             # faults may map the backing PFNs directly, fault-around included.
             faulted = agent.check("/faultfile", "-private", "/mnt/root/data/big.bin").text()
@@ -204,6 +224,24 @@ def run(argv=None) -> None:
             # A fresh read-only private mapping must see the same update.
             agent.check("/faultfile", "-private", "/mnt/root/data/f01.bin", "100", COW_TEXT)
             print("### cross-guest copy-up is visible to a fresh private mapping")
+
+            # Copy-up triggered by ->pfn_mkwrite (shared writable mmap store)
+            # must publish and bump data_epoch for other guests too.
+            agent.check("/faultfile", "/mnt/root/data/f03.bin")
+            with guest(
+                NAME + "-shwriter", memory="512M", files=files,
+                pmem=[(built["region"], False), (built["backing"], True)],
+            ) as shwriter:
+                (sh_base, sh_size), (sh_data, sh_data_size) = pmem_namespaces(shwriter.agent)
+                shwriter.agent.check("mkdir", "-p", "/mnt/root")
+                shwriter.agent.check(
+                    "mount", "-t", "daxfs",
+                    "-o", f"phys={sh_base},size={sh_size},backing_phys={sh_data},backing_size={sh_data_size}",
+                    "none", "/mnt/root",
+                )
+                shwriter.agent.check("/shcow", "/mnt/root/data/f03.bin", "100", SHCOW_CROSS_TEXT)
+            agent.check("/faultfile", "/mnt/root/data/f03.bin", "100", SHCOW_CROSS_TEXT)
+            print("### cross-guest shared-mmap copy-up invalidated the cached base PFN")
 
             need(inside("/privcow", "/etc/marker").text().strip() == "PRIVATE-COW-OK", "MAP_PRIVATE write was not private")
             inside("touch", "-c", "/etc/marker", timeout=30)  # utimensat used to deadlock in ->setattr
