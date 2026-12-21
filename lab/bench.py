@@ -14,8 +14,8 @@ daxfs-over-ublk shape previously carried it:
       number measures the plain block-device filesystem path.
   pmem-ext4-dax (no root) — the DAX-framework peer baseline: the same
       prebuilt ext4 image, but as a virtio-pmem namespace mounted
-      `-o dax`, so ext4 walks the kernel DAX core (fsdax, PMD faults,
-      fault-around) instead of a block device.  This is the comparator
+      `-o dax`, so ext4 walks the kernel DAX core (fsdax and PMD faults)
+      instead of a block device.  This is the comparator
       daxfs never had: same inode operations, DAX-core fault machinery.
 
 The guest-side microbenchmarks live in guest/helpers/daxfs-bench.c
@@ -25,8 +25,9 @@ image as root and its `### BENCH` lines stream back over vsock — the
 console is no longer the transport, so dmesg can no longer garble the
 results.  With `--perf` (env `BENCH_PERF=1`) the host perf binary ships
 inside the image and, after the plain metrics, perf stat + perf record +
-ftrace function_graph profile the write and fault paths; perf.data is
-pulled out with `agent.get`.
+ftrace function_graph profile the write and cold/warm fault paths; perf.data
+is pulled out with `agent.get`, full fault traces land beside the bench log,
+and per-function duration summaries go into the log.
 
     python3 -m lab bench [--image Image] [--mode MODE] [--label NAME]
                          [--iters N] [--conc-threads N] [--perf]
@@ -201,7 +202,7 @@ class Run:
         # Deterministic data so A/B runs see the same bytes (content does
         # not matter for timing, but keep runs comparable).
         with open("/dev/urandom", "rb") as rnd:
-            for name, mib in (("seq.bin", SEQ_MIB), ("over.bin", OVER_MIB)):
+            for name, mib in (("seq.bin", SEQ_MIB), ("over.bin", OVER_MIB), ("fault.bin", 4)):
                 with open(os.path.join(src, "data", name), "wb") as out:
                     out.write(rnd.read(mib << 20))
         for index in range(TREE_FILES):
@@ -418,9 +419,7 @@ class Run:
         self.log(f"### PERF-PULL {data} -> {dest} ({written} bytes)")
 
     def _ftrace(self, agent, bench: str) -> None:
-        """function_graph over every daxfs_* call: warm up once and clear
-        the buffer so exec-time faults don't fill it; start at the first
-        write_iter call, the actual write-path workload."""
+        """function_graph over the write path and cold/warm read faults."""
         tracing = "/sys/kernel/tracing"
         if agent.exec("mount", "-t", "tracefs", "none", tracing).code != 0:
             self.log("### FTRACE tracefs unavailable")
@@ -431,7 +430,17 @@ class Run:
 
         sh(f"echo 0 > {tracing}/tracing_on")
         sh(f"echo function_graph > {tracing}/current_tracer")
-        sh(f"echo 'daxfs_*' > {tracing}/set_ftrace_filter")
+        sh(f"echo 4096 > {tracing}/buffer_size_kb")
+        available = agent.check(
+            "grep", "-E", "^(daxfs_|overlay_lookup|vmf_insert_pfn_prot|xas_|xa_|__xa_)",
+            f"{tracing}/available_filter_functions",
+        ).text().splitlines()
+        symbols = [line.split()[0] for line in available]
+        sh(f": > {tracing}/set_ftrace_filter")
+        for offset in range(0, len(symbols), 32):
+            args = " ".join(f"'{name}'" for name in symbols[offset:offset + 32])
+            sh(f"printf '%s\\n' {args} >> {tracing}/set_ftrace_filter")
+        self.log(f"### FTRACE-FILTER {len(symbols)} functions")
         sh(f"echo 1 > {tracing}/tracing_on")
         agent.exec(bench, "seqwrite", "/mnt/root/tmp/pf", "4", "1")
         sh(f"echo 0 > {tracing}/tracing_on")
@@ -443,9 +452,71 @@ class Run:
         cut = next((i for i, line in enumerate(trace) if "daxfs_write_iter(" in line), None)
         if cut is None:
             self.log("### FTRACE no daxfs_write_iter in the trace")
-            return
-        for line in trace[cut:cut + 260]:
-            self.log("### FTRACE " + line)
+        else:
+            for line in trace[cut:cut + 260]:
+                self.log("### FTRACE " + line)
+
+        for tag in ("cold", "warm"):
+            if tag == "cold":
+                drop_caches(agent)
+            sh(f": > {tracing}/trace")
+            sh(f"echo 1 > {tracing}/tracing_on")
+            agent.exec(bench, "mmapread", "/mnt/root/data/fault.bin", "4", "1")
+            sh(f"echo 0 > {tracing}/tracing_on")
+            trace = agent.check("cat", f"{tracing}/trace").text()
+            dest = os.path.join(self.outdir, f"ftrace-mmapread-{tag}.txt")
+            with open(dest, "w") as f:
+                f.write(trace)
+            self.log(f"### FTRACE-PULL mmapread-{tag} -> {dest}")
+            self._ftrace_durations(tag, trace.splitlines())
+
+    def _ftrace_durations(self, tag: str, lines: Sequence[str]) -> None:
+        stacks: Dict[str, List[Tuple[int, str]]] = {}
+        samples: Dict[str, List[float]] = {}
+        for line in lines:
+            match = re.match(r"^\s*(\d+)\)([^|]*)\|\s?(.*)$", line)
+            if not match:
+                continue
+            cpu, meta, body = match.groups()
+            indent = len(body) - len(body.lstrip())
+            token = body.lstrip()
+            call = re.match(r"([\w.]+)\(\) \{$", token)
+            if call:
+                stacks.setdefault(cpu, []).append((indent, call.group(1)))
+                continue
+            duration = re.search(r"([0-9]+\.[0-9]+) us", meta)
+            if not duration:
+                continue
+            name = None
+            if token.startswith("}"):
+                stack = stacks.get(cpu, [])
+                while stack and stack[-1][0] > indent:
+                    stack.pop()
+                if stack and stack[-1][0] == indent:
+                    name = stack.pop()[1]
+            else:
+                call = re.match(r"([\w.]+)\(\);", token)
+                if call:
+                    name = call.group(1)
+            if name:
+                samples.setdefault(name, []).append(float(duration.group(1)))
+
+        def report(name: str, values: Sequence[float]) -> None:
+            ordered = sorted(values)
+            p95 = ordered[int((len(ordered) - 1) * 0.95)]
+            self.log(f"### FTRACE-DUR-{tag.upper()} {name} n={len(values)} "
+                     f"total={sum(values):.1f}us avg={sum(values) / len(values):.3f}us "
+                     f"med={ordered[len(ordered) // 2]:.3f}us p95={p95:.3f}us")
+
+        root = samples.pop("daxfs_dax_fault", None)
+        if root:
+            report("daxfs_dax_fault", root)
+        else:
+            self.log(f"### FTRACE-DUR-{tag.upper()} no complete daxfs_dax_fault samples")
+        for name, values in sorted(samples.items(),
+                                   key=lambda item: sum(item[1]), reverse=True)[:16]:
+            if values:
+                report(name, values)
 
     # ---- results ----------------------------------------------------------
     def parse(self) -> Tuple[Dict[str, dict], List[str]]:
