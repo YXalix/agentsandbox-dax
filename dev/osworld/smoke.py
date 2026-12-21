@@ -21,11 +21,13 @@ from pathlib import Path
 from .common import (
     DEFAULT_OUTPUT_ROOT,
     DEFAULT_TEMPLATES,
+    DEFAULT_TRACES,
     MODES,
     ROOT,
     StageError,
     env_float,
     env_int,
+    manifest_images,
     now_iso,
     parse_ab_modes,
     parse_ratios,
@@ -33,6 +35,7 @@ from .common import (
 )
 from .report import ReportMixin
 from .stages import StageMixin
+from lab.arch import arch as guest_arch
 
 
 class Smoke(StageMixin, ReportMixin):
@@ -40,7 +43,22 @@ class Smoke(StageMixin, ReportMixin):
         self.args = args
         self.requested_stage = args.stage
         self.suite = args.suite.expanduser().resolve()
-        self.image = args.image
+        traces_dir = (
+            args.traces_dir
+            or os.environ.get("OSWORLD_TRACES_DIR")
+            or DEFAULT_TRACES
+        )
+        self.traces_dir = Path(traces_dir).expanduser().resolve()
+        self.image = (
+            args.image
+            or os.environ.get("OSWORLD_IMAGE")
+            or manifest_images(self.traces_dir).get(guest_arch().name)
+        )
+        if not self.image:
+            raise ValueError(
+                f"no OSWorld image given and manifest.json in {self.traces_dir} "
+                f"has no default for {guest_arch().name}"
+            )
         self.mode = args.mode or os.environ.get("OSWORLD_MODE", "pmem")
         if self.mode not in MODES:
             raise ValueError(f"OSWORLD_MODE must be one of {', '.join(MODES)}")
@@ -300,13 +318,23 @@ def main() -> int:
         description="OSWorld single/multi-trace replay and shared-memory reporting."
     )
     parser.add_argument(
-        "suite", type=Path, help="agent-workload-benchmark-suite checkout"
+        "suite", type=Path, help="agent-workload-benchmark-suite checkout (runner code)"
     )
     parser.add_argument(
         "image",
+        nargs="?",
         help=(
             "OSWorld OCI/Docker image reference matching the guest arch "
-            "(osworld-official-amd64 on x86_64 hosts, -arm64 on aarch64)"
+            "(default: OSWORLD_IMAGE or traces/osworld/manifest.json: "
+            "osworld-official-amd64 on x86_64 hosts, -arm64 on aarch64)"
+        ),
+    )
+    parser.add_argument(
+        "--traces-dir",
+        type=Path,
+        help=(
+            "trajectory dataset directory with dataset.yaml and image-map.json "
+            "(default: OSWORLD_TRACES_DIR or traces/osworld)"
         ),
     )
     parser.add_argument(

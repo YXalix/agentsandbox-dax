@@ -1,0 +1,128 @@
+{
+  "images": {
+    "x86_64": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-amd64:latest",
+    "aarch64": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv"
+  },
+  "templates": {
+    "pmem": "osworld-smoke",
+    "ublk": "osworld-smoke-ublk",
+    "daxfs": "osworld-smoke-daxfs"
+  },
+  "memory": "4G",
+  "smp": 2,
+  "disk": "8G",
+  "trajectory_dirs": {
+    "arm64": "replays-arm",
+    "x86": "replays-x86"
+  },
+  "trajectories": {
+    "0e763496-b6bb-4508-a427-fad0b6c3e195": {
+      "file": "0e763496-b6bb-4508-a427-fad0b6c3e195.replay.json",
+      "steps": 18,
+      "delay_sec": 438.0,
+      "arch_specific": true
+    },
+    "12382c62-0cd1-4bf2-bdc8-1d20bf9b2371": {
+      "file": "12382c62-0cd1-4bf2-bdc8-1d20bf9b2371.replay.json",
+      "steps": 20,
+      "delay_sec": 838.0,
+      "arch_specific": false
+    },
+    "2ad9387a-65d8-4e33-ad5b-7580065a27ca": {
+      "file": "2ad9387a-65d8-4e33-ad5b-7580065a27ca.replay.json",
+      "steps": 20,
+      "delay_sec": 446.0,
+      "arch_specific": false
+    },
+    "337d318b-aa07-4f4f-b763-89d9a2dd013f": {
+      "file": "337d318b-aa07-4f4f-b763-89d9a2dd013f.replay.json",
+      "steps": 17,
+      "delay_sec": 399.0,
+      "arch_specific": true
+    },
+    "37887e8c-da15-4192-923c-08fa390a176d": {
+      "file": "37887e8c-da15-4192-923c-08fa390a176d.replay.json",
+      "steps": 30,
+      "delay_sec": 422.654,
+      "arch_specific": false
+    },
+    "42e0a640-4f19-4b28-973d-729602b5a4a7": {
+      "file": "42e0a640-4f19-4b28-973d-729602b5a4a7.replay.json",
+      "steps": 17,
+      "delay_sec": 567.0,
+      "arch_specific": false
+    },
+    "51b11269-2ca8-4b2a-9163-f21758420e78": {
+      "file": "51b11269-2ca8-4b2a-9163-f21758420e78.replay.json",
+      "steps": 10,
+      "delay_sec": 493.0,
+      "arch_specific": false
+    },
+    "5c1075ca-bb34-46a3-a7a0-029bd7463e79": {
+      "file": "5c1075ca-bb34-46a3-a7a0-029bd7463e79.replay.json",
+      "steps": 34,
+      "delay_sec": 766.235,
+      "arch_specific": false
+    },
+    "6a33f9b9-0a56-4844-9c3f-96ec3ffb3ba2": {
+      "file": "6a33f9b9-0a56-4844-9c3f-96ec3ffb3ba2.replay.json",
+      "steps": 42,
+      "delay_sec": 672.0,
+      "arch_specific": false
+    },
+    "6ada715d-3aae-4a32-a6a7-429b2e43fb93": {
+      "file": "6ada715d-3aae-4a32-a6a7-429b2e43fb93.replay.json",
+      "steps": 16,
+      "delay_sec": 454.0,
+      "arch_specific": true
+    },
+    "7ae48c60-f143-4119-b659-15b8f485eb9a": {
+      "file": "7ae48c60-f143-4119-b659-15b8f485eb9a.replay.json",
+      "steps": 21,
+      "delay_sec": 513.0,
+      "arch_specific": true
+    },
+    "869de13e-bef9-4b91-ba51-f6708c40b096": {
+      "file": "869de13e-bef9-4b91-ba51-f6708c40b096.replay.json",
+      "steps": 16,
+      "delay_sec": 412.0,
+      "arch_specific": false
+    },
+    "8979838c-54a5-4454-a2b8-3d135a1a5c8f": {
+      "file": "8979838c-54a5-4454-a2b8-3d135a1a5c8f.replay.json",
+      "steps": 16,
+      "delay_sec": 474.0,
+      "arch_specific": true
+    },
+    "abed40dc-063f-4598-8ba5-9fe749c0615d": {
+      "file": "abed40dc-063f-4598-8ba5-9fe749c0615d.replay.json",
+      "steps": 15,
+      "delay_sec": 780.0,
+      "arch_specific": false
+    },
+    "af630914-714e-4a24-a7bb-f9af687d3b91": {
+      "file": "af630914-714e-4a24-a7bb-f9af687d3b91.replay.json",
+      "steps": 8,
+      "delay_sec": 417.0,
+      "arch_specific": false
+    },
+    "c82632a4-56b6-4db4-9dd1-3820ee3388e4": {
+      "file": "c82632a4-56b6-4db4-9dd1-3820ee3388e4.replay.json",
+      "steps": 17,
+      "delay_sec": 462.0,
+      "arch_specific": true
+    },
+    "d53ff5ee-3b1a-431e-b2be-30ed2673079b": {
+      "file": "d53ff5ee-3b1a-431e-b2be-30ed2673079b.replay.json",
+      "steps": 13,
+      "delay_sec": 548.0,
+      "arch_specific": false
+    },
+    "eb03d19a-b88d-4de4-8a64-ca0ac66f426b": {
+      "file": "eb03d19a-b88d-4de4-8a64-ca0ac66f426b.replay.json",
+      "steps": 12,
+      "delay_sec": 576.0,
+      "arch_specific": false
+    }
+  }
+}

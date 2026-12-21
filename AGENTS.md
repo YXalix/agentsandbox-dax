@@ -167,4 +167,7 @@
 - Firecracker：`python3 -m lab test product-firecracker`（产品路径三种模式）；`LAB_VMM=firecracker
   python3 -m lab test`（lab 快集改跑 Firecracker）；`python3 -m lab up --vmm firecracker`。
 - 各套断言与阈值、lab 测试写法、daxfs bench（`make bench-daxfs`）、OSWorld 模式 ab、SWE-bench 轨迹回放（
-  `traces/swe-bench/` + `dev/replay.py`）的完整手册：**`docs/verification-playbook.md`**。
+  `traces/swe-bench/` + `dev/replay.py`）的完整手册：**`docs/verification-playbook.md`**。自带轨迹池在
+  `traces/{swe-bench,osworld}/`（均与外部 suite 逐字节一致）；`dev/osworld-smoke.py` 默认读
+  `traces/osworld/`（`--traces-dir`/`OSWORLD_TRACES_DIR` 可覆盖），镜像位置参数可省略（按 guest 架构取
+  `traces/osworld/manifest.json`），外部 `agent-workload-benchmark-suite` 只提供 `agent_replay` runner 代码。

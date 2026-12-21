@@ -6,6 +6,7 @@ CLI and the stages both need.  `prepare_failure` is the suite-facing
 rule that decides whether an OSWorld prepare step actually worked.
 """
 import argparse
+import json
 import os
 import sys
 from datetime import datetime
@@ -14,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ASDAX = ROOT / "target/release/asdax"
 DEFAULT_OUTPUT_ROOT = ROOT / "build/osworld-smoke/runs"
+DEFAULT_TRACES = ROOT / "traces/osworld"
 MODES = ("pmem", "ublk", "daxfs")
 DEFAULT_TEMPLATES = {
     "pmem": "osworld-smoke",
@@ -101,15 +103,23 @@ def prepare_failure(document: dict) -> str | None:
     return None
 
 
-def trajectory_pools(suite: Path) -> dict[str, str]:
-    """The dataset.yaml trajectory_dirs mapping (suite arch key -> dir).
+def manifest_images(traces_dir: Path) -> dict[str, str]:
+    path = traces_dir / "manifest.json"
+    if not path.is_file():
+        return {}
+    images = json.loads(path.read_text(encoding="utf-8")).get("images")
+    return images if isinstance(images, dict) else {}
+
+
+def trajectory_pools(traces_dir: Path = DEFAULT_TRACES) -> dict[str, str]:
+    """The dataset.yaml trajectory_dirs mapping (arch key -> dir).
 
     Hand-parsed on purpose: the file is a few flat keys and this tool stays
     stdlib-only.  The runner's prepare.py applies the same mapping by host
     machine, so bench (which passes --trajectory-dir) and the stages picking
     a single trajectory here always end up in the same pool.
     """
-    path = suite / "artifacts/osworld/traces/dataset.yaml"
+    path = traces_dir / "dataset.yaml"
     pools: dict[str, str] = {}
     inside = False
     for line in path.read_text(encoding="utf-8").splitlines():

@@ -18,12 +18,14 @@
 
 ## 一键入口：检查 → mock → 单条回放 → 报告与 summary
 
-只需要提供 **suite 仓库位置**和**与 guest 架构匹配的 OSWorld 镜像名**两个必填参数，
-在 `dax` 仓库根目录执行（x86_64 宿主用 `-amd64` 镜像，aarch64 宿主用 `-arm64`）：
+只需要提供 **suite 仓库位置**一个必填参数（suite 仅提供 `agent_replay` runner 代码），
+在 `dax` 仓库根目录执行。轨迹默认读仓库自带的 `traces/osworld/`（x86_64 选
+`replays-x86`，aarch64 选 `replays-arm`），镜像名可省略，缺省按 guest 架构取
+`traces/osworld/manifest.json`（x86_64 用 `-amd64`，aarch64 用 `-arm64`），也可作为
+第二个位置参数显式传入：
 
 ```bash
-dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite \
-  'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-amd64:latest'
+dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite
 ```
 
 脚本自动完成：宿主与 suite 前置检查、`make artifacts release`、pmem 模板构建、独立
@@ -37,7 +39,8 @@ registry 凭据（如需）是宿主前提，不需要额外命令行参数。
 `/dev/kvm` 自动选择 `--accel kvm/tcg`（x86_64 guest 只支持 kvm），模板名为 `osworld-smoke`
 （每次 `--force` 重建并保留），
 API 使用随机空闲端口。首次运行可能包含完整编译和镜像拉取。需要保留录制等待时设
-`OSWORLD_KEEP_DELAYS=1`；也可用 `OSWORLD_MODE`、`OSWORLD_TEMPLATE`、`OSWORLD_MEMORY`、`OSWORLD_SMP`、
+`OSWORLD_KEEP_DELAYS=1`；也可用 `OSWORLD_TRACES_DIR`（或 `--traces-dir`）、
+`OSWORLD_IMAGE`、`OSWORLD_MODE`、`OSWORLD_TEMPLATE`、`OSWORLD_MEMORY`、`OSWORLD_SMP`、
 `OSWORLD_DISK`、`OSWORLD_API_PORT`、`OSWORLD_PORT_RANGE`、
 `OSWORLD_REQUEST_TIMEOUT_SEC`、`OSWORLD_COMMAND_TIMEOUT_SEC` 覆盖对应默认值；采样间隔
 可用 `OSWORLD_GUEST_SAMPLE_INTERVAL_SEC`（默认 0.5 秒）和
@@ -182,8 +185,9 @@ RSS/PSS；三类时序可用 `wall_ts` 对齐。summary 中直接看样本数、
 
 - 标注 **`dax`** 的步骤：在 agentsandbox-dax 仓库根目录执行（涉及 `target/…`、
   `build/…`、`dev/…`）。
-- 标注 **`suite`** 的步骤：在 agent-workload-benchmark-suite 仓库根目录执行（涉及
-  `artifacts/…`、`benchmark/…`）。
+- 标注 **`suite`** 的步骤：在 agent-workload-benchmark-suite 仓库根目录执行（只调
+  `benchmark/…` runner；轨迹与 image-map 用 `D=/path/to/agentsandbox-dax` 指向
+  `dax` 仓库自带的 `traces/osworld/`）。
 
 ## 步骤 0：前置检查（dax）
 
@@ -203,17 +207,32 @@ make artifacts    # qemu kernel initramfs ublk-daemon regctl erofs daxfs；首�
 make release      # target/release/asdax
 ```
 
-预期：`ls target/release/asdax build/bin/{qemu-system-aarch64,envd,asdax-ublk-daemon,mkfs.erofs,mkdaxfs,regctl} build/kernel/Image build/initramfs.cpio.gz` 全部存在（`daxfs` 目标只编用户态 `mkdaxfs`，无需宿主内核头文件）。
+预期：`. scripts/arch.sh` 后，`ls target/release/asdax build/bin/{$QEMU_EXE,envd-$ARCH_VARIANT,asdax-ublk-daemon,mkfs.erofs,mkdaxfs,regctl} build/kernel/Image build/initramfs.cpio.gz` 全部存在（`daxfs` 目标只编用户态 `mkdaxfs`，无需宿主内核头文件）。
 
 ## 步骤 2：制作模板（dax）
+
+以下手工步骤用 `scripts/arch.sh` 按 guest 架构选择镜像、轨迹池与加速器
+（x86_64 guest 只支持 KVM；aarch64 有 `/dev/kvm` 用 KVM，否则 TCG）：
+
+```bash
+. scripts/arch.sh
+if [ "$GUEST_ARCH" = x86_64 ]; then
+  OSW_IMAGE='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-amd64:latest'
+  OSW_POOL=replays-x86
+else
+  OSW_IMAGE='swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv'
+  OSW_POOL=replays-arm
+fi
+ACCEL=$([ -w /dev/kvm ] && echo kvm || echo tcg)
+```
 
 ### 2.1 实验组（pmem 共享）
 
 ```bash
 target/release/asdax template build \
-  --image 'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv' \
+  --image "$OSW_IMAGE" \
   --name osworld \
-  --mode pmem --lower erofs --upper-pmem \
+  --mode pmem --lower erofs --upper-pmem --accel "$ACCEL" \
   --memory 4G --smp 2 --disk 8G
 ```
 
@@ -221,8 +240,8 @@ target/release/asdax template build \
 
 ```bash
 target/release/asdax template build \
-  --image 'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-arm64:no-opencv' \
-  --name osworld-ublk --mode ublk \
+  --image "$OSW_IMAGE" \
+  --name osworld-ublk --mode ublk --accel "$ACCEL" \
   --memory 4G --smp 2 --disk 8G
 ```
 
@@ -252,6 +271,9 @@ curl --noproxy '*' -fsS http://127.0.0.1:8000/health
 ## 步骤 4：预检（可选，suite）
 
 ```bash
+D=/path/to/agentsandbox-dax
+. "$D/scripts/arch.sh"
+OSW_POOL=replays-$([ "$GUEST_ARCH" = x86_64 ] && echo x86 || echo arm)
 E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
   -m benchmark.agent_replay.runner check \
   --api-url http://127.0.0.1:8000 --template osworld
@@ -259,7 +281,7 @@ E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
 # mock 冒烟：不起沙箱，验证轨迹解析与产物生成
 E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
   -m benchmark.agent_replay.runner run --mode continuous \
-  --trajectory artifacts/osworld/traces/replays-arm/af630914-714e-4a24-a7bb-f9af687d3b91.replay.json \
+  --trajectory "$D/traces/osworld/$OSW_POOL/af630914-714e-4a24-a7bb-f9af687d3b91.replay.json" \
   --template osworld --mock --event-loop asyncio --skip-delays \
   --output-dir benchmark/agent_replay/report/runs/osworld-mock
 ```
@@ -267,10 +289,12 @@ E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
 ## 步骤 5：跑单条轨迹（suite）
 
 ```bash
+D=/path/to/agentsandbox-dax
+OSW_POOL=replays-$([ "$(uname -m)" = x86_64 ] && echo x86 || echo arm)
 E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
   -m benchmark.agent_replay.runner run \
   --mode continuous \
-  --trajectory artifacts/osworld/traces/replays-arm/af630914-714e-4a24-a7bb-f9af687d3b91.replay.json \
+  --trajectory "$D/traces/osworld/$OSW_POOL/af630914-714e-4a24-a7bb-f9af687d3b91.replay.json" \
   --template osworld \
   --api-url http://127.0.0.1:8000 \
   --request-timeout-sec 300 --command-timeout-sec 600 \
@@ -285,11 +309,12 @@ E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
 ## 步骤 6：跑多条轨迹（bench，suite）
 
 ```bash
+D=/path/to/agentsandbox-dax
 E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
   -m benchmark.agent_replay.runner bench \
   --mode continuous \
-  --trajectory-dir artifacts/osworld/traces \
-  --image-map artifacts/osworld/traces/image-map.json \
+  --trajectory-dir "$D/traces/osworld" \
+  --image-map "$D/traces/osworld/image-map.json" \
   --api-url http://127.0.0.1:8000 \
   --request-timeout-sec 300 --command-timeout-sec 600 \
   --no-observability --sandbox-metrics \
@@ -307,8 +332,10 @@ batch-summary.json, tasks/…}`，结束自动汇总 `benchmark-report.json`、
 ### 7.1 单条 A/B
 
 ```bash
+D=/path/to/agentsandbox-dax
+OSW_POOL=replays-$([ "$(uname -m)" = x86_64 ] && echo x86 || echo arm)
 R="benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner run"
-T=artifacts/osworld/traces/replays-arm/af630914-714e-4a24-a7bb-f9af687d3b91.replay.json
+T="$D/traces/osworld/$OSW_POOL/af630914-714e-4a24-a7bb-f9af687d3b91.replay.json"
 
 E2B_API_KEY=local $R --mode continuous --trajectory "$T" \
   --template osworld-ublk --api-url http://127.0.0.1:8000 \
@@ -324,8 +351,10 @@ E2B_API_KEY=local $R --mode continuous --trajectory "$T" \
 ### 7.2 多沙箱 A/B（同一工作集 × N 台）
 
 ```bash
+D=/path/to/agentsandbox-dax
+OSW_POOL=replays-$([ "$(uname -m)" = x86_64 ] && echo x86 || echo arm)
 W=/tmp/osw-one; mkdir -p "$W"
-cp artifacts/osworld/traces/replays-arm/af630914-714e-4a24-a7bb-f9af687d3b91.replay.json "$W/"
+\cp -f "$D/traces/osworld/$OSW_POOL/af630914-714e-4a24-a7bb-f9af687d3b91.replay.json" "$W/"
 B="benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner bench"
 
 # 实验组：绑 osworld（pmem）
@@ -352,12 +381,13 @@ E2B_API_KEY=local $B --mode continuous --base-count 4 \
 ### 8.1 宿主采样循环（dax；run 期间在另一个终端后台跑）
 
 ```bash
+. scripts/arch.sh
 IMG=build/state/templates/osworld/rootfs.erofs
 LOG=/tmp/osworld-host-mem.log
 while :; do
   ts=$(date +%s)
   fc=$(fincore -n -b "$IMG" | awk '$1 ~ /^[0-9]+$/ {print $1}')
-  rss=$(for p in $(pgrep -f "qemu-system-aarch64.*rootfs.erofs"); do
+  rss=$(for p in $(pgrep -f "$QEMU_EXE.*rootfs.erofs"); do
           awk '/^Rss:/ {print $2}' /proc/$p/smaps_rollup 2>/dev/null
         done | awk '{s+=$1} END {print s+0}')
   echo "$ts fincore_bytes=$fc qemu_rss_total_kib=$rss" >> "$LOG"
@@ -469,7 +499,7 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
 | 仓库 | 角色 |
 | --- | --- |
 | `agentsandbox-dax`（本仓库，`dax`） | `asdax`：E2B 兼容沙箱服务（QEMU 快照模板 + 跨沙箱共享宿主机 page cache 的 rootfs），本 runbook 的**后端** |
-| `agent-workload-benchmark-suite`（`suite`） | `benchmark/agent_replay` runner：按轨迹 JSON 逐条向 E2B SDK 发命令；`artifacts/osworld` 是场景数据（轨迹池 + image-map） |
+| `agent-workload-benchmark-suite`（`suite`） | `benchmark/agent_replay` runner：按轨迹 JSON 逐条向 E2B SDK 发命令（轨迹池与 image-map 自带在 `dax` 仓库的 `traces/osworld/`，与 suite 的 `artifacts/osworld/traces/` 一致） |
 
 数据流：`runner run/bench` → E2B SDK 2.46.0 → `asdax serve`（127.0.0.1:8000）→
 恢复模板快照的 QEMU → guest 内 envd 执行命令。
@@ -493,8 +523,8 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
 - 单条 **8–42 步**（18 条合计 342 步；套件 `artifacts/osworld/README-zh.md` 写的
   「每条 342 步」实为合计数），录制思考时间每条 **7–14 分钟**（轨迹内 `delay_time`）。
 - 判定是 `exit_code == 0 and not timed_out`（性能压测负载，不校验任务对错，不跑 LLM）。
-- 轨迹池由 runner 按本机 `platform.machine()` 选 `replays-arm` / `replays-x86`，
-  本机架构无对应池直接报错。
+- 轨迹池在 `traces/osworld/`，由 runner 按本机 `platform.machine()` 依 `dataset.yaml`
+  选 `replays-arm` / `replays-x86`，本机架构无对应池直接报错。
 
 ## B2 编译说明
 
@@ -522,8 +552,9 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
   与镜像架构必须配套。
 - `--smp 2 --memory 4G` 对齐 AENV 模板默认（`build-template.py` 的 `--cpu 2
   --memory 4096`）；`--disk 8G` 是每沙箱可写 upper 的容量，稀疏文件，只按内容占空间。
-- 模板名固定用 `osworld`，与 `artifacts/osworld/traces/image-map.json` 一致——单条
-  `run` 显式传 `--template` 不强求同名，但 `bench` 绑定全靠 image-map，必须同名。
+- 手工流程模板名固定用 `osworld`，与 `traces/osworld/image-map.json` 一致——单条
+  `run` 显式传 `--template` 不强求同名，但 `bench` 绑定全靠 image-map，必须同名；
+  用 `dev/osworld-smoke.py` 时模板名默认 `osworld-smoke[-ublk|-daxfs]`，image-map 自动改写。
 - 镜像大：首次构建要拉全部层 + `mkfs.erofs`；镜像按 manifest digest 缓存在
   `build/state/cache/`，同镜像重建直接链缓存 lower。
 - 快照绑定内核 Image 与 QEMU 参数：改动内核/QEMU 后模板必须 `--force` 重建；TCG 与
@@ -672,7 +703,7 @@ asdax 侧的并发约束：
 
 - **fincore 判据**（步骤 8.2）：冷基线 ≈0 → 第一台 guest 读完 ≈ 被读工作集 →
   第二台 guest 读完 `after_B < after_A + 4MiB` = 镜像只驻留一份，不是每 guest 一份。
-- **pagemap 判据**（步骤 8.3）：按「cmdline 含 `qemu-system-aarch64` 且含镜像路径」
+- **pagemap 判据**（步骤 8.3）：按「可执行文件为当前 guest 架构的 `qemu-system-*` 且 cmdline 含镜像路径」
   定位 QEMU pid（`qemu_pids()`），读 pmem backend VMA（`/proc/<pid>/maps` 中路径
   等于镜像文件的行），逐页查 `/proc/<pid>/pagemap` 取 PFN（`pmem_pfns()`），两台的
   PFN 交集字节数 > 0 即共享成立。这套函数在 `dev/pmem-shared-smoke.py` 里；
@@ -712,7 +743,7 @@ asdax 侧的并发约束：
 | bench 中途失败留下残留沙箱 | `asdax sandbox list` 逐个 `delete`；模板被占用时 `template delete` 会拒绝，先清沙箱 |
 | 创建沙箱超 180 s 报错 | 服务端有硬超时并清理资源；`RUST_LOG=debug asdax serve` 看卡在 devices/QMP/snapshot/envd 哪一段 |
 | `bench` 报模板不存在 | `--image-map` 绑定的模板名必须恰好是 `osworld`；单条 `run` 不受限 |
-| runner 报本机架构无轨迹池 | 池按 `platform.machine()` 选（runner 与本工具的 `select_trajectory` 同映射），x86_64 宿主走 `replays-x86`、aarch64 走 `replays-arm`；suite 缺对应池会直接报错 |
+| runner 报本机架构无轨迹池 | 池按 `platform.machine()` 选（runner 与本工具的 `select_trajectory` 同映射），x86_64 宿主走 `replays-x86`、aarch64 走 `replays-arm`；`traces/osworld/dataset.yaml` 缺对应池会直接报错 |
 | 换了内核/QEMU 后沙箱起不来或行为怪 | 快照绑定内核与 QEMU 参数，模板 `--force` 重建；TCG/KVM 快照互不通用 |
 | `prepare.sh` 卡在 100 s 超时、pmem `df /` 多出 4.2 GiB | 镜像自带 `/swapfile` 在 pmem overlayfs 下被 `swapon` 全量 copy-up；用默认的 `dev/osworld-customize-rootfs.sh` 重建模板，勿用 `OSWORLD_CUSTOMIZE=''` |
 | TCG 跑完的耗时/内存数字 | 只能当功能验证；性能结论必须 `--accel kvm` 重建模板后重测 |

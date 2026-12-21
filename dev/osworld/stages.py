@@ -40,6 +40,7 @@ class StageMixin:
     def configuration(self) -> dict:
         return {
             "suite": str(self.suite),
+            "traces_dir": str(self.traces_dir),
             "image": self.image,
             "mode": self.mode,
             "template": self.template,
@@ -186,7 +187,7 @@ class StageMixin:
         required_files = [
             self.suite / "benchmark/agent_replay/requirements.txt",
             self.suite / "benchmark/agent_replay/runner/cli.py",
-            self.suite / "artifacts/osworld/traces/dataset.yaml",
+            self.traces_dir / "dataset.yaml",
         ]
         missing = [str(path) for path in required_files if not path.is_file()]
         if missing:
@@ -230,15 +231,15 @@ class StageMixin:
         self.log(f"results: {self.run_dir}")
 
     def select_trajectory(self) -> None:
-        pools = trajectory_pools(self.suite)
+        pools = trajectory_pools(self.traces_dir)
         key = TRAJECTORY_POOL_KEYS[guest_arch().name]
         pool = pools.get(key)
         if not pool:
             raise StageError(
-                f"dataset.yaml has no trajectory pool for {key!r} "
-                f"(has: {', '.join(sorted(pools))})"
+                f"{self.traces_dir / 'dataset.yaml'} has no trajectory pool "
+                f"for {key!r} (has: {', '.join(sorted(pools))})"
             )
-        trace_dir = self.suite / "artifacts/osworld/traces" / pool
+        trace_dir = self.traces_dir / pool
         candidates = []
         for path in trace_dir.glob("*.replay.json"):
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -304,7 +305,13 @@ class StageMixin:
         if self.trajectory is None:
             self.select_trajectory()
         if not self.trajectory.is_file():
-            raise StageError(f"saved trajectory no longer exists: {self.trajectory}")
+            pool = trajectory_pools(self.traces_dir)[
+                TRAJECTORY_POOL_KEYS[guest_arch().name]
+            ]
+            local = self.traces_dir / pool / self.trajectory.name
+            if not local.is_file():
+                raise StageError(f"saved trajectory no longer exists: {self.trajectory}")
+            self.trajectory = local
 
     def start_service(self, log_name: str = "serve.log") -> None:
         self.stage = "serve"
@@ -634,7 +641,7 @@ class StageMixin:
             ),
         )
         self.save_configuration()
-        source_map = self.suite / "artifacts/osworld/traces/image-map.json"
+        source_map = self.traces_dir / "image-map.json"
         image_map = json.loads(source_map.read_text(encoding="utf-8"))
         if not isinstance(image_map, dict) or not image_map:
             raise StageError(f"empty or invalid OSWorld image map: {source_map}")
@@ -653,7 +660,7 @@ class StageMixin:
             "--mode",
             "continuous",
             "--trajectory-dir",
-            str(self.suite / "artifacts/osworld/traces"),
+            str(self.traces_dir),
             "--image-map",
             str(self.bench_image_map),
             "--base-count",
@@ -695,6 +702,8 @@ class StageMixin:
             str(ROOT / "dev/osworld-smoke.py"),  # re-enter through the CLI shim
             str(self.suite),
             self.image,
+            "--traces-dir",
+            str(self.traces_dir),
             "--stage",
             stage,
             "--mode",

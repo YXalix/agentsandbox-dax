@@ -2,14 +2,15 @@
 
 配套轨迹回放项目（suite）检出在本机
 `/home/nashzhou/code/agent-workload-benchmark-suite`（`--stage` 命令以该路径作
-第一个位置参数）。单轨迹回放与 `--stage ab` 的操作手册分别在
-[osworld-single-trace.md](osworld-single-trace.md) 与
+第一个位置参数，仅提供 `agent_replay` runner 代码）。单轨迹回放与 `--stage ab`
+的操作手册分别在 [osworld-single-trace.md](osworld-single-trace.md) 与
 [verification-playbook.md](verification-playbook.md)；本文是固定并发窗口的
 N 沙箱内存对比协议。
 
-suite 的 `artifacts/osworld/traces/` 已包含 ARM64/x86 各 18 条轨迹，
-x86_64 宿主自动选用 `replays-x86` 池；`image-map.json` 默认把全部轨迹绑定到
-同一个 `osworld` 模板。
+仓库自带的 `traces/osworld/` 已包含 ARM64/x86 各 18 条轨迹（与 suite 的
+`artifacts/osworld/traces/` 逐字节一致），x86_64 宿主自动选用 `replays-x86` 池；
+`image-map.json` 默认把全部轨迹绑定到同一个 `osworld` 模板，
+`dev/osworld-smoke.py` 跑 bench 时会改写为当前模式的模板名。
 
 ## 维护中的入口：osworld-smoke ab
 
@@ -37,15 +38,16 @@ sudo -E env "PATH=$PATH" "HOME=$HOME" dev/osworld-smoke.py --stage ab "$S" "$I" 
 
 如需 suite 原生 `developer bench`（固定测量窗口 + prewarm），从同一个 OSWorld
 Docker 镜像分别构建 `osworld-ublk` 和 `osworld-daxfs` 模板（模板名经 ab 构建
-后已存在于本仓库），再生成两份对应的 image map（把
-`artifacts/osworld/traces/image-map.json` 的值整体替换为模板名即可）：
+后已存在于本仓库），再生成两份对应的 image map（把本仓库
+`traces/osworld/image-map.json` 的值整体替换为模板名即可）：
 
 ```bash
+D=/path/to/agentsandbox-dax
 python -m benchmark.agent_replay.runner developer bench \
   --api-url http://127.0.0.1:8000 \
   --mode continuous \
   --base-count 4 --ratios 1 \
-  --trajectory-dir artifacts/osworld/traces \
+  --trajectory-dir "$D/traces/osworld" \
   --image-map /tmp/osworld-daxfs-map.json \
   --prewarm-concurrency 2 \
   --warmup 60s --duration 10m \

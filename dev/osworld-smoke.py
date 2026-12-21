@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """OSWorld 单条/多轨迹回放：支持 pmem、ublk、daxfs 三种 rootfs 模式的构建、并发压测与内存 A/B 对比。
 
-只依赖 Python 标准库；suite 的运行依赖由 uv 安装到 build/osworld-smoke/venv。
+只依赖 Python 标准库；suite 只提供 benchmark/agent_replay runner 代码，其运行依赖
+由 uv 安装到 build/osworld-smoke/venv。轨迹默认读仓库自带的 traces/osworld/
+（x86_64 走 replays-x86，aarch64 走 replays-arm，可用 --traces-dir 覆盖）；
+镜像位置参数可省略，缺省按 guest 架构取 traces/osworld/manifest.json。
 必须在 agentsandbox-dax 仓库内运行本脚本（不要求当前目录是仓库根目录）。
 OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
 
@@ -55,11 +58,10 @@ OCI 镜像由 asdax/regctl 直接拉取，不使用 Docker。
 
 快速开始（单轨迹全流程）
 ========================
-镜像按 guest 架构选择：x86_64 宿主用 -amd64，aarch64 宿主用 -arm64。
+镜像缺省按 guest 架构取 traces/osworld/manifest.json（x86_64 用 -amd64，aarch64
+用 -arm64），也可显式传第二个位置参数覆盖。
 
-    dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite \
-        'swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/osworld-official-amd64:latest' \
-        --mode pmem
+    dev/osworld-smoke.py /path/to/agent-workload-benchmark-suite --mode pmem
 
 等价于 --stage all，依次执行 check -> build -> mock -> replay -> report（all 固定为
 单轨迹，不自动启动多轨迹并发）。默认写入
@@ -84,8 +86,9 @@ run-config.json 会校验跨阶段参数一致（轨迹与并发参数除外）�
     dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode "$MODE"
 
 各阶段职责：
-* check：检查宿主权限/架构、suite 完整性、外部命令与磁盘余量；不编译、不拉镜像、不起服务。
-* build：make artifacts release（含 daxfs host 模块与 mkdaxfs），按 --mode 强制重建模板，
+* check：检查宿主权限/架构、suite runner 与 traces/osworld/ 完整性、外部命令与磁盘余量；
+  不编译、不拉镜像、不起服务。
+* build：make artifacts release（含用户态 mkdaxfs），按 --mode 强制重建模板，
   安装 Python 依赖，并选择当前架构轨迹池中步骤最少的一条轨迹。默认通过 --customize
   执行 dev/osworld-customize-rootfs.sh（去掉镜像自带 4.4 GiB /swapfile 避免 overlayfs
   copy-up 堵死启动，放宽桌面 unit / prepare.sh 等待到 300 s；OSWORLD_CUSTOMIZE='' 关闭）。
@@ -128,7 +131,7 @@ run-config.json 会校验跨阶段参数一致（轨迹与并发参数除外）�
 * ab 默认不会无条件重建模板。对每个模式依次检查：R/<mode>/run-config.json（若
   存在）与当前 suite/镜像/模板名/资源/customize 一致、模板文件齐全、meta.json
   的 mode/memory/smp/disk/accel/upper_pmem/backing_pmem 匹配，且 snapshot.vmstate
-  不旧于当前 build/kernel/Image 与 build/bin/qemu-system-aarch64；全部满足则直接
+  不旧于当前 build/kernel/Image 与 build/bin/<guest 架构 QEMU>；全部满足则直接
   复用并跳过 build，否则自动构建该模式。
 * 因此推荐先对两个模式分别执行 --stage build 与 --stage replay 完成单轨迹冒烟，
   再直接运行 --stage ab --ab-modes <m1>,<m2> -o "$R"：两组冒烟产物保留在
@@ -240,6 +243,11 @@ OSWORLD_AB_MODES / --ab-modes   ab 的 基线,实验组 模式对，默认 ublk,
 OSWORLD_REBUILD=1 / --rebuild   ab 强制重建模板（默认复用兼容且未过期的模板）
 OSWORLD_TEMPLATE               模板名，默认 osworld-smoke[-ublk|-daxfs]；
                                在 ab 中作为前缀自动追加 -<mode>
+OSWORLD_TRACES_DIR / --traces-dir
+                               轨迹数据集目录（含 dataset.yaml / image-map.json），
+                               默认仓库内 traces/osworld/
+OSWORLD_IMAGE                  OSWorld OCI 镜像，默认取 traces/osworld/manifest.json
+                               中当前 guest 架构对应的镜像
 OSWORLD_MEMORY / OSWORLD_SMP / OSWORLD_DISK
                                guest 资源，默认 4G / 2 / 8G
 OSWORLD_API_PORT               API 端口，默认随机空闲端口
