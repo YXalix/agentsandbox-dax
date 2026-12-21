@@ -20,5 +20,588 @@
       "swb-vaskoz-dailycodingproblem-go-763",
       "swb-vaskoz-dailycodingproblem-go-763-ublk"
     ]
+  },
+  "aftership__clickhouse-sql-parser-128": {
+    "name": "swb-aftership-clickhouse-sql-parser-128",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-aftership-clickhouse-sql-parser:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-aftership-clickhouse-sql-parser-128",
+      "swb-aftership-clickhouse-sql-parser-128-ublk"
+    ]
+  },
+  "alangpierce__sucrase-800": {
+    "name": "swb-alangpierce-sucrase-800",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-alangpierce-sucrase:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-alangpierce-sucrase-800",
+      "swb-alangpierce-sucrase-800-ublk"
+    ]
+  },
+  "alecthomas__kong-169": {
+    "name": "swb-alecthomas-kong-169",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-alecthomas-kong:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-alecthomas-kong-169",
+      "swb-alecthomas-kong-169-ublk"
+    ]
+  },
+  "apigee__registry-1142": {
+    "name": "swb-apigee-registry-1142",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-apigee-registry:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-apigee-registry-1142",
+      "swb-apigee-registry-1142-ublk"
+    ]
+  },
+  "aquasecurity__tfsec-969": {
+    "name": "swb-aquasecurity-tfsec-969",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-aquasecurity-tfsec:969-8808315",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-aquasecurity-tfsec-969",
+      "swb-aquasecurity-tfsec-969-ublk"
+    ]
+  },
+  "auth0__auth0-spa-js-341": {
+    "name": "swb-auth0-auth0-spa-js-341",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-auth0-auth0-spa-js:341-6192758",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-auth0-auth0-spa-js-341",
+      "swb-auth0-auth0-spa-js-341-ublk"
+    ]
+  },
+  "bombsimon__wsl-108": {
+    "name": "swb-bombsimon-wsl-108",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-bombsimon-wsl:108-v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-bombsimon-wsl-108",
+      "swb-bombsimon-wsl-108-ublk"
+    ]
+  },
+  "bombsimon__wsl-173": {
+    "name": "swb-bombsimon-wsl-173",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-bombsimon-wsl:173-v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-bombsimon-wsl-173",
+      "swb-bombsimon-wsl-173-ublk"
+    ]
+  },
+  "caarlos0__env-223": {
+    "name": "swb-caarlos0-env-223",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-caarlos0-env:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-caarlos0-env-223",
+      "swb-caarlos0-env-223-ublk"
+    ]
+  },
+  "capricorn86__happy-dom-824": {
+    "name": "swb-capricorn86-happy-dom-824",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-capricorn86-happy-dom:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-capricorn86-happy-dom-824",
+      "swb-capricorn86-happy-dom-824-ublk"
+    ]
+  },
+  "ceph__go-ceph-889": {
+    "name": "swb-ceph-go-ceph-889",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-ceph-go-ceph:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-ceph-go-ceph-889",
+      "swb-ceph-go-ceph-889-ublk"
+    ]
+  },
+  "cerbos__cerbos-1655": {
+    "name": "swb-cerbos-cerbos-1655",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-cerbos-cerbos:1655-a7d5e37",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-cerbos-cerbos-1655",
+      "swb-cerbos-cerbos-1655-ublk"
+    ]
+  },
+  "cometbft__cometbft-3045": {
+    "name": "swb-cometbft-cometbft-3045",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-cometbft-cometbft:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-cometbft-cometbft-3045",
+      "swb-cometbft-cometbft-3045-ublk"
+    ]
+  },
+  "containrrr__watchtower-1784": {
+    "name": "swb-containrrr-watchtower-1784",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-containrrr-watchtower:1784-9180e95",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-containrrr-watchtower-1784",
+      "swb-containrrr-watchtower-1784-ublk"
+    ]
+  },
+  "datreeio__datree-401": {
+    "name": "swb-datreeio-datree-401",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-datreeio-datree:401-799d634",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-datreeio-datree-401",
+      "swb-datreeio-datree-401-ublk"
+    ]
+  },
+  "editorconfig-checker__editorconfig-checker-126": {
+    "name": "swb-editorconfig-checker-editorconfig-checker-126",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-editorconfig-checker-editorconfig-checker:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-editorconfig-checker-editorconfig-checker-126",
+      "swb-editorconfig-checker-editorconfig-checker-126-ublk"
+    ]
+  },
+  "fabien0102__ts-to-zod-240": {
+    "name": "swb-fabien0102-ts-to-zod-240",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-fabien0102-ts-to-zod:240-16b5ce6",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-fabien0102-ts-to-zod-240",
+      "swb-fabien0102-ts-to-zod-240-ublk"
+    ]
+  },
+  "fhir__sushi-439": {
+    "name": "swb-fhir-sushi-439",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-fhir-sushi:439-3cf43a3",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-fhir-sushi-439",
+      "swb-fhir-sushi-439-ublk"
+    ]
+  },
+  "fhir__sushi-513": {
+    "name": "swb-fhir-sushi-513",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-fhir-sushi:513-709158e",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-fhir-sushi-513",
+      "swb-fhir-sushi-513-ublk"
+    ]
+  },
+  "formidablelabs__urql-410": {
+    "name": "swb-formidablelabs-urql-410",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-formidablelabs-urql:410-f7e207b",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-formidablelabs-urql-410",
+      "swb-formidablelabs-urql-410-ublk"
+    ]
+  },
+  "gavv__httpexpect-230": {
+    "name": "swb-gavv-httpexpect-230",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-gavv-httpexpect:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-gavv-httpexpect-230",
+      "swb-gavv-httpexpect-230-ublk"
+    ]
+  },
+  "goadesign__goa-3127": {
+    "name": "swb-goadesign-goa-3127",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-goadesign-goa:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-goadesign-goa-3127",
+      "swb-goadesign-goa-3127-ublk"
+    ]
+  },
+  "goadesign__goa-3497": {
+    "name": "swb-goadesign-goa-3497",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-goadesign-goa:3497-e41215d",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-goadesign-goa-3497",
+      "swb-goadesign-goa-3497-ublk"
+    ]
+  },
+  "googleapis__java-storage-2661": {
+    "name": "swb-googleapis-java-storage-2661",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-googleapis-java-storage:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-googleapis-java-storage-2661",
+      "swb-googleapis-java-storage-2661-ublk"
+    ]
+  },
+  "hetznercloud__hcloud-go-45": {
+    "name": "swb-hetznercloud-hcloud-go-45",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-hetznercloud-hcloud-go:45-482fc40",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-hetznercloud-hcloud-go-45",
+      "swb-hetznercloud-hcloud-go-45-ublk"
+    ]
+  },
+  "hipparchus-math__hipparchus-266": {
+    "name": "swb-hipparchus-math-hipparchus-266",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-hipparchus-math-hipparchus:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-hipparchus-math-hipparchus-266",
+      "swb-hipparchus-math-hipparchus-266-ublk"
+    ]
+  },
+  "jhipster__generator-jhipster-9405": {
+    "name": "swb-jhipster-generator-jhipster-9405",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-jhipster-generator-jhipster:9405-637aafb",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-jhipster-generator-jhipster-9405",
+      "swb-jhipster-generator-jhipster-9405-ublk"
+    ]
+  },
+  "ktsn__vuex-smart-module-243": {
+    "name": "swb-ktsn-vuex-smart-module-243",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-ktsn-vuex-smart-module:243-4edbc13",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-ktsn-vuex-smart-module-243",
+      "swb-ktsn-vuex-smart-module-243-ublk"
+    ]
+  },
+  "kubernetes-sigs__kwok-144": {
+    "name": "swb-kubernetes-sigs-kwok-144",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-kubernetes-sigs-kwok:144-8c0fd3e",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-kubernetes-sigs-kwok-144",
+      "swb-kubernetes-sigs-kwok-144-ublk"
+    ]
+  },
+  "lingui__js-lingui-807": {
+    "name": "swb-lingui-js-lingui-807",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-lingui-js-lingui:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-lingui-js-lingui-807",
+      "swb-lingui-js-lingui-807-ublk"
+    ]
+  },
+  "microsoft__mssql-jdbc-1838": {
+    "name": "swb-microsoft-mssql-jdbc-1838",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-microsoft-mssql-jdbc:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-microsoft-mssql-jdbc-1838",
+      "swb-microsoft-mssql-jdbc-1838-ublk"
+    ]
+  },
+  "mmcdole__gofeed-259": {
+    "name": "swb-mmcdole-gofeed-259",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-mmcdole-gofeed:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-mmcdole-gofeed-259",
+      "swb-mmcdole-gofeed-259-ublk"
+    ]
+  },
+  "moov-io__customers-275": {
+    "name": "swb-moov-io-customers-275",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-moov-io-customers:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-moov-io-customers-275",
+      "swb-moov-io-customers-275-ublk"
+    ]
+  },
+  "nats-io__nats-server-4298": {
+    "name": "swb-nats-io-nats-server-4298",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-nats-io-nats-server:4298-37d3220",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-nats-io-nats-server-4298",
+      "swb-nats-io-nats-server-4298-ublk"
+    ]
+  },
+  "nats-io__nats-server-5783": {
+    "name": "swb-nats-io-nats-server-5783",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-nats-io-nats-server:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-nats-io-nats-server-5783",
+      "swb-nats-io-nats-server-5783-ublk"
+    ]
+  },
+  "ontodev__robot-1225": {
+    "name": "swb-ontodev-robot-1225",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-ontodev-robot:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-ontodev-robot-1225",
+      "swb-ontodev-robot-1225-ublk"
+    ]
+  },
+  "openrefine__openrefine-6161": {
+    "name": "swb-openrefine-openrefine-6161",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-openrefine-openrefine:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-openrefine-openrefine-6161",
+      "swb-openrefine-openrefine-6161-ublk"
+    ]
+  },
+  "openrefine__openrefine-7176": {
+    "name": "swb-openrefine-openrefine-7176",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-openrefine-openrefine:7176-d92d8e5",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-openrefine-openrefine-7176",
+      "swb-openrefine-openrefine-7176-ublk"
+    ]
+  },
+  "opossum-tool__opossumui-2503": {
+    "name": "swb-opossum-tool-opossumui-2503",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-opossum-tool-opossumui:2503-0da6d46",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-opossum-tool-opossumui-2503",
+      "swb-opossum-tool-opossumui-2503-ublk"
+    ]
+  },
+  "ota-meshi__eslint-plugin-regexp-285": {
+    "name": "swb-ota-meshi-eslint-plugin-regexp-285",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-ota-meshi-eslint-plugin-regexp:285-0eced9d",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-ota-meshi-eslint-plugin-regexp-285",
+      "swb-ota-meshi-eslint-plugin-regexp-285-ublk"
+    ]
+  },
+  "ota-meshi__eslint-plugin-svelte-302": {
+    "name": "swb-ota-meshi-eslint-plugin-svelte-302",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-ota-meshi-eslint-plugin-svelte:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-ota-meshi-eslint-plugin-svelte-302",
+      "swb-ota-meshi-eslint-plugin-svelte-302-ublk"
+    ]
+  },
+  "plexsystems__konstraint-275": {
+    "name": "swb-plexsystems-konstraint-275",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-plexsystems-konstraint:275-2113156",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-plexsystems-konstraint-275",
+      "swb-plexsystems-konstraint-275-ublk"
+    ]
+  },
+  "primefaces__primefaces-8980": {
+    "name": "swb-primefaces-primefaces-8980",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-primefaces-primefaces:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-primefaces-primefaces-8980",
+      "swb-primefaces-primefaces-8980-ublk"
+    ]
+  },
+  "promptfoo__promptfoo-88": {
+    "name": "swb-promptfoo-promptfoo-88",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-promptfoo-promptfoo:88-8de6e12",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-promptfoo-promptfoo-88",
+      "swb-promptfoo-promptfoo-88-ublk"
+    ]
+  },
+  "rancher-sandbox__cluster-api-provider-rke2-115": {
+    "name": "swb-rancher-sandbox-cluster-api-provider-rke2-115",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-rancher-sandbox-cluster-api-provider-rke2:115-e9f3693",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-rancher-sandbox-cluster-api-provider-rke2-115",
+      "swb-rancher-sandbox-cluster-api-provider-rke2-115-ublk"
+    ]
+  },
+  "rs__zerolog-663": {
+    "name": "swb-rs-zerolog-663",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-rs-zerolog:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-rs-zerolog-663",
+      "swb-rs-zerolog-663-ublk"
+    ]
+  },
+  "spoonlabs__gumtree-spoon-ast-diff-182": {
+    "name": "swb-spoonlabs-gumtree-spoon-ast-diff-182",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-spoonlabs-gumtree-spoon-ast-diff:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-spoonlabs-gumtree-spoon-ast-diff-182",
+      "swb-spoonlabs-gumtree-spoon-ast-diff-182-ublk"
+    ]
+  },
+  "tikv__pd-5480": {
+    "name": "swb-tikv-pd-5480",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-tikv-pd:5480-d269010",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-tikv-pd-5480",
+      "swb-tikv-pd-5480-ublk"
+    ]
+  },
+  "triggermesh__aws-event-sources-152": {
+    "name": "swb-triggermesh-aws-event-sources-152",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-triggermesh-aws-event-sources:152-12fb626",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-triggermesh-aws-event-sources-152",
+      "swb-triggermesh-aws-event-sources-152-ublk"
+    ]
+  },
+  "typescript-eslint__tslint-to-eslint-config-712": {
+    "name": "swb-typescript-eslint-tslint-to-eslint-config-712",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-typescript-eslint-tslint-to-eslint-config:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-typescript-eslint-tslint-to-eslint-config-712",
+      "swb-typescript-eslint-tslint-to-eslint-config-712-ublk"
+    ]
+  },
+  "vaskoz__dailycodingproblem-go-562": {
+    "name": "swb-vaskoz-dailycodingproblem-go-562",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-vaskoz-dailycodingproblem-go:562-ae3c2bd",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-vaskoz-dailycodingproblem-go-562",
+      "swb-vaskoz-dailycodingproblem-go-562-ublk"
+    ]
+  },
+  "vaskoz__dailycodingproblem-go-653": {
+    "name": "swb-vaskoz-dailycodingproblem-go-653",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-vaskoz-dailycodingproblem-go:653-6dd851b",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-vaskoz-dailycodingproblem-go-653",
+      "swb-vaskoz-dailycodingproblem-go-653-ublk"
+    ]
+  },
+  "wikidata__wikidata-toolkit-717": {
+    "name": "swb-wikidata-wikidata-toolkit-717",
+    "image": "swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/swerebench-x86-wikidata-wikidata-toolkit:v1.0.0",
+    "memory": "4G",
+    "overlay_pool": "4G",
+    "modes": "ublk,daxfs",
+    "templates": [
+      "swb-wikidata-wikidata-toolkit-717",
+      "swb-wikidata-wikidata-toolkit-717-ublk"
+    ]
   }
 }
