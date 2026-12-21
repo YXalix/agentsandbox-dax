@@ -144,7 +144,8 @@ def run(argv=None) -> None:
         )
         need(1 * MIB <= paid <= 8 * MIB, "faulting 256 MiB did not cost the expected ~4 MiB of struct pages")
         need(points["fault"] - points["again"] < MIB, "the second pass over the same pages paid again")
-        need(points["boot"] - points["write"] < 8 * MIB, "mkfs, mount and a DAX write cost more than 8 MiB")
+        need(points["boot"] - points["write"] < 8 * MIB,
+            f"mkfs, mount and a DAX write cost {points['boot'] - points['write'] / MIB:.1f} MiB (> 8 MiB)")
         if baseline:
             classic = per_gib(baseline, work)
             gain = (classic - shared) * extra
