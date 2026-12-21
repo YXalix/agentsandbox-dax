@@ -180,6 +180,12 @@ found:
 			inode->i_link = target;
 		}
 		break;
+	case S_IFIFO:
+	case S_IFSOCK:
+		/* Inert markers created through ->mknod; FIFO opens need
+		 * def_fifo_fops, sockets are never opened at all. */
+		init_special_inode(inode, mode, 0);
+		break;
 	default:
 		break;
 	}

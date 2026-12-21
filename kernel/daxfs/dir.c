@@ -153,6 +153,31 @@ static int daxfs_create(struct mnt_idmap *idmap,
 	return ret;
 }
 
+/*
+ * Socket and FIFO inodes are inert markers: no data blocks and no device
+ * number, so the overlay entry (mode + zero size) is all they need — the
+ * same shape __daxfs_create() already writes.  Without ->mknod, unix_bind()
+ * gets -EPERM from the VFS and Xorg cannot create /tmp/.X11-unix/X0, which
+ * breaks OSWorld's prepare.sh on a daxfs root.  Character/block devices
+ * need an rdev field the on-disk format does not have; keep rejecting them.
+ */
+static int daxfs_mknod(struct mnt_idmap *idmap, struct inode *dir,
+		       struct dentry *dentry, umode_t mode, dev_t rdev)
+{
+	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
+	int ret;
+
+	if (!info->overlay)
+		return -EROFS;
+	if (rdev || (!S_ISSOCK(mode) && !S_ISFIFO(mode)))
+		return -EPERM;
+
+	daxfs_ovl_lock(info);
+	ret = __daxfs_create(idmap, dir, dentry, mode);
+	daxfs_ovl_unlock(info);
+	return ret;
+}
+
 static int __daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 			struct dentry *dentry, umode_t mode)
 {
@@ -696,6 +721,7 @@ static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 const struct inode_operations daxfs_dir_inode_ops = {
 	.lookup		= daxfs_lookup,
 	.create		= daxfs_create,
+	.mknod		= daxfs_mknod,
 	.mkdir		= daxfs_mkdir,
 	.link		= daxfs_link,
 	.unlink		= daxfs_unlink,
