@@ -1,10 +1,10 @@
 """Host-side sampling for a replay/bench run: one CSV row per interval.
 
-A background thread reads /proc/meminfo, every QEMU of this service
-(descendants of the serve pid) and their smaps, classifying each VMA
-by its memory-backend-file id (mem/pmem/upmem/daxdata), and runs
-fincore over the template images and the live sandboxes' COW files.
-RSS double-counts shared pages, PSS apportions them — cross-mode
+A background thread reads /proc/meminfo and /proc/stat, every QEMU of this
+service (descendants of the serve pid) and their smaps, classifying each VMA
+by its memory-backend-file id (mem/pmem/upmem/daxdata), the asdax-ublk-daemon
+CPU, and runs fincore over the template images and the live sandboxes' COW
+files.  RSS double-counts shared pages, PSS apportions them — cross-mode
 totals are judged on QEMU PSS.
 """
 import csv
@@ -16,6 +16,35 @@ from pathlib import Path
 
 from .common import QEMU_MEMORY_FIELDS, now_iso
 from lab.arch import arch as guest_arch
+
+HOST_CPU_FIELDS = (
+    "host_cpu_count",
+    "host_cpu_total_delta",
+    "host_cpu_busy_delta",
+    "host_cpu_user_delta",
+    "host_cpu_system_delta",
+    "host_cpu_iowait_delta",
+    "host_cpu_steal_delta",
+    "host_cpu_busy_pct",
+    "host_cpu_user_pct",
+    "host_cpu_system_pct",
+    "host_cpu_iowait_pct",
+    "qemu_cpu_jiffies_delta",
+    "qemu_cpu_pct",
+    "ublk_cpu_jiffies_delta",
+    "ublk_cpu_pct",
+)
+
+CPU_JIFFIES_INDEX = {
+    "user": 0,
+    "nice": 1,
+    "system": 2,
+    "idle": 3,
+    "iowait": 4,
+    "irq": 5,
+    "softirq": 6,
+    "steal": 7,
+}
 
 
 def parent_pid(pid: int) -> int | None:
@@ -77,6 +106,8 @@ class HostSampler:
         self.service_pid = service_pid
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
+        self.cpu_count = os.cpu_count() or 1
+        self._prev_cpu: tuple[list[int], int, int] | None = None
 
     def start(self) -> None:
         self.output.write_text(
@@ -91,7 +122,9 @@ class HostSampler:
             "ublk_rootfs_fincore_bytes,ublk_rootfs_cow_fincore_bytes,"
             "ublk_memory_base_fincore_bytes,ublk_memory_cow_fincore_bytes,"
             "daxfs_backing_fincore_bytes,daxfs_region_cow_fincore_bytes,"
-            "daxfs_region_base_fincore_bytes\n",
+            "daxfs_region_base_fincore_bytes,"
+            + ",".join(HOST_CPU_FIELDS)
+            + "\n",
             encoding="utf-8",
         )
         self.pagecache_output.write_text(
@@ -135,6 +168,7 @@ class HostSampler:
                 }
                 meminfo = self._meminfo()
                 qemu_memory = self._qemu_memory(processes)
+                cpu = self._cpu_sample(processes)
                 host_writer.writerow(
                     [
                         timestamp,
@@ -157,6 +191,7 @@ class HostSampler:
                         totals["daxfs_backing"],
                         totals["daxfs_region_cow"],
                         totals["daxfs_region_base"],
+                        *(cpu[name] for name in HOST_CPU_FIELDS),
                     ]
                 )
                 for kind, sandbox_id, path, fincore_bytes in pagecache_rows:
@@ -165,7 +200,8 @@ class HostSampler:
                     )
                 host_stream.flush()
                 pagecache_stream.flush()
-                self.stop_event.wait(self.interval_sec)
+                elapsed = time.time() - timestamp
+                self.stop_event.wait(max(0.05, self.interval_sec - elapsed))
 
     @staticmethod
     def _meminfo() -> dict[str, int]:
@@ -175,6 +211,87 @@ class HostSampler:
             if len(fields) >= 2 and fields[1].isdigit():
                 values[fields[0].rstrip(":")] = int(fields[1])
         return values
+
+    @staticmethod
+    def _host_cpu_jiffies() -> list[int]:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("cpu "):
+                # guest/guest_nice are already included in user/nice.
+                return [int(value) for value in line.split()[1:9]]
+        return [0] * 8
+
+    @staticmethod
+    def _proc_cpu_jiffies(pid: int) -> int:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            fields = stat[stat.rfind(") ") + 2 :].split()
+            return int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError):
+            return 0
+
+    def _ublk_daemon_pid(self) -> int | None:
+        pid_file = self.sandboxes_dir.parent / "ublk-daemon.pid"
+        candidates = []
+        try:
+            candidates.append(int(pid_file.read_text().strip()))
+        except (OSError, ValueError):
+            pass
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit():
+                candidates.append(int(entry.name))
+        seen = set()
+        for pid in candidates:
+            if pid in seen or pid == os.getpid():
+                continue
+            seen.add(pid)
+            try:
+                if os.path.basename(os.readlink(f"/proc/{pid}/exe")) == "asdax-ublk-daemon":
+                    return pid
+            except OSError:
+                continue
+        return None
+
+    def _cpu_sample(self, processes: list[tuple[int, bytes]]) -> dict[str, int | float | None]:
+        host = self._host_cpu_jiffies()
+        qemu = sum(self._proc_cpu_jiffies(pid) for pid, _ in processes)
+        ublk_pid = self._ublk_daemon_pid()
+        ublk = self._proc_cpu_jiffies(ublk_pid) if ublk_pid else 0
+        previous, self._prev_cpu = self._prev_cpu, (host, qemu, ublk)
+        empty: dict[str, int | float | None] = dict.fromkeys(HOST_CPU_FIELDS)
+        empty["host_cpu_count"] = self.cpu_count
+        if previous is None:
+            return empty
+        prev_host, prev_qemu, prev_ublk = previous
+        deltas = [max(0, cur - prev) for cur, prev in zip(host, prev_host)]
+        total = sum(deltas)
+        idle = deltas[CPU_JIFFIES_INDEX["idle"]]
+        busy = max(0, total - idle)
+        qemu_delta = max(0, qemu - prev_qemu)
+        ublk_delta = max(0, ublk - prev_ublk) if ublk_pid and prev_ublk else 0
+
+        def pct(part: int) -> float | None:
+            return round(100.0 * part / total, 3) if total > 0 else None
+
+        return {
+            "host_cpu_count": self.cpu_count,
+            "host_cpu_total_delta": total,
+            "host_cpu_busy_delta": busy,
+            "host_cpu_user_delta": deltas[CPU_JIFFIES_INDEX["user"]]
+            + deltas[CPU_JIFFIES_INDEX["nice"]],
+            "host_cpu_system_delta": deltas[CPU_JIFFIES_INDEX["system"]]
+            + deltas[CPU_JIFFIES_INDEX["irq"]]
+            + deltas[CPU_JIFFIES_INDEX["softirq"]],
+            "host_cpu_iowait_delta": deltas[CPU_JIFFIES_INDEX["iowait"]],
+            "host_cpu_steal_delta": deltas[CPU_JIFFIES_INDEX["steal"]],
+            "host_cpu_busy_pct": pct(busy),
+            "host_cpu_user_pct": pct(deltas[0] + deltas[1]),
+            "host_cpu_system_pct": pct(deltas[2] + deltas[5] + deltas[6]),
+            "host_cpu_iowait_pct": pct(deltas[4]),
+            "qemu_cpu_jiffies_delta": qemu_delta,
+            "qemu_cpu_pct": pct(qemu_delta),
+            "ublk_cpu_jiffies_delta": ublk_delta,
+            "ublk_cpu_pct": pct(ublk_delta),
+        }
 
     @staticmethod
     def _fincore_bytes(path: Path) -> int:

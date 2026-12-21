@@ -204,6 +204,10 @@ comparison.* 和 charts/：
   RSS 会重复计算共享页，PSS 按比例分摊共享页；跨 QEMU 合计 RAM PSS 才是这些 VM 的
   RAM 物理页分摊总量。summary 的 host used = MemTotal - MemAvailable（把大部分可
   回收缓存视为可用），另保留 MemTotal - MemFree。
+  CPU 列（host_cpu_* / qemu_cpu_* / ublk_cpu_*）：每 2 秒读取宿主 /proc/stat、全部
+  QEMU 与 asdax-ublk-daemon 的 /proc/<pid>/stat，记录相邻样本的 jiffies 差值与占
+  整机 CPU 容量的百分比（0–100%，同分母）。报告按 jiffies 加权求批次均值与峰值，
+  区分 guest vCPU（QEMU）与宿主块设备 I/O（ublk daemon）的 CPU 开销。
 * pagecache（fincore，单位 bytes）：pagecache-metrics.csv 以 kind/sandbox_id/path
   区分来源，各模式 kind 如下：
   - pmem：pmem_lower（模板 rootfs.erofs）、pmem_upper（每沙箱 upper-pmem.ext4）
@@ -220,11 +224,14 @@ comparison.* 和 charts/：
   三类样本数、首尾值、峰值与采样错误。非零命令退出不必然代表轨迹失败，以
   replay-result.json 顶层 succeeded 为准；只有当前请求的阶段全部成功才返回 0。
 * agent（vsock 通道，默认开，OSWORLD_AGENT_SAMPLE=0 关闭）：本工具经
-  POST /sandboxes/{id}/agent 直达 guest agent 执行 cat /proc/meminfo
-  /proc/vmstat，按 guest 采样间隔写 agent-guest-metrics.csv（meminfo 字段 +
-  vmstat 计数，envd 不暴露的原始口径）；summary 里与 envd 通道按 wall_ts
-  最近邻对齐（used/cache 差值）作为两通道等价性证据。通道失败只计数，
-  不影响阶段成败。
+  POST /sandboxes/{id}/agent 直达 guest agent 并发执行 cat /proc/meminfo
+  /proc/vmstat /proc/stat，按 guest 采样间隔写 agent-guest-metrics.csv
+  （meminfo 字段 + vmstat 计数 + guest_cpu_*_jiffies / procs_running /
+  procs_blocked / ctxt，envd 不暴露的原始口径）；报告按批次聚合 guest 整机
+  CPU busy / steal / iowait 与每 VM busy 均值/峰值，并与 envd 的 cpu_used_pct
+  及 wall_ts 最近邻对齐（used/cache 差值）作为两通道等价性证据。通道失败只
+  计数，不影响阶段成败。ab 报告额外生成 charts/cpu.svg（host/guest CPU 随
+  并发变化）与各并发档位的内存 + CPU 批次内时序图 timeseries-conc<N>.svg。
 
 可选覆盖（分阶段复用输出目录时必须保持一致）
 ============================================

@@ -20,6 +20,7 @@ import re
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from lab.arch import arch as guest_arch
 
 REQUEST_TIMEOUT_SEC = 5.0
 EXEC_LIMIT_MS = 5000
-COMMAND = "cat /proc/meminfo /proc/vmstat"
+COMMAND = "cat /proc/meminfo /proc/vmstat /proc/stat"
 
 # meminfo fields kept as columns (KiB) and vmstat counters kept raw.  A field
 # the guest kernel does not have is written empty rather than failing.
@@ -60,6 +61,17 @@ VMSTAT_FIELDS = (
     "pswpin",
     "pswpout",
 )
+CPU_FIELDS = (
+    "user",
+    "nice",
+    "system",
+    "idle",
+    "iowait",
+    "irq",
+    "softirq",
+    "steal",
+)
+STAT_FIELDS = ("procs_running", "procs_blocked", "ctxt")
 COLUMN_NAMES = (
     "timestamp",
     "wall_ts",
@@ -67,6 +79,8 @@ COLUMN_NAMES = (
     "cid",
     *(f"guest_{name.lower()}_kib" for name in MEMINFO_FIELDS),
     *(f"guest_vmstat_{name}" for name in VMSTAT_FIELDS),
+    *(f"guest_cpu_{name}_jiffies" for name in CPU_FIELDS),
+    *(f"guest_{name}" for name in STAT_FIELDS),
 )
 
 
@@ -130,12 +144,16 @@ def parse_agent_answer(stream) -> tuple[int, bytes]:
 
 
 def parse_proc_tables(text: str) -> dict[str, int]:
-    """`Key value` lines of /proc/meminfo and /proc/vmstat into one dict."""
+    """`Key value` lines of /proc/meminfo, /proc/vmstat and /proc/stat."""
     values: dict[str, int] = {}
     for line in text.splitlines():
         fields = line.split()
         if len(fields) >= 2 and fields[1].isdigit():
             values[fields[0].rstrip(":")] = int(fields[1])
+        if fields and fields[0] == "cpu" and len(fields) >= 9:
+            for name, raw in zip(CPU_FIELDS, fields[1:9]):
+                if raw.isdigit():
+                    values[f"cpu_{name}"] = int(raw)
     return values
 
 
@@ -187,31 +205,42 @@ class AgentSampler:
                 raise ValueError(f"agent command exited {code}")
             return parse_proc_tables(stdout.decode(errors="replace"))
 
+    def _fetch_safe(self, sandbox_id: str) -> dict[str, int] | Exception:
+        try:
+            return self._fetch(sandbox_id)
+        except Exception as exc:  # never fatal for a stage
+            return exc
+
     def _run(self) -> None:
-        with self.output.open("a", encoding="utf-8", newline="") as stream:
+        with (
+            self.output.open("a", encoding="utf-8", newline="") as stream,
+            ThreadPoolExecutor(max_workers=8) as pool,
+        ):
             writer = csv.writer(stream)
             while not self.stop_event.is_set():
                 started = time.time()
                 processes = qemu_processes(self.service_pid, guest_arch().qemu)
                 targets = sandbox_targets(processes)
                 self.sandbox_ids.update(targets)
-                for sandbox_id in sorted(targets):
-                    try:
-                        values = self._fetch(sandbox_id)
-                    except Exception as exc:  # never fatal for a stage
+                sandbox_ids = sorted(targets)
+                fetched = pool.map(self._fetch_safe, sandbox_ids) if sandbox_ids else ()
+                for sandbox_id, result in zip(sandbox_ids, fetched):
+                    if isinstance(result, Exception):
                         self.failed += 1
                         if self.first_error is None:
-                            self.first_error = f"{type(exc).__name__}: {exc}"
+                            self.first_error = f"{type(result).__name__}: {result}"
                         continue
                     self.ok += 1
                     writer.writerow(
                         [
-                            time.time(),
+                            started,
                             now_iso(),
                             sandbox_id,
                             targets[sandbox_id],
-                            *(values.get(name) for name in MEMINFO_FIELDS),
-                            *(values.get(name) for name in VMSTAT_FIELDS),
+                            *(result.get(name) for name in MEMINFO_FIELDS),
+                            *(result.get(name) for name in VMSTAT_FIELDS),
+                            *(result.get(f"cpu_{name}") for name in CPU_FIELDS),
+                            *(result.get(name) for name in STAT_FIELDS),
                         ]
                     )
                 stream.flush()
