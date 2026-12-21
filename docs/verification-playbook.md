@@ -185,7 +185,7 @@ sudo -E uv run --with e2b==2.46.0 python3 dev/replay.py \
 
 同轨迹在 ublk 基线与 daxfs 各跑一遍逐步对拍（rc/stdout/stderr），输出 `build/replay/runs/<轨迹>-<时间戳>/<mode>/replay-result.json` + `compare.csv`；模板缺失时按 manifest 自动构建（模板自身 build 记录见模板约束，`traces/swe-bench/README.md` 有 55 条轨迹的模板对照表）。
 
-高并发性能测试（吞吐 / ublk vs daxfs / 共享 page cache 超分收益）不用 `dev/replay.py`（单轨迹串行），走外部 `agent-workload-benchmark-suite` 的 `agent_replay` runner 对着本仓库 `asdax serve`，用 `developer bench` 固定测量窗口（首轮沙箱快进到随机中轨迹步，再开固定时长稳态窗口；SWE-bench 单条 median ≈ 20 min，不能整轨迹跑完再测）：轨迹池 55 条已全量入 `traces/swe-bench/`，模板对用 `sudo -E python3 dev/swb-templates.py` 批量构建（manifest 驱动、断点续跑），per-mode image map 与 bench 命令的完整 runbook 见 [swebench-replay.md](swebench-replay.md)。OSWorld 侧的对应入口是 `dev/osworld-smoke.py --stage ab --ab-modes ublk,daxfs`（协议见 [osworld-memory-bench.md](osworld-memory-bench.md)）。
+高并发性能测试（吞吐 / ublk vs daxfs / 共享 page cache 超分收益）不用 `dev/replay.py`（单轨迹串行），走外部 `agent-workload-benchmark-suite` 的 `agent_replay` runner（仅提供 runner 代码）对着本仓库 `asdax serve`，用 `developer bench` 固定测量窗口（首轮沙箱快进到随机中轨迹步，再开固定时长稳态窗口；SWE-bench 单条 median ≈ 20 min，不能整轨迹跑完再测）：轨迹池 55 条在 `traces/swe-bench/replays/`（`dataset.yaml` 声明布局，`--trajectory-dir traces/swe-bench` 直接可用），模板对用 `sudo -E python3 dev/swb-templates.py` 批量构建，per-mode image map 用 `python3 dev/swb-image-maps.py` 从 manifest 生成到 `build/replay/image-maps/`；完整 runbook 见 [swebench-replay.md](swebench-replay.md)。OSWorld 侧的对应入口是 `dev/osworld-smoke.py --stage ab --ab-modes ublk,daxfs`（协议见 [osworld-memory-bench.md](osworld-memory-bench.md)）。
 
 ## OSWorld 模式对比（ab 阶段）
 

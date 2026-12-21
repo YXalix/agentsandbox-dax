@@ -1,9 +1,11 @@
 # swe-bench 轨迹（自包含）
 
-仓库自带的 SWE-bench 回放轨迹池（55 条，与外部 `agent-workload-benchmark-suite`
-的 `artifacts/swe-bench` 运行集一一对应），每条轨迹经 `manifest.json` 绑定到一对
-模板（daxfs 主名 + `-ublk` 基线）及其 OCI 来源；模板的构建参数同时记录在各自
+仓库自带的 SWE-bench 回放轨迹池（`replays/` 下 55 条，与外部
+`agent-workload-benchmark-suite` 的 `artifacts/swe-bench` 运行集一一对应），每条轨迹经
+`manifest.json` 绑定到一对模板（daxfs 主名 + `-ublk` 基线）及其 OCI 来源；模板的构建参数同时记录在各自
 meta.json 的 `build` 字段里（`make rebuild-templates` 可从模板自身记录重放）。
+`dataset.yaml` 声明 `replays/` 布局，使 suite runner 的 `--trajectory-dir traces/swe-bench`
+只读取 `replays/*.replay.json`，不会把同层的 `manifest.json` 误当轨迹。
 
 构建参数（与既有模板 meta.json 记录一致）：`--memory 4G --smp 2 --disk 20G
 --accel kvm --lower ext4`，daxfs 另加 `--overlay-pool`（默认 4G）。
@@ -84,5 +86,6 @@ sudo -E uv run --with e2b==2.46.0 python3 dev/replay.py \
 
 `dev/replay.py` 是单轨迹对拍工具；高并发（N 槽位循环轨迹池、ublk vs
 daxfs、超分比例扫描）走 suite 的 `agent_replay` runner 对着本仓库的
-`asdax serve`，完整 runbook（模板批量构建、per-mode image map、
-bench 命令与并发选取）见 `docs/swebench-replay.md`。
+`asdax serve`。轨迹目录直接用本仓库 `traces/swe-bench`，per-mode image map 用
+`python3 dev/swb-image-maps.py` 从 `manifest.json` 生成到 `build/replay/image-maps/`；
+完整 runbook（模板批量构建、bench 命令与并发选取）见 `docs/swebench-replay.md`。

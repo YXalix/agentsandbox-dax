@@ -6,14 +6,21 @@
    `dev/replay.py`，同一轨迹在 ublk 与 daxfs 模板各跑一遍逐步对拍 rc/stdout/stderr，
    用法见 [../traces/swe-bench/README.md](../traces/swe-bench/README.md)。
 2. **高并发性能测试**（吞吐 / ublk vs daxfs / 共享 page cache 超分收益）：
-   本文的 runbook。55 条轨迹经外部 `agent-workload-benchmark-suite` 的
-   `agent_replay` runner 对着本仓库的 `asdax serve`，用 `developer bench`
-   固定测量窗口跑。
+   本文的 runbook。轨迹池（`traces/swe-bench/replays/`）与 per-mode image map
+   （由 `dev/swb-image-maps.py` 从 `manifest.json` 生成）都在本仓库；外部
+   `agent-workload-benchmark-suite` 只提供 `agent_replay` runner 代码，对着
+   本仓库的 `asdax serve` 用 `developer bench` 固定测量窗口跑。
 
 ## 前置
 
 - 本仓库 `make artifacts release` 已完成（`target/release/asdax` 存在）；
-  suite 检出在 `$SUITE`（本机 `/home/nashzhou/code/agent-workload-benchmark-suite`）。
+  下文用 `D` 表示本仓库检出路径，`SUITE` 表示 suite 检出路径（仅取 runner）：
+
+  ```bash
+  D=/path/to/agentsandbox-dax
+  SUITE=/path/to/agent-workload-benchmark-suite
+  ```
+
 - suite runner 依赖：
 
   ```bash
@@ -63,11 +70,21 @@ hostfwd 端口 + 一个 vsock cid），默认 20000-40000 足够。健康检查�
 
 ## 3. bench：developer bench 固定测量窗口
 
-轨迹 → 模板的绑定用 suite 侧的两份 per-mode image map（已由本仓库生成进
-suite 检出，键为 suite 轨迹池文件名）：
+轨迹 → 模板的绑定从本仓库 `traces/swe-bench/manifest.json` 生成（键为轨迹
+文件名，免 root，不改动外部 suite 检出）：
 
-- `artifacts/swe-bench/traces/image-map-asdax-daxfs.json`：→ `swb-*`
-- `artifacts/swe-bench/traces/image-map-asdax-ublk.json`：→ `swb-*-ublk`
+```bash
+python3 "$D/dev/swb-image-maps.py"          # 写入 $D/build/replay/image-maps/
+python3 "$D/dev/swb-image-maps.py" --check  # 校验已有映射与 manifest 一致
+```
+
+- `build/replay/image-maps/image-map-daxfs.json`：55 条 → `swb-*`
+- `build/replay/image-maps/image-map-ublk.json`：55 条 → `swb-*-ublk`
+- `build/replay/image-maps/image-map-verify-{daxfs,ublk}.json`：单轨迹验证集
+  （默认 `vaskoz__dailycodingproblem-go-763`，`--verify-stem` 可换）
+
+`--trajectory-dir` 直接传 `$D/traces/swe-bench`：目录内的 `dataset.yaml` 让
+runner 自动进入 `replays/` 子目录，不会把同层的 `manifest.json` 误读成轨迹。
 
 为什么用 `developer bench` 而不是 plain `bench`：SWE-bench 单条轨迹 median
 ≈ 20 min，整轨迹跑完再换下一轮（plain bench）一个 wave 数小时；developer bench
@@ -86,8 +103,8 @@ benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner develop
   --mode continuous \
   --api-url http://127.0.0.1:8000 \
   --base-count 4 --ratios 1,2 \
-  --trajectory-dir artifacts/swe-bench/traces \
-  --image-map artifacts/swe-bench/traces/image-map-asdax-daxfs.json \
+  --trajectory-dir "$D/traces/swe-bench" \
+  --image-map "$D/build/replay/image-maps/image-map-daxfs.json" \
   --prewarm-concurrency 2 \
   --warmup 30s --duration 10m \
   --no-observability-per-vm \
@@ -104,8 +121,8 @@ benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner develop
   --mode continuous \
   --api-url http://127.0.0.1:8000 \
   --base-count 4 --ratios 1,2 \
-  --trajectory-dir artifacts/swe-bench/traces \
-  --image-map artifacts/swe-bench/traces/image-map-asdax-ublk.json \
+  --trajectory-dir "$D/traces/swe-bench" \
+  --image-map "$D/build/replay/image-maps/image-map-ublk.json" \
   --prewarm-concurrency 2 \
   --warmup 30s --duration 10m \
   --no-observability-per-vm \
@@ -140,10 +157,10 @@ benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner develop
   「单轨迹调试」排查。窗口内 rc 非零不算失败——回放忠实于原轨迹（探索性
   命令的非零退出属正常），只看吞吐与资源曲线。
 - 冒烟（不建沙箱、秒级）：`developer bench --mode continuous --mock
-  --base-count 2 --ratios 1 --duration 15s ...`（同 trajetory-dir/image-map）。
+  --base-count 2 --ratios 1 --duration 15s ...`（同 trajectory-dir/image-map）。
 - image map 必须覆盖轨迹池的**每一条**轨迹（runner 拒绝未绑定的轨迹）；
-  小规模验证用 `--trajectory <单条 .replay.json>` 代替 `--trajectory-dir`
-  （配只含该条的 image map，见第 5 节的 verify map）。
+  小规模验证用 `--trajectory "$D/traces/swe-bench/replays/<stem>.replay.json"`
+  代替 `--trajectory-dir`（配 `image-map-verify-{daxfs,ublk}.json`）。
 
 ## 5. 真实验证记录（2026-12-21，x86_64 + KVM，本机）
 
@@ -153,7 +170,7 @@ benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner develop
 - **模板构建**：`sudo -E python3 dev/swb-templates.py --only vaskoz__dailycodingproblem-go-763 --force --jobs 1` 真实重建 daxfs + ublk 各 1 个（OCI lower 缓存命中，5 s/2 s，built=2 failed=0），绑定当前内核 Image（18:08）与 QEMU。
 - **serve**：`sudo -E target/release/asdax serve --listen 127.0.0.1:8000 --port-range 20000-40000`，`/health` 返回 ok；沙箱亚秒就绪（daxfs 0.98 s、ublk 0.21 s）。
 - **真实 developer bench（两组均 RC=0，trial status=ok）**：单轨迹池
-  （`--trajectory` + `image-map-verify-{daxfs,ublk}.json`）、base-count 2、
+  （`--trajectory` + `dev/swb-image-maps.py` 生成的 `image-map-verify-{daxfs,ublk}.json`）、base-count 2、
   ratio 1、窗口 5 min、warmup 30s：
   - daxfs：首轮定位 start_step=15/2（随机中点快进生效），窗口内 4 次
     assignment（2 completed + 2 关窗 interrupted，failed=0），75 步采样；
@@ -178,14 +195,14 @@ benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner develop
 ## 单轨迹调试
 
 ```bash
-E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
+(cd "$SUITE" && E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
   -m benchmark.agent_replay.runner run \
   --mode continuous \
-  --trajectory artifacts/swe-bench/traces/replays/vaskoz__dailycodingproblem-go-763.replay.json \
+  --trajectory "$D/traces/swe-bench/replays/vaskoz__dailycodingproblem-go-763.replay.json" \
   --template swb-vaskoz-dailycodingproblem-go-763 \
   --api-url http://127.0.0.1:8000 \
   --request-timeout-sec 300 --command-timeout-sec 900 \
-  --output-dir benchmark/agent_replay/report/runs/asdax-smoke
+  --output-dir benchmark/agent_replay/report/runs/asdax-smoke)
 ```
 
 期望：沙箱亚秒就绪、33 步全部执行、`replay-result.json` 里 `succeeded=true`。

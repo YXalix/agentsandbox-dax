@@ -7,12 +7,12 @@ template mode (``ublk`` baseline and ``daxfs``), then compares the two
 runs step by step (exit code + stdout + stderr) so any behavioural
 difference is attributable to the sandbox root filesystem, not the workload.
 
-The repo carries its own trajectories under ``traces/swe-bench/`` together
-with ``manifest.json``, which binds every trajectory to its template-name
-prefix, OCI image ref and overlay-pool size — the same parameters recorded
-in the templates' own meta.json ``build`` records.  Passing ``--trajectory
-<stem>`` is therefore enough; the templates themselves are built or reused
-as needed (see ``make rebuild-templates``).
+The repo carries its own trajectories under ``traces/swe-bench/replays/``
+together with ``manifest.json``, which binds every trajectory to its
+template-name prefix, OCI image ref and overlay-pool size — the same
+parameters recorded in the templates' own meta.json ``build`` records.
+Passing ``--trajectory <stem>`` is therefore enough; the templates
+themselves are built or reused as needed (see ``make rebuild-templates``).
 
 Run as root (template build and serve need ublk/mount privileges):
 
@@ -75,7 +75,7 @@ def resolve_trajectory(value: str) -> pathlib.Path:
     candidate = pathlib.Path(value)
     if candidate.is_file():
         return candidate
-    resolved = TRACES / f"{value}.replay.json"
+    resolved = TRACES / "replays" / f"{value}.replay.json"
     if resolved.is_file():
         return resolved
     sys.exit(f"error: trajectory not found: {value} (expected {resolved} or a path)")
@@ -102,7 +102,9 @@ def ensure_template(args: argparse.Namespace, mode: str) -> None:
         "--image", args.image,
         "--memory", args.memory,
         "--smp", str(args.smp),
+        "--disk", args.disk,
         "--accel", "kvm",
+        "--lower", "ext4",
         "--force",
     ]
     if mode == "daxfs":
@@ -435,6 +437,7 @@ def main() -> None:
                         help="daxfs overlay pool size (default: manifest)")
     parser.add_argument("--memory", default=None, help="guest memory (default: manifest)")
     parser.add_argument("--smp", type=int, default=2)
+    parser.add_argument("--disk", default="20G", help="writable disk capacity (default: 20G)")
     parser.add_argument("--api-port", type=int, default=8123)
     parser.add_argument("--port-base", type=int, default=26000,
                         help="host port range base for envd forwards")

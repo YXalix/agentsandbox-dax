@@ -171,3 +171,6 @@
   `traces/{swe-bench,osworld}/`（均与外部 suite 逐字节一致）；`dev/osworld-smoke.py` 默认读
   `traces/osworld/`（`--traces-dir`/`OSWORLD_TRACES_DIR` 可覆盖），镜像位置参数可省略（按 guest 架构取
   `traces/osworld/manifest.json`），外部 `agent-workload-benchmark-suite` 只提供 `agent_replay` runner 代码。
+  SWE-bench 轨迹在 `traces/swe-bench/replays/`（`dataset.yaml` 声明布局，避免 runner 把同层 `manifest.json`
+  当轨迹），高并发 bench 的 per-mode image map 用 `python3 dev/swb-image-maps.py` 从 `manifest.json` 生成到
+  `build/replay/image-maps/`（`--check` 校验），不要手改外部 suite `artifacts/` 下的副本。
