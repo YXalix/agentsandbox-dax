@@ -1,6 +1,6 @@
 # 内核与 QEMU 补丁说明
 
-`patches/kernel/`（上游系列 0001–0005 + daxfs 挂接 0006）与 `patches/qemu/` 的内容、适配点与验证方法。补丁机制本身（stamp、reset+重放、格式要求）见 AGENTS.md「构建与补丁机制」。
+`patches/kernel/`（上游系列 0001–0005 + daxfs 挂接 0006 + vmemmap 物化计数 0007）与 `patches/qemu/` 的内容、适配点与验证方法。补丁机制本身（stamp、reset+重放、格式要求）见 AGENTS.md「构建与补丁机制」。
 
 ## FS-DAX pmem 共享 vmemmap（上游系列 1157080）
 
@@ -14,7 +14,11 @@ x86_64 侧：`0002` 内置 `select ARCH_SUPPORTS_VMEMMAP_REMAP if X86_64`，`000
 
 需要 QEMU 侧有 virtio-pmem 设备：`patches/qemu/0001-arm-virt-select-virtio-pmem-supported.patch` 给 `virt` 机器补上 `VIRTIO_PMEM_SUPPORTED`（上游只有 i386/pc 选了它），否则 aarch64-softmmu 编不出 `virtio-pmem-pci`。改完跑 `make qemu` 重建。
 
-用 `make pmem-smoke`（= `python3 -m lab.tests.pmem_vmemmap`，TCG 即可）对比：guest 挂 2 GiB virtio-pmem，mkfs 后 `-o dax` 挂载 ext2（busybox 无 ext4 mkfs；内核 `EXT4_USE_FOR_EXT2` 让 ext4 驱动接管），先量注册后的 `MemFree`，再用 mmap 触发 256 MiB 的 DAX 缺页（块 IO 不走 fault 路径，不物化 vmemmap）。TCG 实测：共享内核注册后比经典内核多出约 32 MiB 空闲内存（等于 2 GiB pmem 的 struct page 全量 vmemmap），256 MiB 缺页时共享内核额外付出约 4 MiB 元数据物化加页表（缺页 64 MiB 时 dmesg 可见 256 次 `materialized`，物化粒度 256 KiB/页），基线为 0；两个内核的 256 MiB 读写 md5 一致，无内核告警。`MemFree` 净值会被并发回写/回收噪声抵消，做定量时建议配合 `dmesg` 物化计数。基线内核用 `scripts/kernel-ab.sh 0005` 一键生成（存于 `build/ab/0005-*/Image`，随后自动还原规范内核）。收益取决于工作集稀疏程度：不缺页的部分不付 struct page 成本，每 guest 最多省 16 KiB/MiB × pmem 大小。
+用 `make pmem-smoke`（= `python3 -m lab.tests.pmem_vmemmap`，TCG 即可）对比：guest 挂 2 GiB virtio-pmem，mkfs 后 `-o dax` 挂载 ext2（busybox 无 ext4 mkfs；内核 `EXT4_USE_FOR_EXT2` 让 ext4 驱动接管），先量注册后的 `MemFree`，再用 mmap 触发 256 MiB 的 DAX 缺页（块 IO 不走 fault 路径，不物化 vmemmap）。TCG 实测：共享内核注册后比经典内核多出约 32 MiB 空闲内存（等于 2 GiB pmem 的 struct page 全量 vmemmap），256 MiB 缺页时共享内核额外付出约 4 MiB 元数据物化加页表，基线为 0；两个内核的 256 MiB 读写 md5 一致，无内核告警。`MemFree` 净值会被并发回写/回收噪声抵消，做定量时用 0007 加的 `/proc/vmstat` 计数器 `vmemmap_materialized`（每次真实物化 +1，无采样抖动）。基线内核用 `scripts/kernel-ab.sh 0005` 一键生成（存于 `build/ab/0005-*/Image`，随后自动还原规范内核）。收益取决于工作集稀疏程度：不缺页的部分不付 struct page 成本，每 guest 最多省 16 KiB/MiB × pmem 大小。
+
+## vmemmap 物化计数（0007）
+
+`patches/kernel/0007` 给补丁 0004 的 `__vmemmap_materialize_page()` 挂了一个 vm_event 计数器（`/proc/vmstat` 的 `vmemmap_materialized`）：只有真正替换共享只读 vmemmap PTE（分配私有页 + set_pte）才计数，CAS 竞争失败/已物化早退不计。为什么值得一个补丁：物化页永不释放，但此前唯一可观测效果是全局 MemFree 几 MiB 的抖动——与 KASLR/slab 噪声不可区分，pmem-vmemmap 套件只能靠带阈值的 MemFree 采样凑合（出现过同二进制 FAIL↔PASS 翻转）。有了精确计数后断言直接落在机制上：写路径 0 物化（数据直拷进 pmem；只有 ext2 元数据块走块设备 page cache 被弄脏时才物化其 struct page，同步后单文件 ≤ 8 页）、整文件首遍 mmap 恰为 文件大小/256 KiB（+ ≤8 页元数据，首文件 +1）、二遍 +0、原地覆盖 +0。TCG/x86 均可用。
 
 ## DAX invalidate refcount 告警
 

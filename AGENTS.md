@@ -107,7 +107,7 @@
   restore 要三件事齐备：`x-ignore-shared` capability → `migrate-incoming` → RAM backend 预填模板
   `memory.raw` 内容（空文件直接 FPAC Oops）。
 - 测内存增量：`MemFree` 净值会被回写/回收噪声抵消；读数前 `sync; echo 3 > /proc/sys/vm/drop_caches`，定
-  量结论用 dmesg 计数（如 vmemmap `materialized` 条数）。块 IO 不走 fault 路径，验证 FS-DAX 物化必须
+  量结论用 /proc/vmstat 计数器（补丁 0007 的 `vmemmap_materialized`，每次真实物化 +1，无采样抖动）。块 IO 不走 fault 路径，验证 FS-DAX 物化必须
   mmap 触发。`/proc/meminfo` 的 `Cached` **不含块设备 page cache**：buffered 块读要同时看 `Buffers`、
   `MemFree` 与 `/proc/vmstat` 的 `nr_file_pages`；guest 常驻 `Cached` 大头是 initramfs tmpfs（
   `/agentenv/envd` ~15 MiB + busybox）。
