@@ -11,7 +11,7 @@
 - **宿主 sudo 免密**（`sudo -n` 直接可用，NOPASSWD 全量）：root 集 `make smoke-all` 的 sudo 重入、ublk/
   loop 挂载、cpupower 等都由 agent 自己跑，**不要把 root 步骤留给用户手动执行**。宿主 CPU governor 日常
   powersave（intel_pstate active + HWP，i5-14600KF 6P+8E）：**基准/ab/性能对比前**先
-  `sudo -n sh -c 'echo performance > /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor'`
+  `sudo -n sh -c 'for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$f"; done'`（`sh` 下 `> glob` 多文件展开会报 ambiguous redirect/ENOENT）
   （短命令的 HWP 爬升窗、E-core 偏置和 run 间频率驻留都会污染计时，microbench 尤其敏感）。
 - **x86_64 guest 的 QEMU 形状**（`GuestArch`，`crates/asdax/src/qemu.rs`）：`-M pc` + **`-nodefaults`**
   + 串口 `console=ttyS0`（gate 读 `ttyS1`，mkinitramfs 按架构把设备名写进 stage 的 `/agentenv/gate-tty`）
