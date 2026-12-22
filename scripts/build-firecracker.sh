@@ -13,12 +13,26 @@
 #
 # Release builds target <arch>-unknown-linux-musl so the binary is statically
 # linked and picks up resources/seccomp/<target>.json (the GNU target falls
-# back to an empty seccomp policy).  Toolchain selection in find_musl_gcc, in
-# priority order: $CC_<target>, cross/musl gcc on PATH, a native musl prefix
-# ($MUSL_PREFIX, /usr/local/musl, /opt/musl), and finally a pinned Bootlin
-# musl toolchain fetched into build/toolchain/ -- the Bootlin tarballs are
-# x86-64-hosted binaries, so that fallback only works on x86-64 hosts (on
-# other hosts build a native musl from source instead).
+# back to an empty seccomp policy).  Everything the build needs is provisioned
+# on demand into build/toolchain/, no root required:
+#
+# * musl-gcc, in find_musl_gcc priority order: $CC_<target>, cross/musl gcc on
+#   PATH, a native musl prefix ($MUSL_PREFIX, /usr/local/musl, /opt/musl), a
+#   pinned Bootlin musl toolchain (x86-64 hosts only -- the tarballs are
+#   x86-64-hosted binaries), and finally musl built from source into
+#   build/toolchain/musl-native when the guest arch matches the host.
+# * kernel UAPI headers: native musl sysroots ship only libc headers (the
+#   wrapper specs run -nostdinc) but userfaultfd-sys et al. need linux/*.h.
+#   build/toolchain/musl-native gets them via `make headers_install` from the
+#   pinned kernel tarball; a foreign musl (e.g. a distro package) falls back
+#   to -idirafter /usr/include on CFLAGS_<target> when the host has
+#   kernel-headers (idirafter keeps musl/gcc headers ahead of glibc's);
+#   Bootlin sysroots bundle their own UAPI and pass the probe untouched.
+# * libseccomp >= 2.6 (seccomp_export_bpf_mem): seccompiler's build script
+#   unconditionally links -L/usr/local/lib -lseccomp for the HOST build.  If
+#   the host cannot resolve the symbol, the pinned release tarball is built
+#   into build/toolchain/libseccomp and exposed via RUSTFLAGS=-L (link time)
+#   plus LD_LIBRARY_PATH (runtime lookup of the build scripts).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,6 +43,20 @@ FIRECRACKER_REF="${FIRECRACKER_REF:-v1.19.0}"
 PATCHES_DIR="${FIRECRACKER_PATCHES_DIR:-$ROOT/patches/firecracker}"
 JOBS="${JOBS:-4}"
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+
+# Provisioned from source when the host has no musl gcc (v1.2.6 tag on the
+# github.com/kraj/musl mirror; the commit id pins the content).
+MUSL_VERSION=1.2.6
+MUSL_COMMIT=9fa28ece75d8a2191de7c5bb53bed224c5947417
+# Release tarball (pre-generated configure, no autotools/gperf needed); hash
+# of the official github.com/seccomp/libseccomp release download.
+SECCOMP_VERSION=2.6.2
+SECCOMP_SHA256=6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42
+SECCOMP_URL="https://github.com/seccomp/libseccomp/releases/download/v${SECCOMP_VERSION}/libseccomp-${SECCOMP_VERSION}.tar.gz"
+# Keep in sync with scripts/build-kernel.sh: only used for `make headers_install`.
+KERNEL_VERSION="${KERNEL_VERSION:-7.3.8}"
+KERNEL_SHA256="${KERNEL_SHA256:-92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec}"
+KERNEL_URL="${KERNEL_URL:-https://mirrors.ustc.edu.cn/kernel.org/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz}"
 
 REPO_DIR="$ROOT/build/dl/firecracker.git"
 WORK="$ROOT/build/firecracker"
@@ -72,6 +100,69 @@ fi
 
 "$ROOT/scripts/apply-patches.sh" "$WORK" "$PATCHES_DIR" "$STAMP"
 
+# Does the given musl-gcc resolve kernel UAPI headers on its own?
+musl_has_uapi() {
+    printf '#include <linux/types.h>\n' | "$1" -E -x c - >/dev/null 2>&1
+}
+
+# curl to <dest>.download, verify the pinned sha256, move into place: a
+# failed check never leaves an archive at <dest>.
+fetch_pinned() {  # <url> <sha256> <dest>
+    local url="$1" sha256="$2" dest="$3"
+    echo "### fetching $(basename "$dest")" >&2
+    curl -fsSL --retry 3 -o "$dest.download" "$url"
+    echo "$sha256  $dest.download" | sha256sum -c - >&2
+    mv "$dest.download" "$dest"
+}
+
+# Native musl built from the pinned mirror commit into build/toolchain/
+# (no root) -- the Bootlin fallback below cannot run on non-x86-64 hosts.
+build_native_musl() {
+    local prefix="$ROOT/build/toolchain/musl-native"
+    if [ -x "$prefix/bin/musl-gcc" ]; then
+        printf '%s\n' "$prefix/bin/musl-gcc"
+        return
+    fi
+    local src="$ROOT/build/toolchain/musl-$MUSL_VERSION-src"
+    local bld="$ROOT/build/toolchain/musl-$MUSL_VERSION-build"
+    local cc; cc="$(command -v gcc || command -v cc)"
+    if [ ! -f "$src/Makefile" ]; then
+        echo "### fetching musl $MUSL_VERSION ($MUSL_COMMIT) from github.com/kraj/musl" >&2
+        rm -rf "$src"
+        git clone -q --depth 1 --branch "v$MUSL_VERSION" https://github.com/kraj/musl "$src"
+        [ "$(git -C "$src" rev-parse HEAD)" = "$MUSL_COMMIT" ] ||
+            { echo "### musl mirror commit mismatch, refusing to build" >&2; exit 1; }
+    fi
+    mkdir -p "$bld"
+    # find_musl_gcc runs under command substitution: everything but the final
+    # gcc path must stay off stdout (>&2).
+    (cd "$bld" && CC="$cc" "$src/configure" --prefix="$prefix") >&2
+    make -C "$bld" -j"$JOBS" >&2
+    make -C "$bld" install >&2
+    printf '%s\n' "$prefix/bin/musl-gcc"
+}
+
+# Kernel UAPI headers into a writable musl prefix (kernel arch spellings
+# differ from the guest arch).
+install_kernel_uapi() {  # <musl prefix>
+    local prefix="$1" archive src bld karch
+    case "$GUEST_ARCH" in
+        x86_64) karch=x86_64 ;;
+        aarch64) karch=arm64 ;;
+    esac
+    archive="$ROOT/build/dl/linux-$KERNEL_VERSION.tar.xz"
+    [ -f "$archive" ] || fetch_pinned "$KERNEL_URL" "$KERNEL_SHA256" "$archive"
+    src="$ROOT/build/toolchain/linux-$KERNEL_VERSION-headers-src"
+    bld="$ROOT/build/toolchain/linux-$KERNEL_VERSION-headers-build"
+    if [ ! -f "$src/Makefile" ]; then
+        echo "### extracting kernel source for UAPI headers" >&2
+        rm -rf "$src" "$bld"
+        mkdir -p "$src"
+        tar -xJf "$archive" -C "$src" --strip-components=1
+    fi
+    make -C "$src" O="$bld" ARCH="$karch" INSTALL_HDR_PATH="$prefix" headers_install
+}
+
 find_musl_gcc() {
     local var="CC_$T"
     if [ -n "${!var:-}" ]; then
@@ -102,12 +193,14 @@ find_musl_gcc() {
         fi
     done
     if [ "$(uname -m)" != x86_64 ]; then
+        if [ "$GUEST_ARCH" = "$(uname -m)" ]; then
+            build_native_musl
+            return
+        fi
         {
-            echo "### no usable musl-gcc on PATH and Bootlin toolchains are x86-64-hosted"
-            echo "### binaries that cannot run on a $(uname -m) host. Build a native musl:"
-            echo '###   curl -fsSL https://musl.libc.org/releases/musl-1.2.5.tar.gz | tar xz'
-            echo '###   (cd musl-1.2.5 && ./configure --prefix=/usr/local/musl && make -j"$(nproc)" && make install)'
-            echo "### or set MUSL_PREFIX to an existing native musl prefix"
+            echo "### no usable musl-gcc: Bootlin toolchains are x86-64-hosted and cannot run"
+            echo "### on a $(uname -m) host, and a native musl cannot serve a $GUEST_ARCH guest."
+            echo "### install a ${GUEST_ARCH}-linux-musl-gcc or set CC_$T / MUSL_PREFIX"
         } >&2
         exit 1
     fi
@@ -144,8 +237,32 @@ find_musl_gcc() {
 }
 
 MUSL_GCC="$(find_musl_gcc)"
-TC_BIN="$(dirname "$MUSL_GCC")"
 TC_PREFIX="${MUSL_GCC%-gcc}"
+
+# Kernel UAPI probe: complete our own musl-native sysroot in place via
+# headers_install; a foreign musl falls back to -idirafter /usr/include
+# (rationale in the file header).
+extra_cflags=""
+if ! musl_has_uapi "$MUSL_GCC"; then
+    case "$MUSL_GCC" in
+        "$ROOT"/build/toolchain/musl-native/*)
+            install_kernel_uapi "$(cd "$(dirname "$MUSL_GCC")/.." && pwd)"
+            musl_has_uapi "$MUSL_GCC" ||
+                { echo "### kernel UAPI headers_install did not fix the musl sysroot" >&2; exit 1; }
+            echo "### installed kernel UAPI headers into build/toolchain/musl-native"
+            ;;
+        *)
+            if [ -f /usr/include/linux/types.h ]; then
+                extra_cflags="-idirafter /usr/include"
+                echo "### musl sysroot lacks kernel UAPI; using -idirafter /usr/include"
+            else
+                echo "### $MUSL_GCC cannot find <linux/types.h> and /usr/include has no kernel-headers" >&2
+                echo "### install kernel-headers or point CC_$T at a sysroot with kernel UAPI" >&2
+                exit 1
+            fi
+            ;;
+    esac
+fi
 
 if command -v rustup >/dev/null 2>&1; then
     if ! rustup target list --installed --toolchain "$RUSTUP_TOOLCHAIN" | grep -qx "$TARGET"; then
@@ -156,6 +273,11 @@ fi
 export "CC_$T=$MUSL_GCC"
 export "CMAKE_C_COMPILER_$T=$MUSL_GCC"
 export "CARGO_TARGET_${TU}_LINKER=$MUSL_GCC"
+if [ -n "$extra_cflags" ]; then
+    # cc-crate build scripts honor CFLAGS_<target-normalized> (user values win).
+    local_cflags_var="CFLAGS_$T"
+    export "$local_cflags_var=${!local_cflags_var:+${!local_cflags_var} }$extra_cflags"
+fi
 # A native musl install ships only bin/musl-gcc; skip prefix-derived g++ (no
 # C++ sources in the Firecracker dep tree) and use host binutils for the rest
 # (same-arch objects). Bootlin prefixes provide all of these.
@@ -167,6 +289,40 @@ if [ -x "$TC_PREFIX-ar" ]; then
 else
     export "AR_$T=ar" "RANLIB_$T=ranlib"
 fi
+
+# seccompiler's build script links the HOST against libseccomp unconditionally
+# (-L/usr/local/lib) and references seccomp_export_bpf_mem (libseccomp >= 2.6;
+# distros still ship 2.5.x).  When the host cannot resolve the symbol, build
+# the pinned release tarball into build/toolchain/ and expose it to every
+# rustc link via RUSTFLAGS (build scripts included; the final musl binary
+# drops the references with --gc-sections and stays static).
+seccomp_prefix="$ROOT/build/toolchain/libseccomp"
+host_cc="$(command -v cc || command -v gcc)"
+seccomp_probe="$ROOT/build/.seccomp-probe"
+cat > "$seccomp_probe.c" <<'EOF'
+extern int seccomp_export_bpf_mem(void);
+int main(void) { return seccomp_export_bpf_mem(0) == 0; }
+EOF
+if ! "$host_cc" "$seccomp_probe.c" -o "$seccomp_probe.bin" -L/usr/local/lib -lseccomp >/dev/null 2>&1; then
+    if [ ! -x "$seccomp_prefix/lib/libseccomp.so" ]; then
+        archive="$ROOT/build/dl/libseccomp-$SECCOMP_VERSION.tar.gz"
+        [ -f "$archive" ] || fetch_pinned "$SECCOMP_URL" "$SECCOMP_SHA256" "$archive"
+        src="$ROOT/build/toolchain/libseccomp-$SECCOMP_VERSION-src"
+        rm -rf "$src" "$src-build"
+        mkdir -p "$src"
+        tar -xzf "$archive" -C "$src" --strip-components=1
+        mkdir -p "$src-build"
+        (cd "$src-build" && "$src/configure" --prefix="$seccomp_prefix" &&
+            make -j"$JOBS" && make install)
+    fi
+    echo "### host libseccomp lacks seccomp_export_bpf_mem; using $seccomp_prefix/lib"
+    # -L covers the link; LD_LIBRARY_PATH covers the runtime lookup of the
+    # host build scripts (their DT_NEEDED libseccomp.so.2 would otherwise
+    # resolve to the distro's older copy via the ldconfig cache).
+    export RUSTFLAGS="${RUSTFLAGS:-} -L $seccomp_prefix/lib"
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$seccomp_prefix/lib"
+fi
+rm -f "$seccomp_probe.c" "$seccomp_probe.bin"
 
 (
     cd "$WORK"

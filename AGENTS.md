@@ -91,9 +91,22 @@
   seccomp 策略；GNU target 会回退到空 seccomp），`cmp -s` 安装到 `build/bin/firecracker`。
   **Bootlin tarball 是 x86-64 宿主二进制**：非 x86_64 宿主（如在 aarch64 机器上原生构建）拉来也跑不了
   （Exec format error）。`find_musl_gcc` 顺序：`CC_<target>` 环境变量 → PATH 上的 cross/musl gcc →
-  原生 musl 前缀（`$MUSL_PREFIX`、`/usr/local/musl`、`/opt/musl` 的 `bin/musl-gcc`）→ 仅 x86_64 宿主
-  才回退 Bootlin，其他宿主缺原生 musl 时报错退出并给出源码安装指引（原生 musl 只带 `musl-gcc`，
-  AR/RANLIB 自动回退宿主 binutils，无 C++ 源不需要 g++）。
+  原生 musl 前缀（`$MUSL_PREFIX`、`/usr/local/musl`、`/opt/musl` 的 `bin/musl-gcc`）→ x86_64 宿主
+  回退 Bootlin；**其余宿主缺 musl gcc 时脚本自举**：guest 架构 = 宿主架构时自动从 pinned mirror
+  commit（kraj/musl 的 v1.2.6，`MUSL_COMMIT`）构建 native musl 到 `build/toolchain/musl-native`
+  （免 root；原生 musl 只带 `musl-gcc`，AR/RANLIB 自动回退宿主 binutils，无 C++ 源不需要 g++），
+  跨 guest 架构（如 aarch64 宿主构建 x86_64 guest）仍报错退出。
+  native musl 的 specs 强制 `-nostdinc`、sysroot 无 kernel UAPI：脚本探测 `<linux/types.h>` 失败时，
+  musl-native 用仓库 kernel tarball `make headers_install ARCH=arm64` 补进 sysroot；外来 musl
+  （发行版包）退而给 `CFLAGS_<target>` 追加 `-idirafter /usr/include`（idirafter 排在 musl/gcc
+  自带头之后，只兜底 `linux/`、`asm/`，不引入 glibc 头冲突；需宿主装 kernel-headers）。
+  seccompiler 的 build.rs 无条件 `-L/usr/local/lib -lseccomp`，要求宿主 libseccomp ≥ 2.6
+  （`seccomp_export_bpf_mem`；发行版多带 2.5.x）：链接探测失败时脚本自动把官方 release tarball
+  2.6.2（sha256 pin，免 gperf/autotools）构建到 `build/toolchain/libseccomp`，经
+  `RUSTFLAGS=-L`（链接期）+ `LD_LIBRARY_PATH`（build script 运行期，否则动态加载器按 ldconfig
+  命中发行版旧库报 undefined symbol）接入，全程免 root、不碰 /usr/local。产物是纯静态 musl
+  ELF——运行时不含 libseccomp（seccomp BPF 在构建期由 seccompiler-bin 预编译成 profile，运行时
+  deserialize_binary，最终链接的 seccomp 引用被 --gc-sections 丢弃）。
   模板侧用 `asdax template build --vmm firecracker --accel kvm`（Firecracker 无 TCG），`meta.json`
   的 `vmm` 字段缺省按 `qemu` 读；两种 VMM 的快照互不通用。
 - x86_64 宿主交叉构建 arm64 guest：`build-kernel.sh` 无 aarch64 gcc 时自动拉 Bootlin 到
