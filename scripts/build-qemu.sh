@@ -53,12 +53,22 @@ if [ -f "$OUT/build.ninja" ] && ! grep -q "$QEMU_BIN" "$OUT/build.ninja"; then
     echo "qemu target changed to $QEMU_TARGET; reconfiguring $OUT from scratch"
     rm -rf "$OUT"
 fi
+# seccomp is never used by asdax (-sandbox is not part of any invocation) and
+# would pin the build to a host libseccomp: configure it out deterministically.
+# A dir configured with seccomp keeps a hard ninja dependency on whatever
+# libseccomp.so path configure resolved back then (it breaks when the file
+# disappears, e.g. after a libseccomp-devel removal) -- reconfigure fresh.
+if [ -f "$OUT/build.ninja" ] && grep -q libseccomp "$OUT/build.ninja"; then
+    echo "qemu build dir was configured with seccomp; reconfiguring $OUT from scratch"
+    rm -rf "$OUT"
+fi
 if [ ! -f "$OUT/build.ninja" ]; then
     mkdir -p "$OUT"
     cd "$OUT"
     "$SRC/configure" \
         --target-list=$QEMU_TARGET \
         --disable-docs \
+        --disable-seccomp \
         --enable-virtfs \
         --enable-slirp
 fi

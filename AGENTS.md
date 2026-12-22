@@ -124,6 +124,10 @@
   间戳）；只有 md5 **相同**才能断言源码没变。补丁格式与重做系列补丁的固定流程见 `docs/kernel-patches.md`。
 
 ## 已踩过的坑（一次性教训，勿重复探索）
+- qemu 以 `--disable-seccomp` 配置（仓库从不传 `-sandbox`，不依赖宿主 libseccomp）。build-qemu.sh
+  发现旧 build 目录的 build.ninja 还引用 libseccomp 时会自动删除重配——build 目录里记着的是
+  configure 当时解析出的 .so 绝对路径，宿主卸载 libseccomp-devel 之类操作会让 ninja 直接报
+  "missing and no known rule"。
 - 自建 QEMU 的 option ROM 装在 `build/share/qemu/`（QEMU 按可执行文件位置推算 datadir）；手写命令行仍建
   议 `-nodefaults` 或让 `dev/guest-boot.sh` 代劳。guest 挂 memory device（virtio-pmem 等）需要
   `-m 1G,slots=4,maxmem=8G`。
