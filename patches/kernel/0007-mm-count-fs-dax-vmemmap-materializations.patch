@@ -1,4 +1,4 @@
-From 518e196638ceafc6f92cab7f206cd9ff0aa18030 Mon Sep 17 00:00:00 2001
+From 6afba6caa801aceb2ab33c09338ac08ac71ab480 Mon Sep 17 00:00:00 2001
 From: nashzhou <nashzzhou@qq.com>
 Date: Mon, 21 Dec 2026 16:21:44 +0800
 Subject: [PATCH] mm: count fs-dax vmemmap materializations
@@ -35,7 +35,7 @@ index 2628ccda0..142ee9691 100644
  };
  
 diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
-index f0871a68b..f0cf4c7a9 100644
+index d1fc23131..35d66f0b3 100644
 --- a/mm/sparse-vmemmap.c
 +++ b/mm/sparse-vmemmap.c
 @@ -28,6 +28,7 @@
@@ -46,7 +46,7 @@ index f0871a68b..f0cf4c7a9 100644
  
  #include <asm/dma.h>
  #include <asm/tlbflush.h>
-@@ -328,6 +329,7 @@ static int __vmemmap_materialize_page(struct page *page)
+@@ -337,6 +338,7 @@ static int __vmemmap_materialize_page(struct page *page)
  	set_pte_at(&init_mm, addr, pte, mk_pte(candidate, PAGE_KERNEL));
  	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
  	put_page(template);

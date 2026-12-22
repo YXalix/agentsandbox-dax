@@ -10,6 +10,8 @@
 
 x86_64 侧：`0002` 内置 `select ARCH_SUPPORTS_VMEMMAP_REMAP if X86_64`，`0004`/`0005` 共享 vmemmap 在 x86 全通用（x86 与 arm64 的 `SECTION_SIZE_BITS` 都是 27，128 MiB memory block 对齐满足）。
 
+`0004` 本地修复（并发私有 fault 偶发 Oops）：`__vmemmap_materialize_page()` 原先在加锁前检查 `pte_page != template` 就直接返回，此时另一 CPU 可能已写好可写 PTE 但仍在 `flush_tlb_kernel_range()` 中，返回方 CPU 的 TLB 还残留旧的只读模板映射，紧接着 daxfs 私有路径 `folio_get()` 原子加引用计数即触发写权限 fault（PTE 内存里却已是 `PAGE_KERNEL`）。现在该提前返回路径先对 `init_mm.page_table_lock` 做一次 lock/unlock 同步，确保替换方的 TLBI+DSB 已完成；稳态已物化页不额外触发 TLB shootdown。
+
 ### 验证
 
 需要 QEMU 侧有 virtio-pmem 设备：`patches/qemu/0001-arm-virt-select-virtio-pmem-supported.patch` 给 `virt` 机器补上 `VIRTIO_PMEM_SUPPORTED`（上游只有 i386/pc 选了它），否则 aarch64-softmmu 编不出 `virtio-pmem-pci`。改完跑 `make qemu` 重建。

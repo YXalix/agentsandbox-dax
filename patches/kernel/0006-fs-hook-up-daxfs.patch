@@ -1,3 +1,4 @@
+From 2629558b41259adad520e582eef93945a862ad2b Mon Sep 17 00:00:00 2001
 From: nashzhou <nashzhou@qq.com>
 Date: Sat, 19 Dec 2026 05:37:06 +0800
 Subject: [PATCH] fs: hook up the daxfs filesystem
@@ -55,3 +56,6 @@ index 055dfc23d..b31cffd67 100644
  obj-$(CONFIG_VBOXSF_FS)		+= vboxsf/
  obj-$(CONFIG_ZONEFS_FS)		+= zonefs/
  obj-$(CONFIG_BPF_LSM)		+= bpf_fs_kfuncs.o
+-- 
+2.56.1
+

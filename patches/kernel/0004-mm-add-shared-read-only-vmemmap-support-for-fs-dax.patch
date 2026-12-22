@@ -1,4 +1,6 @@
+From 1daab6331eac34f4a174fd19cc103d1bd5c22a5d Mon Sep 17 00:00:00 2001
 From: Muchun Song <songmuchun@bytedance.com>
+Date: Mon, 21 Dec 2026 16:41:08 +0800
 Subject: [PATCH 3/4] mm: add shared read-only vmemmap support for FS-DAX
 
 FS-DAX registers persistent-memory ranges as ZONE_DEVICE memory, and the
@@ -36,17 +38,24 @@ Adapted to Linux v7.3.8:
 - vmemmap_pte_populate() lacks the vmemmap_optimizable_pfn() WARN guard the
   series base has; it is dropped from the hunk context.
 
+- serialize the lockless already-materialized early return in
+  __vmemmap_materialize_page() on init_mm.page_table_lock: another CPU can
+  have already installed the writable PTE and still be inside
+  flush_tlb_kernel_range(), leaving a stale read-only TLB entry on the
+  returning CPU and causing a spurious write permission fault on the
+  immediate folio_get().
+
 Signed-off-by: Muchun Song <songmuchun@bytedance.com>
 Signed-off-by: Yilei Zheng <trilith.zheng@gmail.com>
 ---
- include/linux/memremap.h |    12 +++++++++++-
- mm/memremap.c            |    38 +++++++++++++++++++++++++++++++++++---
- mm/mm_init.c             |    11 +++++++++++
- mm/sparse-vmemmap.c      |    64 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++----
- 4 files changed, 117 insertions(+), 8 deletions(-)
+ include/linux/memremap.h | 12 ++++++-
+ mm/memremap.c            | 38 +++++++++++++++++++--
+ mm/mm_init.c             | 11 ++++++
+ mm/sparse-vmemmap.c      | 73 +++++++++++++++++++++++++++++++++++++---
+ 4 files changed, 126 insertions(+), 8 deletions(-)
 
 diff --git a/include/linux/memremap.h b/include/linux/memremap.h
-index e3c2ccf..c23f6ec 100644
+index e3c2ccf87..c23f6ecbd 100644
 --- a/include/linux/memremap.h
 +++ b/include/linux/memremap.h
 @@ -9,6 +9,7 @@
@@ -102,7 +111,7 @@ index e3c2ccf..c23f6ec 100644
 +
  #endif /* _LINUX_MEMREMAP_H_ */
 diff --git a/mm/memremap.c b/mm/memremap.c
-index accba23..a53d09b 100644
+index accba23ae..a53d09b84 100644
 --- a/mm/memremap.c
 +++ b/mm/memremap.c
 @@ -3,6 +3,7 @@
@@ -187,7 +196,7 @@ index accba23..a53d09b 100644
  	/*
  	 * Clear the pgmap nr_range as it will be incremented for each
 diff --git a/mm/mm_init.c b/mm/mm_init.c
-index 36ec1ef..3ab4f71 100644
+index 36ec1ef07..3ab4f71eb 100644
 --- a/mm/mm_init.c
 +++ b/mm/mm_init.c
 @@ -32,6 +32,7 @@
@@ -223,7 +232,7 @@ index 36ec1ef..3ab4f71 100644
  
  	pr_debug("%s initialised %lu pages in %ums\n", __func__,
 diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
-index 5a2469f..f0871a6 100644
+index 5a2469fb1..d1fc23131 100644
 --- a/mm/sparse-vmemmap.c
 +++ b/mm/sparse-vmemmap.c
 @@ -39,6 +39,8 @@
@@ -249,7 +258,7 @@ index 5a2469f..f0871a6 100644
  		set_pte_at(&init_mm, addr, pte, entry);
  	}
  	return pte;
-@@ -299,6 +302,54 @@ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
+@@ -299,6 +302,63 @@ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
  	return vmemmap_populate_range(start, end, node, altmap, -1, 0);
  }
  
@@ -261,8 +270,17 @@ index 5a2469f..f0871a6 100644
 +	struct page *candidate, *template = pgmap->vmemmap_shared_page;
 +	pte_t *pte = virt_to_kpte(addr);
 +
-+	if (pte_page(ptep_get(pte)) != template)
++	if (pte_page(ptep_get(pte)) != template) {
++		/*
++		 * Another CPU may have just replaced this PTE and still be in
++		 * flush_tlb_kernel_range().  Its TLB flush runs before it drops
++		 * page_table_lock, so synchronize with the lock to guarantee its
++		 * TLBI has completed on this CPU before writing struct page.
++		 */
++		spin_lock(&init_mm.page_table_lock);
++		spin_unlock(&init_mm.page_table_lock);
 +		return 0;
++	}
 +
 +	candidate = alloc_pages_node(page_to_nid(page), GFP_KERNEL, 0);
 +	if (!candidate)
@@ -304,7 +322,7 @@ index 5a2469f..f0871a6 100644
  /*
   * Write protect the mirrored tail page structs for HVO. This will be
   * called from the hugetlb code when gathering and initializing the
-@@ -558,7 +609,11 @@ struct page * __meminit __populate_section_memmap(unsigned long pfn,
+@@ -558,7 +618,11 @@ struct page * __meminit __populate_section_memmap(unsigned long pfn,
  		!IS_ALIGNED(nr_pages, PAGES_PER_SUBSECTION)))
  		return NULL;
  
@@ -317,7 +335,7 @@ index 5a2469f..f0871a6 100644
  		r = vmemmap_populate_compound_pages(pfn, start, end, nid, pgmap);
  	else
  		r = vmemmap_populate(start, end, nid, altmap);
-@@ -903,7 +958,8 @@ int __meminit sparse_add_section(int nid, unsigned long start_pfn,
+@@ -903,7 +967,8 @@ int __meminit sparse_add_section(int nid, unsigned long start_pfn,
  	 * Poison uninitialized struct pages in order to catch invalid flags
  	 * combinations.
  	 */
@@ -327,3 +345,6 @@ index 5a2469f..f0871a6 100644
  
  	ms = __nr_to_section(section_nr);
  	__section_mark_present(ms, section_nr);
+-- 
+2.56.1
+
