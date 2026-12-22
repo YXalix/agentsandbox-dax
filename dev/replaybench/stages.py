@@ -672,7 +672,11 @@ class StageMixin:
         self.stop_host_sampler()
         self.read_result(require_success=False)
         if self.replay_rc:
-            raise StageError(f"replay exited with status {self.replay_rc}")
+            detail = self.result.get("error") or self.result.get("cleanup_error")
+            suffix = f": {detail}" if detail else ""
+            raise StageError(
+                f"replay exited with status {self.replay_rc}{suffix} (see {self.result_path})"
+            )
         if not self.result.get("succeeded"):
             raise StageError(f"replay did not succeed; see {self.result_path}")
         if reason := self.profile.trajectory_error(self, self.result):
@@ -753,41 +757,90 @@ class StageMixin:
         arguments = self.bench_arguments(traj_dir)
         self.bench_rc = self.runner("bench", arguments, check=False)
         self.stop_host_sampler()
+        self.stop_agent_sampler()
         if self.bench_kind == "developer":
             rows = self.developer_ratio_rows(self.bench_dir)
-            if not rows:
-                raise StageError(f"developer benchmark produced no ratio-summary.csv rows in {self.bench_dir}")
-            if self.bench_rc:
-                raise StageError(f"benchmark exited with status {self.bench_rc}")
             failed = [
                 f"ratio={row.get('ratio')} repeat={row.get('repeat')}: {row.get('error_status')}"
                 for row in rows
                 if row.get("error_status") != "ok"
             ]
+            problems = []
+            if self.bench_rc:
+                problems.append(f"benchmark exited with status {self.bench_rc}")
             if failed:
-                raise StageError(f"developer benchmark has failed trials: {failed}")
+                problems.append(f"failed trials: {failed[:10]}")
+            if problems:
+                raise StageError(
+                    f"developer benchmark failed ({'; '.join(problems)}; see {self.bench_dir})"
+                )
+            if not rows:
+                raise StageError(f"developer benchmark produced no ratio-summary.csv rows in {self.bench_dir}")
             self.validate_sampling(
                 [], self.benchmark_host_metrics, self.benchmark_pagecache_metrics, require_envd=False
             )
             return
         result_pairs = self.load_results(self.bench_dir)
-        if not result_pairs:
-            raise StageError("benchmark produced no replay-result.json")
-        if self.bench_rc:
-            raise StageError(f"benchmark exited with status {self.bench_rc}")
         failed = []
         for path, document in result_pairs:
-            if not document.get("succeeded"):
-                failed.append(str(path))
-            elif reason := self.profile.trajectory_error(self, document):
-                failed.append(f"{path} ({reason})")
+            detail = self.task_failure_detail(path, document)
+            if detail:
+                failed.append(detail)
+        invalid_trials = self.invalid_trial_summaries()
+        problems = []
+        if self.bench_rc:
+            problems.append(f"benchmark exited with status {self.bench_rc}")
+        if invalid_trials:
+            problems.append(
+                f"invalid trials ({len(invalid_trials)}): {invalid_trials[:10]}"
+            )
         if failed:
-            raise StageError(f"benchmark has failed tasks: {failed}")
+            problems.append(f"failed tasks ({len(failed)}): {failed[:10]}")
+        if problems:
+            raise StageError(
+                f"benchmark failed ({'; '.join(problems)}; see {self.bench_dir})"
+            )
+        if not result_pairs:
+            raise StageError(f"benchmark produced no replay-result.json in {self.bench_dir}")
         self.validate_sampling(
             [document for _, document in result_pairs],
             self.benchmark_host_metrics,
             self.benchmark_pagecache_metrics,
         )
+
+    def task_failure_detail(self, path: Path, document: dict) -> str | None:
+        if not document.get("succeeded") or not document.get("cleanup_succeeded", True):
+            error = document.get("error") or document.get("cleanup_error") or "succeeded=false"
+            return f"{path} ({str(error)[:300]})"
+        if reason := self.profile.trajectory_error(self, document):
+            return f"{path} ({reason})"
+        return None
+
+    def invalid_trial_summaries(self) -> list[str]:
+        report_path = self.bench_dir / "benchmark-report.json"
+        if report_path.is_file():
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                report = {}
+            invalid = [
+                f"ratio={trial.get('ratio')} repeat={trial.get('repeat')}: {trial.get('error')}"
+                for trial in report.get("trials", [])
+                if isinstance(trial, dict) and not trial.get("valid", True)
+            ]
+            if invalid or report.get("trials"):
+                return invalid
+        invalid = []
+        for summary_path in sorted(self.bench_dir.rglob("batch-summary.json")):
+            try:
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if summary.get("status") != "success" or summary.get("error"):
+                rel = summary_path.parent.relative_to(self.bench_dir)
+                reason = summary.get("error") or f"status={summary.get('status')} failed={summary.get('failed')}"
+                invalid.append(f"{rel}: {reason}")
+        return invalid
 
     @staticmethod
     def developer_ratio_rows(bench_dir: Path) -> list[dict]:
