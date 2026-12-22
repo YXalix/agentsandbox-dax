@@ -23,8 +23,9 @@ SWE-bench 回放手册 [docs/verification-playbook.md](docs/verification-playboo
 | `daxfs` | daxfs split 镜像作完整 rootfs。默认：每沙箱拷贝 region，`backing.img` 经共享只读 ublk loop → 只读 virtio-blk。`--backing-pmem`：pmem0 **每沙箱 COW**（元数据+overlay+私有 pcache）、pmem1 **共享只读 loop**（base 数据） | 与 `ublk` 相同 | guest rootfs 的 daxfs split 镜像 |
 
 除 `ublk` 外的模式都在 guest 内用每沙箱 ext4 upper 组成 overlayfs，沙箱写入互不影响，销毁后
-upper 被删除；`ublk` 是单层 rootfs（COW 在宿主机块设备层完成）。`pmem` 模式必须 `--lower
-erofs`，QEMU 以 `share=on,readonly=on` 把同一镜像直接映射给每台沙箱——N 台沙箱只付一份文件页；
+upper 被删除；`ublk` 是单层 rootfs（COW 在宿主机块设备层完成）。`pmem` 与 `daxfs` 的
+`--lower` 缺省为 `erofs`（`daxfs` 仅用它作 `mkdaxfs` 的中间输入层），QEMU 以 `share=on,readonly=on`
+把同一镜像直接映射给每台沙箱——N 台沙箱只付一份文件页；
 `--upper-pmem` 把可写 upper 也放进每沙箱私有 virtio-pmem。`ublk`/`pmem` 还共享模板 RAM 的宿主
 page cache（各 QEMU `MAP_PRIVATE` 映射同一 buffered loop）。权限模型与 erofs `-Enoinline_data`/
 128 MiB 对齐等约束、恢复后 pmem flush 对 `patches/qemu/0002` 的依赖，见 [docs/modes.md](docs/modes.md)。

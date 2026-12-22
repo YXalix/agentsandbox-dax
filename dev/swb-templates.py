@@ -5,8 +5,8 @@ Reads traces/swe-bench/manifest.json (trajectory stem -> template name, OCI
 image, memory, overlay pool) and runs ``asdax template build`` for every
 missing template: ``<name>`` with ``--mode daxfs`` and ``<name>-ublk`` with
 ``--mode ublk``, using the same arguments recorded in the meta.json of the
-existing templates (--memory 4G --smp 2 --disk 20G --accel kvm --lower ext4,
-plus --overlay-pool for daxfs). Existing templates are skipped unless
+existing templates (--memory 4G --smp 2 --disk 20G --accel kvm, --lower
+erofs for daxfs / ext4 for ublk, plus --overlay-pool for daxfs). Existing templates are skipped unless
 --force, so the script is resumable and idempotent.
 
 Must run as root (template build needs ublk/mount); use ``sudo -E`` so the
@@ -58,7 +58,7 @@ def build_command(args: argparse.Namespace, entry: dict, mode: str) -> list[str]
         "--smp", SMP,
         "--disk", DISK,
         "--accel", "kvm",
-        "--lower", "ext4",
+        "--lower", "erofs" if mode == "daxfs" else "ext4",
         "--image", entry["image"],
         "--force",
     ]

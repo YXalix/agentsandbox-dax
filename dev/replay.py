@@ -104,7 +104,7 @@ def ensure_template(args: argparse.Namespace, mode: str) -> None:
         "--smp", str(args.smp),
         "--disk", args.disk,
         "--accel", "kvm",
-        "--lower", "ext4",
+        "--lower", "ext4" if mode == "ublk" else "erofs",
         "--force",
     ]
     if mode == "daxfs":

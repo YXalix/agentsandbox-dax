@@ -8,7 +8,8 @@ meta.json 的 `build` 字段里（`make rebuild-templates` 可从模板自身记
 只读取 `replays/*.replay.json`，不会把同层的 `manifest.json` 误当轨迹。
 
 构建参数（与既有模板 meta.json 记录一致）：`--memory 4G --smp 2 --disk 20G
---accel kvm --lower ext4`，daxfs 另加 `--overlay-pool`（默认 4G）。
+--accel kvm`，ublk 用 `--lower ext4`，daxfs 用 `--lower erofs` 并另加
+`--overlay-pool`（默认 4G）。
 
 | 轨迹 | 步数 | 模板 | 镜像 | overlay 池 |
 | --- | ---: | --- | --- | ---: |

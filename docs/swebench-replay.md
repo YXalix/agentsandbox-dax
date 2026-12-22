@@ -38,8 +38,9 @@
 
 模板名与轨迹的绑定由 `traces/swe-bench/manifest.json` 驱动：每条轨迹一对——
 `swb-*`（daxfs）与 `swb-*-ublk`（ublk 基线），共 55 对。构建参数与既有模板
-meta.json 记录一致：`--memory 4G --smp 2 --disk 20G --accel kvm --lower ext4`，
-daxfs 另加 `--overlay-pool`（默认 4G，manifest 可逐条覆盖）。镜像按 manifest
+meta.json 记录一致：`--memory 4G --smp 2 --disk 20G --accel kvm`（ublk 另带
+`--lower ext4`，daxfs 带 `--lower erofs --overlay-pool`，默认 4G、manifest 可逐条覆盖；
+daxfs 只以非压缩 EROFS 作 `mkdaxfs` 输入中间层，不接受 ext4 rootfs 产物）。镜像按 manifest
 从 registry 直拉（凭据沿用 docker 配置），已拉过的 lower 走缓存。
 
 ```bash

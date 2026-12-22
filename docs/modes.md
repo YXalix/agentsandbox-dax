@@ -13,7 +13,7 @@ upper 被删除；`ublk` 是单层 rootfs（AgentENV 风格），COW 在宿主�
 
 ## pmem 模式
 
-`pmem` 模式必须 `--lower erofs`：`mkfs.erofs` 使用 `-Enoinline_data` 关闭尾块内联（`FLAT_INLINE`
+`pmem` 模式 lower 固定为 `erofs`（`--lower` 缺省即 `erofs`）：`mkfs.erofs` 使用 `-Enoinline_data` 关闭尾块内联（`FLAT_INLINE`
 inode 在 guest 内没有 `S_DAX`，会让大文件退回 guest page cache），模板的 `rootfs.erofs` 在构建
 时补齐到 128 MiB 边界并记录大小（`backing_size`，同时满足 QEMU pmem 2 MiB 映射与 guest 共享
 FS-DAX vmemmap 的 `MIN_MEMORY_BLOCK_SIZE` 对齐要求）。每台沙箱的 QEMU 以

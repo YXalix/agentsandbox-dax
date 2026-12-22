@@ -220,9 +220,11 @@ pub struct BuildArgs {
     #[arg(long, conflicts_with = "rootfs")]
     pub customize: Option<PathBuf>,
 
-    /// Format of the read-only lower built from the rootfs
-    #[arg(long, value_enum, default_value_t = LowerFs::Ext4)]
-    pub lower: LowerFs,
+    /// Format of the read-only lower built from the rootfs (default: erofs
+    /// for pmem/daxfs, ext4 for ublk; daxfs stages mkdaxfs input through an
+    /// uncompressed erofs image, so it never produces an ext4 rootfs)
+    #[arg(long, value_enum)]
+    pub lower: Option<LowerFs>,
 
     #[arg(long, value_enum, default_value_t = Mode::Pmem)]
     pub mode: Mode,
@@ -275,6 +277,15 @@ pub struct BuildArgs {
     pub force: bool,
 }
 
+impl BuildArgs {
+    pub fn lower_fs(&self) -> LowerFs {
+        match self.mode {
+            Mode::Ublk => LowerFs::Ext4,
+            Mode::Pmem | Mode::Daxfs => LowerFs::Erofs,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct DeleteArgs {
     /// Names of the templates to delete
@@ -289,13 +300,18 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
         "--memory must be a whole number of MiB, at least 64M"
     );
     anyhow::ensure!(
-        args.mode != Mode::Pmem || args.lower == LowerFs::Erofs,
+        args.mode != Mode::Pmem || args.lower != Some(LowerFs::Ext4),
         "pmem requires --lower erofs: the image itself becomes the pmem device"
     );
     anyhow::ensure!(
-        args.mode != Mode::Ublk || args.lower == LowerFs::Ext4,
+        args.mode != Mode::Ublk || args.lower != Some(LowerFs::Erofs),
         "ublk mounts the single-layer rootfs read-write; it needs --lower ext4"
     );
+    if args.mode == Mode::Daxfs && args.lower == Some(LowerFs::Ext4) {
+        warn!(
+            "--lower ext4 is ignored for daxfs: mkdaxfs input is staged from an uncompressed erofs image"
+        );
+    }
     anyhow::ensure!(
         !args.upper_pmem || args.mode == Mode::Pmem,
         "--upper-pmem requires --mode pmem"
@@ -363,7 +379,7 @@ fn build_record(args: &BuildArgs) -> BuildRecord {
         "--accel".to_string(),
         args.accel.name().to_string(),
         "--lower".to_string(),
-        args.lower.name().to_string(),
+        args.lower_fs().name().to_string(),
     ];
     if let Some(image) = &args.image {
         push(&mut argv, "--image", image);
@@ -417,7 +433,7 @@ fn template_meta(
         .to_string(),
         arch: GuestArch::current(),
         backing,
-        lower_fs: args.lower,
+        lower_fs: args.lower_fs(),
         backing_size,
         daxfs_backing,
         rootfs_device: None,
@@ -453,7 +469,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     let backing = if args.mode == Mode::Daxfs {
         dir.join("region.raw")
     } else {
-        dir.join(args.lower.backing_name())
+        dir.join(args.lower_fs().backing_name())
     };
     let daxfs_backing = (args.mode == Mode::Daxfs).then(|| dir.join("backing.img"));
     // The single-layer ublk rootfs has no separate upper disk: its writable
@@ -471,7 +487,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         ),
         Mode::Pmem => (
             0,
-            format!("{}{}", args.mode.name(), args.lower.cache_suffix()),
+            format!("{}{}", args.mode.name(), args.lower_fs().cache_suffix()),
         ),
     };
     // daxfs --image builds (or reuses) an uncompressed EROFS lower and feeds
@@ -492,11 +508,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                 &scratch,
                 lower_dest,
                 oci::LowerOptions {
-                    format: if daxfs_erofs.is_some() {
-                        LowerFs::Erofs
-                    } else {
-                        args.lower
-                    },
+                    format: args.lower_fs(),
                     extra: lower_extra,
                     cache_scope: &cache_scope,
                     customize: args.customize.as_deref(),
@@ -532,7 +544,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
     if args.image.is_none() && args.mode != Mode::Daxfs {
         oci::format_lower(
             cfg,
-            args.lower,
+            args.lower_fs(),
             rootfs.as_deref().unwrap(),
             &backing,
             lower_extra,
@@ -591,7 +603,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
         "rootfs ready in {:.1}s ({} mode, {} lower)",
         started.elapsed().as_secs_f64(),
         args.mode.name(),
-        args.lower.name()
+        args.lower_fs().name()
     );
 
     let meta = template_meta(
@@ -629,7 +641,7 @@ pub async fn build(cfg: &Config, args: &BuildArgs) -> Result<()> {
                     upper
                 };
                 Root::Pmem {
-                    lower: dir.join(args.lower.backing_name()),
+                    lower: dir.join(args.lower_fs().backing_name()),
                     upper,
                 }
             }
@@ -1132,19 +1144,17 @@ mod tests {
         assert_ne!(LowerFs::Erofs.cache_suffix(), "");
     }
 
-    #[test]
-    fn daxfs_accepts_oci_image_with_backing_pmem() {
-        let args = BuildArgs {
-            name: "osworld-daxfs".into(),
+    fn build_args(mode: Mode, lower: Option<LowerFs>) -> BuildArgs {
+        BuildArgs {
+            name: "test-lower".into(),
             image: Some("registry.example/osworld:latest".into()),
             rootfs: None,
             customize: None,
-            lower: LowerFs::Ext4,
-            mode: Mode::Daxfs,
+            lower,
+            mode,
             vmm: Vmm::Qemu,
             memory: 4 << 30,
             smp: 2,
-            // x86_64 guests are KVM-only, so the accel must follow the host.
             accel: if GuestArch::current() == GuestArch::X86_64 {
                 Accel::Kvm
             } else {
@@ -1153,11 +1163,31 @@ mod tests {
             env: Vec::new(),
             disk: 8 << 30,
             upper_pmem: false,
-            backing_pmem: true,
+            backing_pmem: mode == Mode::Daxfs,
             overlay_pool: 64 << 20,
             force: false,
-        };
+        }
+    }
+
+    #[test]
+    fn daxfs_accepts_oci_image_with_backing_pmem() {
+        let args = build_args(Mode::Daxfs, Some(LowerFs::Ext4));
         validate_build(&args).unwrap();
+        assert_eq!(args.lower_fs(), LowerFs::Erofs);
+        let record = build_record(&args);
+        let pos = record.argv.iter().position(|a| a == "--lower").unwrap();
+        assert_eq!(record.argv[pos + 1], "erofs");
+    }
+
+    #[test]
+    fn lower_defaults_and_validation_follow_mode() {
+        assert_eq!(build_args(Mode::Pmem, None).lower_fs(), LowerFs::Erofs);
+        assert_eq!(build_args(Mode::Daxfs, None).lower_fs(), LowerFs::Erofs);
+        assert_eq!(build_args(Mode::Ublk, None).lower_fs(), LowerFs::Ext4);
+        assert!(validate_build(&build_args(Mode::Pmem, Some(LowerFs::Ext4))).is_err());
+        assert!(validate_build(&build_args(Mode::Ublk, Some(LowerFs::Erofs))).is_err());
+        assert!(validate_build(&build_args(Mode::Pmem, None)).is_ok());
+        assert!(validate_build(&build_args(Mode::Ublk, None)).is_ok());
     }
 
     /// x86_64 guests refuse TCG: that combination is reserved for the
@@ -1172,7 +1202,7 @@ mod tests {
             image: None,
             rootfs: Some("/tmp/rootfs".into()),
             customize: None,
-            lower: LowerFs::Ext4,
+            lower: None,
             mode: Mode::Ublk,
             vmm: Vmm::Qemu,
             memory: 1 << 30,
@@ -1210,7 +1240,7 @@ mod tests {
             image: None,
             rootfs: Some("/tmp/rootfs".into()),
             customize: None,
-            lower: LowerFs::Erofs,
+            lower: None,
             mode: Mode::Pmem,
             vmm: Vmm::Firecracker,
             memory: 1 << 30,

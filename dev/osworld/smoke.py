@@ -67,7 +67,7 @@ class Smoke(StageMixin, ReportMixin):
         )
         self.rebuild = bool(args.rebuild) or os.environ.get("OSWORLD_REBUILD") == "1"
         self.template = os.environ.get("OSWORLD_TEMPLATE", DEFAULT_TEMPLATES[self.mode])
-        self.lower_fs = "erofs" if self.mode == "pmem" else "ext4"
+        self.lower_fs = "ext4" if self.mode == "ublk" else "erofs"
         self.accel = "kvm" if Path("/dev/kvm").exists() else "tcg"
         self.memory = os.environ.get("OSWORLD_MEMORY", "4G")
         self.smp = env_int("OSWORLD_SMP", 2)
