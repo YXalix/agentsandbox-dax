@@ -10,12 +10,20 @@ N 沙箱内存对比协议。
 仓库自带的 `traces/osworld/` 已包含 ARM64/x86 各 18 条轨迹（与 suite 的
 `artifacts/osworld/traces/` 逐字节一致），x86_64 宿主自动选用 `replays-x86` 池；
 `image-map.json` 默认把全部轨迹绑定到同一个 `osworld` 模板，
-`dev/osworld-smoke.py` 跑 bench 时会改写为当前模式的模板名。
+统一 harness（`dev/osworld-smoke.py` 或 `dev/replay-bench.py --dataset osworld`）跑 bench 时会
+自动按当前模式写出指向对应模板的 `benchmark-image-map.json`。
 
-## 维护中的入口：osworld-smoke ab
+## 维护中的入口：osworld-smoke ab（或统一入口 replay-bench）
 
 ublk vs daxfs（或任意 2..3 种模式）的并发对比直接用维护中的 harness，
-模板构建、per-mode image map、guest/host/QEMU/PSS 采样、对比报告全部自动：
+模板构建、per-mode image map、guest/host/QEMU/PSS 采样、对比报告全部自动。
+代码在共享引擎 `dev/replaybench/`（OSWorld 参数封装在 `profiles/osworld.py`），
+下面两条命令等价（`dev/osworld-smoke.py` 是保留 `OSWORLD_*` 环境变量的兼容薄壳）：
+
+```bash
+dev/osworld-smoke.py --stage ab ...
+dev/replay-bench.py --dataset osworld --stage ab ...
+```
 
 ```bash
 S=/home/nashzhou/code/agent-workload-benchmark-suite

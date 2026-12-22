@@ -7,9 +7,9 @@ meta.json 的 `build` 字段里（`make rebuild-templates` 可从模板自身记
 `dataset.yaml` 声明 `replays/` 布局，使 suite runner 的 `--trajectory-dir traces/swe-bench`
 只读取 `replays/*.replay.json`，不会把同层的 `manifest.json` 误当轨迹。
 
-构建参数（与既有模板 meta.json 记录一致）：`--memory 4G --smp 2 --disk 20G
---accel kvm`，ublk 用 `--lower ext4`，daxfs 用 `--lower erofs` 并另加
-`--overlay-pool`（默认 4G）。
+构建参数：`--memory 4G`（取 manifest）`--smp 2 --disk 20G --accel kvm`，ublk 用
+`--lower ext4`，daxfs 用 `--lower erofs` 并另加 `--backing-pmem` 与 `--overlay-pool`
+（逐条取 manifest，默认 4G）。下表模板名中的无后缀 `swb-*` 即当前 `--backing-pmem` 模板。
 
 | 轨迹 | 步数 | 模板 | 镜像 | overlay 池 |
 | --- | ---: | --- | --- | ---: |
@@ -85,8 +85,15 @@ sudo -E uv run --with e2b==2.46.0 python3 dev/replay.py \
 
 ## 高并发性能测试（吞吐 / 超分）
 
-`dev/replay.py` 是单轨迹对拍工具；高并发（N 槽位循环轨迹池、ublk vs
-daxfs、超分比例扫描）走 suite 的 `agent_replay` runner 对着本仓库的
-`asdax serve`。轨迹目录直接用本仓库 `traces/swe-bench`，per-mode image map 用
-`python3 dev/swb-image-maps.py` 从 `manifest.json` 生成到 `build/replay/image-maps/`；
-完整 runbook（模板批量构建、bench 命令与并发选取）见 `docs/swebench-replay.md`。
+`dev/replay.py` 是单轨迹逐步对拍工具；多沙箱高并发与 A/B 内存/吞吐对比优先用统一 harness
+（自动建/复用模板、写子集 image map、采样 guest vsock `/proc` 与 QEMU PSS/fincore、出对比报告）：
+
+```bash
+sudo -E python3 dev/replay-bench.py --dataset swe-bench "$S" \
+  --stage ab --ab-modes ublk,daxfs --only vaskoz__dailycodingproblem-go-763 \
+  --base-count 2 --ratios 1,2 --repeats 1 --duration 5m -o build/swe-bench/runs/demo-ab
+```
+
+手工调 suite runner 时 per-mode image map 可用 `python3 dev/swb-image-maps.py` 生成到
+`build/replay/image-maps/`（模板批量构建薄壳 `dev/swb-templates.py`）。完整协议与手工 runbook 见
+`docs/replay-bench.md` 与 `docs/swebench-replay.md`。

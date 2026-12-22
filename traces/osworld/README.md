@@ -3,7 +3,8 @@
 仓库自带的 OSWorld 回放轨迹池（x86_64 与 aarch64 各 18 条、每池合计 342 步，
 与外部 `agent-workload-benchmark-suite` 的 `artifacts/osworld/traces/` 逐字节一致）。
 与 SWE-bench 不同，OSWorld 全部轨迹共用同一个桌面镜像模板，因此没有逐轨迹镜像映射；
-`dev/osworld-smoke.py` 默认直接从本目录读取轨迹，外部 suite 只提供
+统一 harness（`dev/osworld-smoke.py` 或 `dev/replay-bench.py --dataset osworld`，共用
+`dev/replaybench/` 引擎）默认直接从本目录读取轨迹，外部 suite 只提供
 `benchmark/agent_replay` runner 代码。
 
 ## 目录布局
@@ -14,8 +15,9 @@
   `bash /opt/osworld/prepare.sh --task <uuid>`，其后是 `pyautogui` GUI 操作；两池
   步数与 `delay_time` 完全一致，其中 6 条（`manifest.json` 中 `arch_specific=true`）
   的点击坐标或录制元数据按架构不同。
-- `image-map.json`：全部 18 条绑定到 `osworld` 模板名；`dev/osworld-smoke.py` 跑
-  bench 时会按当前模式改写为 `osworld-smoke[-ublk|-daxfs]`。
+- `image-map.json`：全部 18 条绑定到 `osworld` 模板名；统一 harness 跑 bench 时在
+  run 目录生成 `benchmark-image-map.json` 指向当前模式的
+  `osworld-smoke[-ublk|-daxfs]`。
 - `manifest.json`：各 guest 架构默认 OCI 镜像（`x86_64` → `-amd64:latest`，
   `aarch64` → `-arm64:no-opencv`）、三种模式默认模板名与逐条步数/延迟索引。
 

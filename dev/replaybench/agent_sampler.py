@@ -1,14 +1,11 @@
 """Guest-side sampling through the agent relay (the lab/agent channel).
 
-While the runner samples envd ``GET /metrics`` through the HTTP proxy, this
-thread speaks to each sandbox's in-guest agent: it POSTs the EXEC wire format
-(``EXEC <root_len> <cwd_len> <cmd_len> <stdin_len> <limit_ms>\\n`` + the raw
-fields, exactly what ``crates/asdax/src/agent.rs`` ``exec_request`` builds)
-to ``POST /sandboxes/{id}/agent`` and asks for ``cat /proc/meminfo
-/proc/vmstat``.  The stage-2 leftover, additively: envd stays the primary
-channel and this one never fails a stage — it adds the raw guest counters
-envd does not expose (meminfo fields, vmstat paging counters) and exercises
-the vsock agent path end to end.
+For runs with envd ``GET /metrics`` sampling this runs alongside it (and is
+compared nearest-wall_ts); for ``developer`` bench and profiles without envd
+periodic samples this is the guest memory/CPU time series.  It POSTs the EXEC
+wire format to ``POST /sandboxes/{id}/agent`` and asks for ``cat /proc/meminfo
+/proc/vmstat /proc/stat``.  It never fails a stage — it only widens what a run
+records (and works in any guest with the asdax agent, not just OSWorld).
 
 Sandboxes and their vsock cids are discovered from the service's QEMU
 cmdlines (``guest-cid=`` and the ``build/state/sandboxes/<id>/`` mem-path),

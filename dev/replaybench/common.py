@@ -1,4 +1,4 @@
-"""Facts and small parsers every osworld stage module shares.
+"""Facts and small parsers the shared engine and dataset profiles use.
 
 One place for the constants (repo layout, mode names, the QEMU memory
 fields the sampler collects) and the option/env parsing helpers the
@@ -56,18 +56,18 @@ def parse_ratios(value: str) -> list[int]:
     return ratios
 
 
-def parse_ab_modes(value: str) -> tuple[str, ...]:
+def parse_ab_modes(value: str, allowed: tuple[str, ...] = MODES) -> tuple[str, ...]:
     """Parse a 基线,实验组[,...] list; the first mode is the baseline."""
     modes = tuple(item.strip() for item in value.split(",") if item.strip())
     if (
         len(modes) < 2
-        or len(modes) > len(MODES)
+        or len(modes) > len(allowed)
         or len(set(modes)) != len(modes)
-        or any(mode not in MODES for mode in modes)
+        or any(mode not in allowed for mode in modes)
     ):
         raise ValueError(
-            f"ab-modes must be 2-{len(MODES)} distinct modes from "
-            f"{','.join(MODES)}, got {value!r}"
+            f"ab-modes must be 2-{len(allowed)} distinct modes from "
+            f"{','.join(allowed)}, got {value!r}"
         )
     return modes
 

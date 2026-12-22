@@ -19,7 +19,15 @@ from datetime import datetime
 from pathlib import Path
 
 from .agent_sampler import guest_used_cache_bytes, parse_wall_ts, read_agent_rows
-from .common import ROOT, StageError, now_iso, prepare_failure
+from .common import ROOT, StageError, now_iso
+
+
+def read_developer_ratio_rows(bench_dir: Path) -> list[dict]:
+    path = bench_dir / "ratio-summary.csv"
+    if not path.is_file():
+        return []
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
+        return list(csv.DictReader(stream))
 
 AB_CHART_SCRIPT = r'''
 """Render multi-mode A/B SVG charts from comparison.json (runs in the venv).
@@ -670,16 +678,21 @@ class ReportMixin:
         self.stage = "report"
         if not self.python.is_file():
             raise StageError(f"missing {self.python}; run --stage build first")
-        for name, module in (
-            ("command-timing", "benchmark.agent_replay.report.command_timing"),
-            ("envd-metrics", "benchmark.agent_replay.report.envd_metrics_csv"),
-        ):
-            self.run_command(
-                f"{prefix}-{name}",
-                [str(self.python), "-m", module, str(directory)],
-                cwd=self.suite,
-                env=self.runner_env(),
-            )
+        self.run_command(
+            f"{prefix}-command-timing",
+            [str(self.python), "-m", "benchmark.agent_replay.report.command_timing", str(directory)],
+            cwd=self.suite,
+            env=self.runner_env(),
+        )
+        envd_rc = self.run_command(
+            f"{prefix}-envd-metrics",
+            [str(self.python), "-m", "benchmark.agent_replay.report.envd_metrics_csv", str(directory)],
+            cwd=self.suite,
+            env=self.runner_env(),
+            check=False,
+        )
+        if envd_rc:
+            self.log(f"{prefix}-envd-metrics exited {envd_rc} (no envd samples in this run)")
         report_rc = self.runner(
             f"{prefix}-metrics-report",
             ["metrics-report", str(directory)],
@@ -859,11 +872,11 @@ class ReportMixin:
         Purely additive reporting: a missing or empty CSV yields
         {"samples": 0} and never fails anything.
         """
-        path = (
-            self.benchmark_agent_guest_metrics
-            if self.requested_stage in {"bench", "ab"}
-            else self.agent_guest_metrics
+        use_benchmark = self.requested_stage in {"bench", "ab"} or (
+            self.benchmark_agent_guest_metrics.is_file()
+            and not self.agent_guest_metrics.is_file()
         )
+        path = self.benchmark_agent_guest_metrics if use_benchmark else self.agent_guest_metrics
         rows = read_agent_rows(path)
         if not rows:
             return {"samples": 0}
@@ -985,11 +998,14 @@ class ReportMixin:
             "daxfs": "daxfs_backing_fincore_bytes",
         }[self.mode]
 
-    def batch_memory(self, batch: dict) -> dict:
+    def batch_memory(self, batch: dict, window: tuple[float, float] | None = None) -> dict:
         if not self.benchmark_host_metrics.is_file():
             return {"samples": 0}
-        started = datetime.fromisoformat(batch["started_at"]).timestamp()
-        completed = datetime.fromisoformat(batch["completed_at"]).timestamp()
+        if window is not None:
+            started, completed = window
+        else:
+            started = datetime.fromisoformat(batch["started_at"]).timestamp()
+            completed = datetime.fromisoformat(batch["completed_at"]).timestamp()
         with self.benchmark_host_metrics.open(encoding="utf-8", newline="") as stream:
             rows = [
                 row
@@ -1069,9 +1085,145 @@ class ReportMixin:
             ),
         }
 
+    def agent_window_guest_summary(self, rows: list[dict]) -> dict:
+        used = []
+        cache = []
+        total = None
+        for row in rows:
+            row_used, row_cache = guest_used_cache_bytes(row)
+            if row_used is not None:
+                used.append(row_used)
+            if row_cache is not None:
+                cache.append(row_cache)
+            if total is None and row.get("guest_memtotal_kib"):
+                try:
+                    total = int(row["guest_memtotal_kib"]) << 10
+                except ValueError:
+                    pass
+        summary = {
+            "tasks": 0,
+            "tasks_with_periodic_samples": 0,
+            "samples": len(rows),
+            "periodic_samples": 0,
+            "periodic_ok": None,
+            "periodic_failed": None,
+            "periodic_error": None,
+            "step_error": None,
+            "mem_total_bytes": total,
+            "cpu_used_pct_mean": None,
+            "cpu_used_pct_peak": None,
+            "cpu_used_pct_p95": None,
+        }
+        for name, items in (("mem_used", used), ("mem_cache", cache)):
+            summary[f"{name}_first_bytes"] = items[0] if items else None
+            summary[f"{name}_last_bytes"] = items[-1] if items else None
+            summary[f"{name}_peak_bytes"] = max(items) if items else None
+            summary[f"{name}_growth_bytes"] = (
+                max(items) - items[0] if items else None
+            )
+        return summary
+
+    def developer_window(self, trial_dir: Path, duration: float) -> tuple[float, float]:
+        samples_path = trial_dir / "step-samples.csv"
+        bounds = []
+        if samples_path.is_file():
+            with samples_path.open(encoding="utf-8-sig", newline="") as stream:
+                for row in csv.DictReader(stream):
+                    stamp = row.get("started_at")
+                    if not stamp:
+                        continue
+                    try:
+                        start = datetime.fromisoformat(stamp).timestamp()
+                        elapsed = float(row.get("elapsed_sec") or 0)
+                    except ValueError:
+                        continue
+                    bounds.append((start, start + max(0.0, elapsed)))
+        if bounds:
+            return min(item[0] for item in bounds), max(item[1] for item in bounds)
+        mtime = trial_dir.stat().st_mtime if trial_dir.is_dir() else time.time()
+        return mtime - duration, mtime
+
+    def developer_benchmark_summary(self) -> dict | None:
+        rows = read_developer_ratio_rows(self.bench_dir)
+        if not rows:
+            return None
+        all_agent_rows = read_agent_rows(self.benchmark_agent_guest_metrics)
+        batches = []
+        for row in rows:
+            ratio = int(float(row["ratio"]))
+            repeat = int(float(row["repeat"]))
+            concurrency = int(float(row["concurrency"]))
+            trial_dir = self.bench_dir / f"ratio-{ratio:02d}" / f"repeat-{repeat:02d}"
+            duration = float(row.get("requested_duration_sec") or row.get("actual_duration_sec") or 0)
+            window = self.developer_window(trial_dir, duration)
+            win_agent_rows = [
+                agent_row
+                for agent_row in all_agent_rows
+                if window[0] <= float(agent_row["timestamp"]) <= window[1]
+            ]
+            completed = int(float(row.get("completed_tasks") or 0))
+            interrupted = int(float(row.get("interrupted_tasks") or 0))
+            failed_tasks = int(float(row.get("failed_tasks") or 0))
+            sample_commands = int(float(row.get("sample_commands") or 0))
+            batch = {
+                "ratio": ratio,
+                "repeat": repeat,
+                "bench_kind": "developer",
+                "concurrency": concurrency,
+                "running_peak": int(float(row.get("running_concurrency") or concurrency)),
+                "total": None,
+                "succeeded": completed,
+                "failed": failed_tasks,
+                "prepare_failed": 0,
+                "interrupted": interrupted,
+                "sample_commands": sample_commands,
+                "completed_tasks": completed,
+                "interrupted_tasks": interrupted,
+                "failed_tasks": failed_tasks,
+                "error": None if row.get("error_status") == "ok" else row.get("error_status"),
+                "elapsed_sec": duration,
+                "throughput_tasks_per_sec": completed / duration if duration else None,
+                "throughput_commands_per_sec": sample_commands / duration if duration else None,
+                "started_at": datetime.fromtimestamp(window[0]).astimezone().isoformat(),
+                "completed_at": datetime.fromtimestamp(window[1]).astimezone().isoformat(),
+                "guest_metrics": self.agent_window_guest_summary(win_agent_rows),
+                "memory": self.batch_memory({}, window=window),
+            }
+            batches.append(batch)
+        bench_host_rows = []
+        if self.benchmark_host_metrics.is_file():
+            with self.benchmark_host_metrics.open(encoding="utf-8", newline="") as stream:
+                bench_host_rows = list(csv.DictReader(stream))
+        tasks = sum(b["succeeded"] + b["interrupted"] + b["failed"] for b in batches)
+        return {
+            "bench_kind": "developer",
+            "base_count": self.base_count,
+            "ratios": self.ratios,
+            "repeats": self.repeats,
+            "total_multiplier": self.total_multiplier,
+            "tasks": tasks,
+            "succeeded": sum(b["succeeded"] for b in batches),
+            "failed": sum(b["failed"] for b in batches),
+            "interrupted": sum(b["interrupted"] for b in batches),
+            "prepare_failed": 0,
+            "commands": sum(b["sample_commands"] for b in batches),
+            "guest_metrics": self.agent_window_guest_summary(all_agent_rows),
+            "cpu_metrics": {
+                **summarize_host_cpu(bench_host_rows),
+                **summarize_guest_cpu(all_agent_rows),
+            },
+            "host_metrics": self.host_summary(self.benchmark_host_metrics),
+            "pagecache_metrics": self.pagecache_summary(
+                self.benchmark_pagecache_metrics
+            ),
+            "batches": batches,
+        }
+
     def benchmark_summary(self) -> dict | None:
         result_pairs = self.load_results(self.bench_dir)
         if not result_pairs:
+            if read_developer_ratio_rows(self.bench_dir):
+                return self.developer_benchmark_summary()
             return None
         documents = [document for _, document in result_pairs]
         batches = []
@@ -1080,6 +1232,15 @@ class ReportMixin:
             batch_documents = [
                 document for _, document in self.load_results(path.parent)
             ]
+            guest_metrics = self.guest_summary(batch_documents)
+            if not self.profile.requires_envd_samples and not guest_metrics.get("samples"):
+                started = datetime.fromisoformat(batch["started_at"]).timestamp()
+                completed = datetime.fromisoformat(batch["completed_at"]).timestamp()
+                win_rows = [
+                    r for r in read_agent_rows(self.benchmark_agent_guest_metrics)
+                    if started <= float(r["timestamp"]) <= completed
+                ]
+                guest_metrics = self.agent_window_guest_summary(win_rows)
             batches.append(
                 {
                     "ratio": int(path.parent.parent.name.split("-")[1]),
@@ -1092,7 +1253,7 @@ class ReportMixin:
                     "succeeded": batch.get("succeeded"),
                     "failed": batch.get("failed"),
                     "prepare_failed": sum(
-                        prepare_failure(document) is not None
+                        self.profile.trajectory_error(self, document) is not None
                         for document in batch_documents
                     ),
                     "interrupted": batch.get("interrupted"),
@@ -1105,7 +1266,7 @@ class ReportMixin:
                     ),
                     "started_at": batch.get("started_at"),
                     "completed_at": batch.get("completed_at"),
-                    "guest_metrics": self.guest_summary(batch_documents),
+                    "guest_metrics": guest_metrics,
                     "memory": self.batch_memory(batch),
                 }
             )
@@ -1114,6 +1275,7 @@ class ReportMixin:
             with self.benchmark_host_metrics.open(encoding="utf-8", newline="") as stream:
                 bench_host_rows = list(csv.DictReader(stream))
         return {
+            "bench_kind": "batch",
             "base_count": self.base_count,
             "ratios": self.ratios,
             "repeats": self.repeats,
@@ -1122,10 +1284,15 @@ class ReportMixin:
             "succeeded": sum(bool(document.get("succeeded")) for document in documents),
             "failed": sum(not document.get("succeeded") for document in documents),
             "prepare_failed": sum(
-                prepare_failure(document) is not None for document in documents
+                self.profile.trajectory_error(self, document) is not None
+                for document in documents
             ),
             "commands": sum(document.get("commands") or 0 for document in documents),
-            "guest_metrics": self.guest_summary(documents),
+            "guest_metrics": (
+                self.guest_summary(documents)
+                if self.profile.requires_envd_samples or self.guest_summary(documents).get("samples")
+                else self.agent_window_guest_summary(read_agent_rows(self.benchmark_agent_guest_metrics))
+            ),
             "cpu_metrics": {
                 **summarize_host_cpu(bench_host_rows),
                 **summarize_guest_cpu(
@@ -1142,7 +1309,7 @@ class ReportMixin:
     def _agent_metrics_line(self, agent_metrics: dict, bytes_mib) -> str:
         """The summary_md line for the agent-relay guest channel."""
         if not agent_metrics.get("samples"):
-            return "- Guest agent（vsock）：无样本（未运行或 OSWORLD_AGENT_SAMPLE=0）"
+            return f"- Guest agent（vsock）：无样本（未运行或 {self.profile.env_prefix}_AGENT_SAMPLE=0）"
         parts = [
             f"- Guest agent（vsock）：{agent_metrics['samples']} 个样本"
             f"（沙箱 {len(agent_metrics.get('sandbox_ids') or [])} 个）"
@@ -1190,7 +1357,7 @@ class ReportMixin:
             replay["timed_out_commands"] = sum(
                 bool(step.get("timed_out")) for step in steps
             )
-            replay["prepare_error"] = prepare_failure(self.result)
+            replay["prepare_error"] = self.profile.trajectory_error(self, self.result)
         guest_metrics = self.guest_summary()
         host_metrics = self.host_summary()
         pagecache_metrics = self.pagecache_summary()
@@ -1209,6 +1376,8 @@ class ReportMixin:
         if self.requested_stage == "ab":
             template_parameters["ab_modes"] = list(self.ab_modes)
         data = {
+            "dataset": self.profile.key,
+            "bench_kind": self.bench_kind,
             "schema_version": "1.0",
             "status": self.status,
             "requested_stage": self.requested_stage,
@@ -1275,12 +1444,17 @@ class ReportMixin:
             json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         lines = [
-            "# OSWorld 轨迹回放与共享内存 summary",
+            f"# {self.profile.title} 轨迹回放与共享内存 summary",
             "",
             f"- 状态：**{self.status.upper()}**",
             f"- 请求阶段：`{self.requested_stage}`；结束位置：`{self.stage}`",
             f"- 总耗时：{data['elapsed_sec']:.1f} s",
-            f"- 镜像：`{self.image}`",
+        ]
+        if self.image is not None:
+            lines.append(f"- 镜像：`{self.image}`")
+        else:
+            lines.append(f"- 轨迹数：{len(self.selected_stems)}（逐轨迹镜像见 manifest.json）")
+        lines.extend([
             (
                 f"- 模板：{' vs '.join(self.ab_modes)}，{self.accel}"
                 if self.requested_stage in {"ab", "report"} and self.is_ab_report_root()
@@ -1289,7 +1463,7 @@ class ReportMixin:
             f"- 轨迹：`{self.trajectory}`（{self.trajectory_steps or '?'} 步）",
             f"- 跳过录制等待：{self.skip_delays}",
             "",
-        ]
+        ])
         if self.error:
             lines.extend([f"错误：{self.error}", ""])
         if replay:
@@ -1510,8 +1684,11 @@ class ReportMixin:
                 mode: batches[key] for mode, batches in batches_by_mode.items()
             }
             baseline = batch_by_mode[base_mode]
+            compare_fields = (
+                ("concurrency",) if baseline.get("bench_kind") == "developer" else ("concurrency", "total")
+            )
             for mode, batch in batch_by_mode.items():
-                for field in ("concurrency", "total"):
+                for field in compare_fields:
                     if batch.get(field) != baseline.get(field):
                         raise StageError(
                             f"A/B batch {key} has different {field} in {mode}: "
@@ -1630,6 +1807,11 @@ class ReportMixin:
                 ("elapsed_sec", "", "elapsed_sec"),
                 ("throughput_tasks_per_sec", "", "throughput_tasks_per_sec"),
             )
+            if baseline.get("bench_kind") == "developer":
+                metrics += (
+                    ("throughput_commands_per_sec", "", "throughput_commands_per_sec"),
+                    ("sample_commands", "", "sample_commands"),
+                )
             for exp_mode in exp_modes:
                 experiment = batch_by_mode[exp_mode]
                 mode_savings = savings[exp_mode]
@@ -1668,7 +1850,7 @@ class ReportMixin:
                 mem_only = {
                     key: value for key, value in mem.items() if key not in cpu
                 }
-                return {
+                entry = {
                     "running_peak": batch.get("running_peak"),
                     "succeeded": batch.get("succeeded"),
                     "failed": batch.get("failed"),
@@ -1678,6 +1860,16 @@ class ReportMixin:
                     "cpu": cpu,
                     "guest_metrics": batch.get("guest_metrics"),
                 }
+                if batch.get("bench_kind") == "developer":
+                    entry.update(
+                        {
+                            "completed_tasks": batch.get("completed_tasks"),
+                            "interrupted_tasks": batch.get("interrupted_tasks"),
+                            "sample_commands": batch.get("sample_commands"),
+                            "throughput_commands_per_sec": batch.get("throughput_commands_per_sec"),
+                        }
+                    )
+                return entry
 
             comparisons.append(
                 {
@@ -1939,7 +2131,7 @@ class ReportMixin:
         if self.comparison_charts_dir.exists():
             shutil.rmtree(self.comparison_charts_dir)
         env = os.environ.copy()
-        env.setdefault("MPLCONFIGDIR", str(ROOT / "build/osworld-smoke/.matplotlib"))
+        env.setdefault("MPLCONFIGDIR", str(self.venv.parent / ".matplotlib"))
         result = subprocess.run(
             [
                 str(self.python),
@@ -2061,17 +2253,18 @@ class ReportMixin:
         accel = json.loads(
             (self.run_dir / base_mode / "summary.json").read_text(encoding="utf-8")
         ).get("host", {}).get("accel", "unknown")
-        mode_links = "；<br>".join(
-            (
-                (
-                    f"{mode} 基线：<code>{run_dirs[mode]}</code>"
-                    if mode == base_mode
-                    else f"{mode} 实验组：<code>{run_dirs[mode]}</code>"
-                )
-                + f'（<a href="{mode}/benchmark/index.html">{mode} 单组报告</a>）'
-                for mode in modes
+        def mode_link(mode: str) -> str:
+            label = (
+                f"{mode} 基线：<code>{run_dirs[mode]}</code>"
+                if mode == base_mode
+                else f"{mode} 实验组：<code>{run_dirs[mode]}</code>"
             )
-        )
+            html_path = Path(run_dirs[mode]) / "benchmark" / "index.html"
+            if html_path.is_file():
+                return label + f'（<a href="{mode}/benchmark/index.html">{mode} 单组报告</a>）'
+            return label
+
+        mode_links = "；<br>".join(mode_link(mode) for mode in modes)
         html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>

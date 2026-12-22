@@ -201,5 +201,10 @@
   `traces/osworld/`（`--traces-dir`/`OSWORLD_TRACES_DIR` 可覆盖），镜像位置参数可省略（按 guest 架构取
   `traces/osworld/manifest.json`），外部 `agent-workload-benchmark-suite` 只提供 `agent_replay` runner 代码。
   SWE-bench 轨迹在 `traces/swe-bench/replays/`（`dataset.yaml` 声明布局，避免 runner 把同层 `manifest.json`
-  当轨迹），高并发 bench 的 per-mode image map 用 `python3 dev/swb-image-maps.py` 从 `manifest.json` 生成到
-  `build/replay/image-maps/`（`--check` 校验），不要手改外部 suite `artifacts/` 下的副本。
+  当轨迹）。OSWorld 与 SWE-bench 的多沙箱回放/压测/A/B 共用引擎 `dev/replaybench/`（DatasetProfile 见
+  `dev/replaybench/profiles/`），统一入口 `dev/replay-bench.py --dataset {osworld,swe-bench} <SUITE>`（完整协议
+  `docs/replay-bench.md`）；`dev/osworld-smoke.py` 是保留 `OSWORLD_*` 的薄壳。SWE-bench `daxfs` 默认
+  `--backing-pmem` + manifest `overlay_pool`，`--bench-kind developer`（默认，固定窗口，guest 内存走 vsock
+  agent 采样）与 `--bench-kind bench`（整轨迹批次）都支持。`dev/swb-templates.py` / `dev/swb-image-maps.py`
+  是同一 Profile 的薄壳（后者输出到 `build/replay/image-maps/`，`--check` 校验），不要手改外部 suite
+  `artifacts/` 下的副本。

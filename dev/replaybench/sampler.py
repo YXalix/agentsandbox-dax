@@ -96,8 +96,10 @@ class HostSampler:
         interval_sec: float,
         mode: str,
         service_pid: int,
+        extra_images: list[Path] | None = None,
     ):
         self.image = image
+        self.images = [image, *(extra_images or [])]
         self.output = output
         self.pagecache_output = pagecache_output
         self.sandboxes_dir = sandboxes_dir
@@ -384,28 +386,36 @@ class HostSampler:
             "ublk": "ublk_rootfs",
             "daxfs": "daxfs_backing",
         }[self.mode]
-        rows = [(lower_kind, "", str(self.image), self._fincore_bytes(self.image))]
-        if self.mode == "daxfs":
-            region_base = self.image.parent / "region.raw"
-            if region_base.is_file():
+        rows = []
+        seen = set()
+        for image in self.images:
+            image = Path(image)
+            if image not in seen:
+                seen.add(image)
+                rows.append((lower_kind, "", str(image), self._fincore_bytes(image)))
+            if self.mode == "daxfs":
+                region_base = image.parent / "region.raw"
+                if region_base.is_file() and region_base not in seen:
+                    seen.add(region_base)
+                    rows.append(
+                        (
+                            "daxfs_region_base",
+                            "",
+                            str(region_base),
+                            self._fincore_bytes(region_base),
+                        )
+                    )
+            memory_base = image.parent / "memory.raw"
+            if memory_base.is_file() and memory_base not in seen:
+                seen.add(memory_base)
                 rows.append(
                     (
-                        "daxfs_region_base",
+                        "ublk_memory_base",
                         "",
-                        str(region_base),
-                        self._fincore_bytes(region_base),
+                        str(memory_base),
+                        self._fincore_bytes(memory_base),
                     )
                 )
-        memory_base = self.image.parent / "memory.raw"
-        if memory_base.is_file():
-            rows.append(
-                (
-                    "ublk_memory_base",
-                    "",
-                    str(memory_base),
-                    self._fincore_bytes(memory_base),
-                )
-            )
         if not self.sandboxes_dir.is_dir():
             return rows
         for sandbox in self.sandboxes_dir.iterdir():

@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """OSWorld 单条/多轨迹回放：支持 pmem、ublk、daxfs 三种 rootfs 模式的构建、并发压测与内存 A/B 对比。
 
+本脚本是兼容薄壳（保留全部 OSWORLD_* 环境变量与默认参数），实现位于共享引擎
+`dev/replaybench/`。OSWorld 与 SWE-bench 的统一入口是 `dev/replay-bench.py`
+（`--dataset osworld|swe-bench`，支持 `--only`/`--limit` 子集、`--bench-kind developer|bench`），
+完整统一协议见 `docs/replay-bench.md`。
+
 只依赖 Python 标准库；suite 只提供 benchmark/agent_replay runner 代码，其运行依赖
 由 uv 安装到 build/osworld-smoke/venv。轨迹默认读仓库自带的 traces/osworld/
 （x86_64 走 replays-x86，aarch64 走 replays-arm，可用 --traces-dir 覆盖）；
@@ -274,11 +279,12 @@ OSWORLD_AGENT_SAMPLE=0         关闭 guest agent（vsock）采样通道，默�
 """
 
 
-# The code lives in dev/osworld/; this shim keeps the documented
-# invocation (and is what `--stage ab` re-executes for its children).
+# The code lives in dev/replaybench/ (shared with SWE-bench via
+# dev/replay-bench.py); this shim keeps the documented OSWorld invocation
+# and the OSWORLD_* environment overrides.
 import sys
 
-from osworld import main
+from replaybench import osworld_main
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(osworld_main())

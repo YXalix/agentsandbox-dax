@@ -92,8 +92,11 @@ def ensure_template(args: argparse.Namespace, mode: str) -> None:
     name = template_name_for(args.name, mode)
     meta = REPO / "build" / "state" / "templates" / name / "meta.json"
     if meta.exists() and not args.force_rebuild:
-        log(f"template {name}: exists, skip")
-        return
+        recorded = json.loads(meta.read_text(encoding="utf-8"))
+        if bool(recorded.get("backing_pmem")) == (mode == "daxfs"):
+            log(f"template {name}: exists, skip")
+            return
+        log(f"template {name}: backing_pmem mismatch, rebuilding")
     asdax = str(REPO / "target" / "release" / "asdax")
     cmd = [
         asdax, "template", "build",
@@ -108,7 +111,7 @@ def ensure_template(args: argparse.Namespace, mode: str) -> None:
         "--force",
     ]
     if mode == "daxfs":
-        cmd += ["--overlay-pool", args.overlay_pool]
+        cmd += ["--backing-pmem", "--overlay-pool", args.overlay_pool]
     log(f"template {name}: building ({' '.join(cmd[3:7])})")
     subprocess.run(cmd, check=True, cwd=REPO)
     log(f"template {name}: ready")

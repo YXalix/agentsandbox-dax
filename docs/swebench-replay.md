@@ -1,104 +1,122 @@
 # SWE-bench 轨迹回放
 
-两条路径：
+仓库自带 55 条轨迹与逐轨迹镜像绑定（`traces/swe-bench/`）。有三条互补路径：
 
-1. **单轨迹 A/B 对拍**（正确性）：`traces/swe-bench/` 自带 55 条轨迹 +
-   `dev/replay.py`，同一轨迹在 ublk 与 daxfs 模板各跑一遍逐步对拍 rc/stdout/stderr，
-   用法见 [../traces/swe-bench/README.md](../traces/swe-bench/README.md)。
-2. **高并发性能测试**（吞吐 / ublk vs daxfs / 共享 page cache 超分收益）：
-   本文的 runbook。轨迹池（`traces/swe-bench/replays/`）与 per-mode image map
-   （由 `dev/swb-image-maps.py` 从 `manifest.json` 生成）都在本仓库；外部
-   `agent-workload-benchmark-suite` 只提供 `agent_replay` runner 代码，对着
-   本仓库的 `asdax serve` 用 `developer bench` 固定测量窗口跑。
+1. **统一回放 / 压测 / A/B harness（推荐）**：`dev/replay-bench.py --dataset swe-bench`
+   （完整协议见 [replay-bench.md](replay-bench.md)）。模板构建与复用检查、image map、serve
+   启停、guest vsock `/proc` 与 host/QEMU/fincore 采样、两种 bench 模式（`developer` 固定窗口 /
+   `bench` 整轨迹批次）、`comparison.json/md/html` 与图表全自动，产物全在本仓库。
+2. **单轨迹跨模式正确性对拍**：`dev/replay.py` 用 e2b SDK 把同一轨迹在 ublk 与 daxfs
+   各跑一遍，逐步比对 rc/stdout/stderr（输出 `compare.csv`），用法见
+   [../traces/swe-bench/README.md](../traces/swe-bench/README.md)。它的自动建模板同样用
+   daxfs `--backing-pmem`。
+3. **suite 原始 runner 手工编排**：下面第 2 节保留手工命令作为底层参考，日常对比建议用第 1 节。
+
+**模式与模板口径**：SWE-bench `daxfs` 默认采用仓库主推的 `--backing-pmem` 形态
+（`--lower erofs --backing-pmem --overlay-pool <manifest overlay_pool>`，`memory` 默认取
+manifest，`disk` 默认 20G），`ublk` 为 `--lower ext4` COW rootfs。模板名与 manifest 对应：
+daxfs 为 `entry["name"]`，ublk 为 `<name>-ublk`，pmem（可选）为 `<name>-pmem`。早期不带
+`--backing-pmem` 构建的同名 daxfs 模板与当前内存模型不同，统一 harness 会在 `template_status`
+里检测到 `backing_pmem` 不符并自动重建（显式 `--stage build` 总是 `--force` 重建）。
 
 ## 前置
 
-- 本仓库 `make artifacts release` 已完成（`target/release/asdax` 存在）；
-  下文用 `D` 表示本仓库检出路径，`SUITE` 表示 suite 检出路径（仅取 runner）：
-
+- `make artifacts release` 已完成或让 `--stage build` 自动跑；`target/release/asdax` 存在。
+- 外部 `agent-workload-benchmark-suite` 检出路径（只取 `benchmark/agent_replay` runner 代码）：
   ```bash
-  D=/path/to/agentsandbox-dax
-  SUITE=/path/to/agent-workload-benchmark-suite
+  S=/home/nashzhou/code/agent-workload-benchmark-suite
   ```
+- 统一 harness 自动创建并维护 runner venv（SWE-bench 默认 `build/replaybench/venv`，
+  可用 `--venv` 覆盖）。正式采数前切 performance governor（见 verification-playbook 纪律节），
+  guest 4 GiB/沙箱，31 GiB 宿主从 `base-count` 2、`ratios 1,2` 起步。
 
-- suite runner 依赖：
+## 1. 统一 harness 路径
 
-  ```bash
-  cd "$SUITE"
-  uv venv benchmark/agent_replay/.venv
-  uv pip install --python benchmark/agent_replay/.venv/bin/python \
-    -r benchmark/agent_replay/requirements.txt
-  ```
+### 1.1 快速 A/B（`developer bench`，默认模式）
 
-- 采数前把宿主 governor 切 performance（见 verification-playbook 的纪律节），
-  并留意 `free -g` 的 MemAvailable：guest 4 GiB/沙箱，31 GiB 级宿主机从
-  base-count 2–4 起步。
-
-## 1. 构建模板（daxfs 与 ublk 各一组）
-
-模板名与轨迹的绑定由 `traces/swe-bench/manifest.json` 驱动：每条轨迹一对——
-`swb-*`（daxfs）与 `swb-*-ublk`（ublk 基线），共 55 对。构建参数与既有模板
-meta.json 记录一致：`--memory 4G --smp 2 --disk 20G --accel kvm`（ublk 另带
-`--lower ext4`，daxfs 带 `--lower erofs --overlay-pool`，默认 4G、manifest 可逐条覆盖；
-daxfs 只以非压缩 EROFS 作 `mkdaxfs` 输入中间层，不接受 ext4 rootfs 产物）。镜像按 manifest
-从 registry 直拉（凭据沿用 docker 配置），已拉过的 lower 走缓存。
+首轮沙箱快进到随机中轨迹步，全部就位 + 错锋 + `--warmup` 后开 `--duration` 固定窗口，窗口内按
+`delay_time` 实时放样，关窗时 `interrupted` 属正常。SWE-bench `developer bench` **默认保留
+录制延迟**（不传 `--skip-delays`），guest 内存来自 vsock agent 每 0.5s `/proc` 采样，内存物理分摊看
+QEMU VMA PSS。
 
 ```bash
-# daxfs 组：swb-* × 55
+sudo -E python3 dev/replay-bench.py --dataset swe-bench "$S" \
+  --stage ab --ab-modes ublk,daxfs --bench-kind developer \
+  --base-count 2 --ratios 1,2 --repeats 3 \
+  --warmup 30s --duration 10m --prewarm-timeout 1h \
+  -o build/swe-bench/runs/swb-dev-ab
+
+# 小规模先冒烟：--only 指定 stem（可重复）或 --limit N 取前 N 条，--jobs 控制建模板并行度
+sudo -E python3 dev/replay-bench.py --dataset swe-bench "$S" \
+  --stage ab --ab-modes ublk,daxfs \
+  --only vaskoz__dailycodingproblem-go-763 --only vaskoz__dailycodingproblem-go-562 \
+  --base-count 2 --ratios 1,2 --repeats 1 --duration 3m --warmup 10s \
+  -o build/swe-bench/runs/swb-dev-ab-smoke
+```
+
+- `ab` 默认复用配置匹配、`backing_pmem`/`overlay_pool` 一致且快照不旧于当前 Image/QEMU 的模板；
+  `--rebuild` 强制重建模板并清旧 bench，`--force` 只重跑 bench（模板不重建）。
+- 全量 55 对构建是小时级操作；也可先用批量脚本只建模板（薄壳调同一 Profile）：
+  `sudo -E python3 dev/swb-templates.py --jobs 2`（`--mode ublk`、`--only <stem>`、`--dry-run` 可用）。
+- 也可把 `--ab-modes` 换成三模式 `ublk,pmem,daxfs`（首个为基线，其余分别与基线算 savings）。
+
+### 1.2 单轨迹冒烟与整轨迹批次 bench
+
+```bash
+# 单轨迹真实回放（daxfs --backing-pmem 模板若缺会先 build）
+sudo -E python3 dev/replay-bench.py --dataset swe-bench "$S" \
+  --stage build --mode daxfs --only vaskoz__dailycodingproblem-go-763 \
+  -o build/swe-bench/runs/swb-smoke
+sudo -E python3 dev/replay-bench.py --dataset swe-bench "$S" \
+  --stage replay --mode daxfs --only vaskoz__dailycodingproblem-go-763 \
+  -o build/swe-bench/runs/swb-smoke
+
+# 整轨迹批次 bench（--bench-kind bench；整轨迹跑完一个任务，默认保留延迟，调试可加 --skip-delays）
+sudo -E python3 dev/replay-bench.py --dataset swe-bench "$S" \
+  --stage bench --mode ublk --bench-kind bench --limit 2 \
+  --base-count 2 --ratios 1,2 --repeats 1 \
+  -o build/swe-bench/runs/swb-batch
+
+# 离线重出 summary 与 comparison（免 root）
+python3 dev/replay-bench.py --dataset swe-bench "$S" \
+  --stage report -o build/swe-bench/runs/swb-dev-ab
+```
+
+验收口径：
+- `replay`：`replay-result.json` `succeeded=true` 且宿主/QEMU/fincore 与 vsock agent 样本齐全。
+  探索性命令非零退出不算失败。
+- `developer` bench：runner 退出码 0，`ratio-summary.csv` 每行 `error_status == "ok"`，采样齐全。
+  非零命令 rc 忠实于原轨迹，看吞吐（`throughput_tasks_per_sec` = 窗口内完成任务数/窗口秒、
+  `throughput_commands_per_sec` = 窗口采样命令数/窗口秒）与内存/CPU 曲线，不把非零 rc 当失败。
+- `bench`：所有 `replay-result.json` `succeeded=true` 且采样齐全。
+
+对比阅读：`comparison.json`（schema 2.0，`savings = 基线 − 实验组`；注意吞吐类 savings 为负才表示
+实验组吞吐更高）、`comparison.md`、`comparison.html`（自包含图表）。
+
+## 2. 手工 suite runner 流程（底层参考）
+
+不想用统一 harness 时可手工调用 suite。先构建模板（缺省 daxfs + ublk 两组；daxfs 带
+`--backing-pmem`）并生成静态 image map：
+
+```bash
+sudo -E python3 dev/swb-templates.py --mode ublk --jobs 2
 sudo -E python3 dev/swb-templates.py --mode daxfs --jobs 2
 
-# ublk 组：swb-*-ublk × 55
-sudo -E python3 dev/swb-templates.py --mode ublk --jobs 2
+python3 dev/swb-image-maps.py          # 写入 build/replay/image-maps/
+python3 dev/swb-image-maps.py --check
 ```
 
-- 两组一次建完：省略 `--mode`（等价于上面两条顺序执行）。
-- 断点续跑：已存在的模板自动跳过；内核或 QEMU 变更后模板必须重建
-  （模板绑定内核 Image 与 QEMU，旧快照不可复用）：
-  `sudo -E python3 dev/swb-templates.py --force`。
-- 预览（免 root）：`python3 dev/swb-templates.py --dry-run`。
-- 单条调试：`--only <轨迹 stem>`；`--jobs` 控制并行度（每次构建都要拉镜像 +
-  起快照 VM，本机建议 2）。
-
-## 2. 启动 asdax serve
+- `build/replay/image-maps/image-map-{daxfs,ublk}.json`：55 条全池映射（文件名与历史一致）。
+- `image-map-verify-{daxfs,ublk}.json`：单轨迹验证集（默认 `vaskoz__dailycodingproblem-go-763`，
+  `--verify-stem` 可换）。
+- `sudo -E target/release/asdax serve --listen 127.0.0.1:8000 --port-range 20000-40000`
+  起服务（`curl --noproxy '*' -fsS http://127.0.0.1:8000/health` 返回 ok）。
+- 在 suite 目录（`uv venv benchmark/agent_replay/.venv` +
+  `uv pip install ... -r benchmark/agent_replay/requirements.txt`）运行：
 
 ```bash
-sudo -E target/release/asdax serve --listen 127.0.0.1:8000 --port-range 20000-40000
-```
-
-serve 需要 root（ublk/loop 挂载）。并发数受 port range 宽度限制（每沙箱一个
-hostfwd 端口 + 一个 vsock cid），默认 20000-40000 足够。健康检查：
-`curl --noproxy '*' -fsS http://127.0.0.1:8000/health` 返回 `ok`。
-
-## 3. bench：developer bench 固定测量窗口
-
-轨迹 → 模板的绑定从本仓库 `traces/swe-bench/manifest.json` 生成（键为轨迹
-文件名，免 root，不改动外部 suite 检出）：
-
-```bash
-python3 "$D/dev/swb-image-maps.py"          # 写入 $D/build/replay/image-maps/
-python3 "$D/dev/swb-image-maps.py" --check  # 校验已有映射与 manifest 一致
-```
-
-- `build/replay/image-maps/image-map-daxfs.json`：55 条 → `swb-*`
-- `build/replay/image-maps/image-map-ublk.json`：55 条 → `swb-*-ublk`
-- `build/replay/image-maps/image-map-verify-{daxfs,ublk}.json`：单轨迹验证集
-  （默认 `vaskoz__dailycodingproblem-go-763`，`--verify-stem` 可换）
-
-`--trajectory-dir` 直接传 `$D/traces/swe-bench`：目录内的 `dataset.yaml` 让
-runner 自动进入 `replays/` 子目录，不会把同层的 `manifest.json` 误读成轨迹。
-
-为什么用 `developer bench` 而不是 plain `bench`：SWE-bench 单条轨迹 median
-≈ 20 min，整轨迹跑完再换下一轮（plain bench）一个 wave 数小时；developer bench
-先把首轮沙箱**快进定位**到随机中轨迹步（前缀命令真实执行、跳过思考延迟，受
-`--prewarm-timeout` 约束），全部就位 + 0–30s 错锋 + `--warmup` 沉淀后打开
-`--duration` 固定窗口。窗口内命令按记录的 `delay_time` 实时放，完成的任务循环
-取下一条轨迹保持并发恒定，关窗后按 `--destroy-batch-size` 分批销毁。测的是
-**稳态并发负载**下的吞吐与内存。
-
-### 3.1 daxfs 组
-
-```bash
-cd "$SUITE"
+D=/path/to/agentsandbox-dax
+cd "$S"
 export E2B_API_KEY=local
 benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner developer bench \
   --mode continuous \
@@ -110,104 +128,24 @@ benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner develop
   --warmup 30s --duration 10m \
   --no-observability-per-vm \
   --command-timeout-sec 900 --request-timeout-sec 300 \
-  --output-dir benchmark/agent_replay/report/runs/swe-asdax-daxfs
+  --output-dir benchmark/agent_replay/report/runs/swe-manual-daxfs
 ```
 
-### 3.2 ublk 组
+手工模式注意事项：
+- `--no-observability-per-vm` 或 `--no-observability`：suite per-VM 序列只认 Firecracker；suite 的
+  host 级 `observability/` 在 QEMU 下只有部分字段。要完整的 QEMU 分 VMA PSS、fincore、guest `/proc`
+  时序与跨模式 savings 报告，直接用第 1 节的统一 harness。
+- 不要加 `--sandbox-metrics`（developer bench 不导出其结果）或 `--drop-caches-every`（抹掉共享缓存收益）。
+- 全池 `--trajectory-dir traces/swe-bench` 要求 image map 覆盖整池；小池用 `--trajectory <file>`
+  或统一 harness 自动生成的子集池。
+- 单轨迹调试：`python -m benchmark.agent_replay.runner run --mode continuous --trajectory ... --template ...`
+  （`run` 支持 `--sandbox-metrics` 与逐步 `replay-result.json`）。
 
-与 daxfs 组**完全相同**的参数，只换 image map 和输出目录：
+## 3. 历史验证记录（2026-12-21）
 
-```bash
-benchmark/agent_replay/.venv/bin/python -m benchmark.agent_replay.runner developer bench \
-  --mode continuous \
-  --api-url http://127.0.0.1:8000 \
-  --base-count 4 --ratios 1,2 \
-  --trajectory-dir "$D/traces/swe-bench" \
-  --image-map "$D/build/replay/image-maps/image-map-ublk.json" \
-  --prewarm-concurrency 2 \
-  --warmup 30s --duration 10m \
-  --no-observability-per-vm \
-  --command-timeout-sec 900 --request-timeout-sec 300 \
-  --output-dir benchmark/agent_replay/report/runs/swe-asdax-ublk
-```
-
-两组**交替**执行（ublk/daxfs/ublk/…），每组至少 3 次重复，不要分开集中在
-一天的不同时段跑。
-
-## 4. 对比口径与要点
-
-- 并发 = ratio × base-count 个槽位轮转 55 条轨迹池；首轮每槽随机定位到一条
-  轨迹的中点，之后整轨迹循环。超分收益看 ratio 2 相对 ratio 1 的吞吐/内存
-  变化：daxfs 的共享 page cache 使同样的宿主内存能托起更多并发——对比两组在
-  **相同并发数**下的 host `MemTotal-MemFree` / 每沙箱边际内存，以及**相同内存
-  预算**下各自能承载的并发数。
-- `--no-observability-per-vm` 必加：per-VM 序列只认 Firecracker，asdax 是
-  QEMU；host 级 /proc 时序（`observability/` + 根目录
-  `host-metrics-window.csv`：mem_used_gb/mem_cached_gb/sandboxes_running/
-  ublk_devices 等）保留，这是对**比的主通道**。不要加 `--sandbox-metrics`：
-  它的 envd 采集依赖 suite 自有 sandbox 对象的 `envd_api_url`（stock e2b
-  SDK 没有，静默跳过），逐步 guest /proc 采样也不导出到 developer bench
-  产物——guest 内部 mem_used/mem_cache 走 asdax 侧工具（如 osworld-smoke
-  的 agent vsock 通道），或在 suite 侧扩展 QEMU 感知后再加回。
-- 测量时不要加 `--drop-caches-every`（会把 page cache 收益恰好抹掉）。
-- 结果分析：`observability/` host 指标时序 + `ratio-summary.csv` /
-  `task-outcomes.csv` / `step-latency.csv`（逐步耗时分布）/ 根目录
-  `host-metrics-window.csv`，按 `START_TIME`/`END_TIME` 窗口切片（suite 提供
-  `report.window_slice` 离线切片）；两组按同一 ratio 对齐比较。
-- 首轮定位失败的沙箱会记账并立刻释放名额补位；某条轨迹反复定位失败先按
-  「单轨迹调试」排查。窗口内 rc 非零不算失败——回放忠实于原轨迹（探索性
-  命令的非零退出属正常），只看吞吐与资源曲线。
-- 冒烟（不建沙箱、秒级）：`developer bench --mode continuous --mock
-  --base-count 2 --ratios 1 --duration 15s ...`（同 trajectory-dir/image-map）。
-- image map 必须覆盖轨迹池的**每一条**轨迹（runner 拒绝未绑定的轨迹）；
-  小规模验证用 `--trajectory "$D/traces/swe-bench/replays/<stem>.replay.json"`
-  代替 `--trajectory-dir`（配 `image-map-verify-{daxfs,ublk}.json`）。
-
-## 5. 真实验证记录（2026-12-21，x86_64 + KVM，本机）
-
-按本文流程真实跑通的最小闭环（完整 55 对模板构建即第 1 节命令，属耗时批量
-操作未全量执行；其余 53 对经 `--dry-run` + 一致性脚本校验）：
-
-- **模板构建**：`sudo -E python3 dev/swb-templates.py --only vaskoz__dailycodingproblem-go-763 --force --jobs 1` 真实重建 daxfs + ublk 各 1 个（OCI lower 缓存命中，5 s/2 s，built=2 failed=0），绑定当前内核 Image（18:08）与 QEMU。
-- **serve**：`sudo -E target/release/asdax serve --listen 127.0.0.1:8000 --port-range 20000-40000`，`/health` 返回 ok；沙箱亚秒就绪（daxfs 0.98 s、ublk 0.21 s）。
-- **真实 developer bench（两组均 RC=0，trial status=ok）**：单轨迹池
-  （`--trajectory` + `dev/swb-image-maps.py` 生成的 `image-map-verify-{daxfs,ublk}.json`）、base-count 2、
-  ratio 1、窗口 5 min、warmup 30s：
-  - daxfs：首轮定位 start_step=15/2（随机中点快进生效），窗口内 4 次
-    assignment（2 completed + 2 关窗 interrupted，failed=0），75 步采样；
-  - ublk：定位 start_step=18/10，5 次 assignment（3 completed + 2
-    interrupted，failed=0），85 步采样；
-  - 产物（`benchmark/agent_replay/report/runs/swe-verify-{daxfs,ublk}/`）：
-    `ratio-summary.csv`、`task-outcomes.csv`、`step-latency.csv`、
-    `host-metrics-window.csv`（1 Hz，含 sandboxes_running=2、ublk_devices=2）、
-    `observability/metrics.jsonl`。
-- **方向性 host 内存 sanity（单轮、2 沙箱、小轨迹，不作结论）**：窗口内
-  mem_used_gb 两组均 ≈4.2–4.4；daxfs host mem_cached 峰值 23.9 vs ublk
-  17.7——共享 lower 缓存命中宿主 page cache 的方向符合预期，正式结论待
-  全量模板 + 正式并发扫测。
-- **清理验证**：serve 收到 TERM 后「destroying all sandboxes → all sandboxes
-  destroyed」，端口关闭；`build/state/sandboxes` 清空；root 拉起的
-  ublk-daemon 退出后残留的 root 属主 `ublk-daemon.sock/.pid` 已删除（
-  root 冒烟后必查项，见 AGENTS.md）。
-- 验证中确认的坑（已写入上文要点）：`--trajectory-dir` 要求 image map 覆盖
-  整池（runner 拒绝未绑定轨迹），小规模验证须用 `--trajectory <file>`；
-  `--sandbox-metrics` 在 asdax 上静默无效。
-
-## 单轨迹调试
-
-```bash
-(cd "$SUITE" && E2B_API_KEY=local benchmark/agent_replay/.venv/bin/python \
-  -m benchmark.agent_replay.runner run \
-  --mode continuous \
-  --trajectory "$D/traces/swe-bench/replays/vaskoz__dailycodingproblem-go-763.replay.json" \
-  --template swb-vaskoz-dailycodingproblem-go-763 \
-  --api-url http://127.0.0.1:8000 \
-  --request-timeout-sec 300 --command-timeout-sec 900 \
-  --output-dir benchmark/agent_replay/report/runs/asdax-smoke)
-```
-
-期望：沙箱亚秒就绪、33 步全部执行、`replay-result.json` 里 `succeeded=true`。
-非零退出若与原轨迹逐字一致（如探索尚未创建的目录），属忠实回放而非环境错误。
-
-前提：恢复后的 virtio-pmem flush 依赖 `patches/qemu/0002`；改 QEMU 或内核后
-模板必须 `--force` 重建（见 [kernel-patches.md](kernel-patches.md)）。
+早期手工 `developer bench` 闭环（当时 daxfs 模板为 `--overlay-pool` 非 `--backing-pmem` 形态）：
+单轨迹 `vaskoz__dailycodingproblem-go-763`、base-count 2、ratio 1、窗口 5 min、warmup 30s，
+daxfs 与 ublk 两组 runner 均 RC=0、`ratio-summary.csv` `status=ok`、首轮随机中点定位生效
+（`start_step` 随机），产物含 `ratio-summary.csv`、`task-outcomes.csv`、`step-latency.csv`、
+`host-metrics-window.csv` 与 `observability/metrics.jsonl`；serve 收到 TERM 后销毁全部沙箱并退出。
+当前统一 harness 的小规模实测记录见 `docs/replay-bench.md` 或提交说明。

@@ -1,139 +1,109 @@
 #!/usr/bin/env python3
-"""Build the swb-* template pairs (daxfs + ublk) for traces/swe-bench trajectories.
+"""Batch-build SWE-bench template pairs (thin wrapper over SweBenchProfile).
 
-Reads traces/swe-bench/manifest.json (trajectory stem -> template name, OCI
-image, memory, overlay pool) and runs ``asdax template build`` for every
-missing template: ``<name>`` with ``--mode daxfs`` and ``<name>-ublk`` with
-``--mode ublk``, using the same arguments recorded in the meta.json of the
-existing templates (--memory 4G --smp 2 --disk 20G --accel kvm, --lower
-erofs for daxfs / ext4 for ublk, plus --overlay-pool for daxfs). Existing templates are skipped unless
---force, so the script is resumable and idempotent.
+Template naming and build arguments come from SweBenchProfile
+(dev/replaybench/profiles/swebench.py): daxfs uses --lower erofs +
+--backing-pmem + manifest overlay_pool, ublk uses --lower ext4.  For full
+build + serve + bench + report runs prefer dev/replay-bench.py.
 
-Must run as root (template build needs ublk/mount); use ``sudo -E`` so the
-registry credentials from the invoking user's docker config apply:
+Must run as root unless --dry-run (use sudo -E for registry credentials):
 
-    sudo -E python3 dev/swb-templates.py              # all 55 pairs
-    sudo -E python3 dev/swb-templates.py --mode ublk  # only the -ublk baselines
+    sudo -E python3 dev/swb-templates.py              # daxfs + ublk pairs
+    sudo -E python3 dev/swb-templates.py --mode ublk
     sudo -E python3 dev/swb-templates.py --only vaskoz__dailycodingproblem-go-763
-    python3 dev/swb-templates.py --dry-run            # no root needed to preview
+    python3 dev/swb-templates.py --dry-run
 """
-
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as futures
-import json
-import os
 import pathlib
 import subprocess
 import sys
-import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-TRACES = REPO / "traces" / "swe-bench"
-STATE_TEMPLATES = REPO / "build" / "state" / "templates"
-SMP = "2"
-DISK = "20G"
+sys.path.insert(0, str(REPO / "dev"))
+
+from replaybench.profiles import get_profile  # noqa: E402
+from replaybench.smoke import Smoke, build_parser  # noqa: E402
+
+STATE_TEMPLATES = REPO / "build/state/templates"
 
 
-def log(message: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
-
-
-def load_manifest() -> dict[str, dict]:
-    return json.loads((TRACES / "manifest.json").read_text())
-
-
-def template_meta(name: str) -> pathlib.Path:
+def meta_path(name: str) -> pathlib.Path:
     return STATE_TEMPLATES / name / "meta.json"
 
 
-def build_command(args: argparse.Namespace, entry: dict, mode: str) -> list[str]:
-    name = entry["name"] if mode == "daxfs" else f"{entry['name']}-ublk"
-    cmd = [
-        str(REPO / "target" / "release" / "asdax"), "template", "build",
-        "--name", name,
-        "--mode", mode,
-        "--memory", entry["memory"],
-        "--smp", SMP,
-        "--disk", DISK,
-        "--accel", "kvm",
-        "--lower", "erofs" if mode == "daxfs" else "ext4",
-        "--image", entry["image"],
-        "--force",
-    ]
-    if mode == "daxfs":
-        cmd += ["--overlay-pool", entry["overlay_pool"]]
-    return cmd
-
-
-def build_one(args: argparse.Namespace, stem: str, entry: dict, mode: str) -> str:
-    name = entry["name"] if mode == "daxfs" else f"{entry['name']}-ublk"
-    cmd = build_command(args, entry, mode)
-    if args.dry_run:
-        return f"dry-run {name}: {' '.join(cmd[1:])}"
-    if template_meta(name).exists() and not args.force:
-        return f"skip {name}: exists"
-    log(f"build {name} ({mode}, {stem})")
-    proc = subprocess.run(cmd, cwd=REPO)
-    if proc.returncode != 0:
-        return f"FAIL {name}: exit {proc.returncode}"
-    if not template_meta(name).exists():
-        return f"FAIL {name}: meta.json missing after build"
-    log(f"done {name}")
-    return f"ok {name}"
+def build_one(command: list[str]) -> tuple[bool, str]:
+    name = command[command.index("--name") + 1]
+    proc = subprocess.run(command, cwd=REPO)
+    ok = proc.returncode == 0 and meta_path(name).is_file()
+    return ok, (f"ok {name}" if ok else f"FAIL {name}: exit {proc.returncode}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--only", action="append", metavar="STEM",
-                        help="restrict to a trajectory stem (repeatable); "
-                             "default: every manifest entry")
-    parser.add_argument("--mode", choices=("daxfs", "ublk"), action="append",
-                        help="restrict to one mode (repeatable); default: both")
+                        help="restrict to a trajectory stem (repeatable); default: all")
+    parser.add_argument("--mode", choices=("daxfs", "ublk", "pmem"), action="append",
+                        help="restrict to one mode (repeatable); default: daxfs + ublk")
     parser.add_argument("--force", action="store_true",
                         help="rebuild even when the template exists")
-    parser.add_argument("--jobs", type=int, default=2,
-                        help="parallel template builds (default 2; each build "
-                             "pulls an image and boots a snapshot VM)")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="parallel template builds (default 1; concurrent template build "
+                             "CLIs race on the singleton ublk-daemon, keep 1 unless daemon-safe)")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the build commands without running them")
     args = parser.parse_args()
-    args.jobs = max(1, args.jobs)
 
-    manifest = load_manifest()
-    stems = args.only or sorted(manifest)
-    for stem in stems:
-        if stem not in manifest:
-            sys.exit(f"error: no manifest entry for {stem!r}")
-
-    asdax = REPO / "target" / "release" / "asdax"
-    if not args.dry_run and not asdax.is_file():
-        sys.exit(f"error: {asdax} missing; run make artifacts release first")
-    if not args.dry_run and os.geteuid() != 0:
-        sys.exit("error: template build needs root; re-run with sudo -E")
-
+    cli = build_parser().parse_args(
+        ["--dataset", "swe-bench", "--stage", "build", "--jobs", str(args.jobs)]
+        + sum((["--only", stem] for stem in args.only or []), [])
+        + [str(REPO)]
+    )
+    profile = get_profile("swe-bench", REPO)
+    ctx = Smoke(cli, profile)
     modes = args.mode or ["daxfs", "ublk"]
-    tasks = [(stem, manifest[stem], mode) for stem in stems for mode in modes]
-    results: list[str] = []
-    if args.jobs == 1 or args.dry_run:
-        for stem, entry, mode in tasks:
-            results.append(build_one(args, stem, entry, mode))
-    else:
-        with futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            results = list(pool.map(
-                lambda t: build_one(args, t[0], t[1], t[2]), tasks))
+    commands = [
+        spec.build_argv(REPO / "target/release/asdax", "kvm")
+        for mode in modes
+        for spec in profile.template_specs_for_stems(ctx, mode, ctx.selected_stems)
+    ]
+    if not args.dry_run:
+        asdax = REPO / "target/release/asdax"
+        if not asdax.is_file():
+            sys.exit(f"error: {asdax} missing; run make artifacts release first")
+        import os
 
-    for line in results:
+        if os.geteuid() != 0:
+            sys.exit("error: template build needs root; re-run with sudo -E")
+
+    results: list[tuple[bool, str]] = []
+    pending = []
+    for command in commands:
+        name = command[command.index("--name") + 1]
+        if args.dry_run:
+            results.append((True, f"dry-run {name}: {' '.join(command[1:])}"))
+        elif not args.force and meta_path(name).exists():
+            results.append((True, f"skip {name}: exists"))
+        else:
+            pending.append(command)
+
+    if args.jobs <= 1 or len(pending) <= 1:
+        results.extend(build_one(command) for command in pending)
+    elif pending:
+        with futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            results.extend(pool.map(build_one, pending))
+
+    for _, line in results:
         if line.startswith("dry-run") or not line.startswith(("ok", "skip")):
-            log(line)
-    failed = [r for r in results if r.startswith("FAIL")]
-    built = sum(r.startswith("ok") for r in results)
-    skipped = sum(r.startswith("skip") for r in results)
-    print(f"== summary: built={built} skipped={skipped} failed={len(failed)} ==")
-    if failed:
-        for line in failed:
-            print(f"   {line}")
+            print(line, flush=True)
+    failed = [line for ok, line in results if not ok]
+    built = sum(line.startswith("ok") for _, line in results)
+    skipped = sum(line.startswith("skip") for _, line in results)
+    print(f"== summary: built={built} skipped={skipped} failed={len(failed)} ==", flush=True)
+    for line in failed:
+        print(f"   {line}", flush=True)
     sys.exit(1 if failed else 0)
 
 
