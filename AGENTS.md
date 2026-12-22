@@ -66,7 +66,7 @@
 - **daxfs 文件系统的源码是仓库内真实目录 `kernel/daxfs/`，不是补丁**（vendor 自上游 multikernel/daxfs
   `4831cfde`，GPL-2.0，之后持续修改）：改 daxfs 直接改这里再 `make kernel`；不要在 build 树里改
   `fs/daxfs/` 副本（下次构建按内容比较覆盖回去，clangd 指向的也是副本），也不要为 daxfs 出补丁。
-  `patches/kernel/` 只剩上游系列 0001–0005 加两行挂接 `0006`。迁移前各 daxfs 改动的提交说明留在 git 历史：
+  `patches/kernel/` 是上游系列 0001–0005 加 daxfs 挂接 `0006`、vmemmap 物化计数 `0007` 与 arm64 只读 FS-DAX `PG_dcache_clean` 的 `0008`。迁移前各 daxfs 改动的提交说明留在 git 历史：
   `git log --oneline -- patches/kernel`。
 - guest 内核源码树是本地 git 仓库：`linux-7.3.8` pristine tarball 提交为 `pristine` tag，
   `patches/kernel/*.patch` 按文件名顺序 `git am` 叠加。补丁统一直走

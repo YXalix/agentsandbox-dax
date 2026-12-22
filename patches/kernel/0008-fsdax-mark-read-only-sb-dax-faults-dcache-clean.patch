@@ -1,0 +1,103 @@
+From e3d088fd0031f2236b82da3db466507b116b603c Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzzhou@qq.com>
+Date: Tue, 22 Dec 2026 17:27:08 +0800
+Subject: [PATCH] fsdax: keep ro-mount fsdax pages dcache-clean through
+ insert_page
+
+On arm64, FS-DAX exec fault insertion (dax_fault_iter -> vmf_insert_*)
+maps normal non-special PTEs/PMDs, so set_pte_at() -> __set_ptes_anysz()
+-> __sync_cache_and_tags() calls __sync_icache_dcache().  Unless
+PG_dcache_clean is set on the folio, that runs DC CVAU on the folio's
+linear-map address.
+
+With pmem mode (erofs -o ro,dax=always on virtio-pmem readonly=on), that
+IPA is a read-only KVM memslot.  ARM64 KVM checks stage-2 write permission
+for DC CVAU and aborts with no valid syndrome (NISV, ISV=0); userspace
+(QEMU, or Firecracker via in-kernel injection when NISV_TO_USER is off)
+delivers an external data abort (ESR 0x96000010) and the guest panics
+executing lower binaries.  daxfs fixed its own private fault path in
+kernel/daxfs; pmem mode uses upstream erofs + fs/dax.c and mm insertion.
+
+Setting PG_dcache_clean in dax_fault_iter() before vmf_insert_page_mkwrite()
+is NOT sufficient: insert_page() -> validate_page_before_insert() calls
+flush_dcache_folio(folio), which clears PG_dcache_clean on arm64 right
+before insert_page_into_pte_locked() -> set_pte_at().
+
+Instead set PG_dcache_clean on the folio immediately before set_pte_at()
+in insert_page_into_pte_locked() and immediately before set_pmd_at() in
+insert_pmd(), gated on CONFIG_ARM64, !mkwrite/!write, folio_is_fsdax() and
+sb_rdonly(vma->vm_file->f_inode->i_sb).  Nothing between that point and
+__sync_icache_dcache() clears PG_dcache_clean.  Only struct page flags
+(materialized vmemmap metadata, never the pmem data) are written, and
+non-DAX or writable-sb pages are untouched.  Also covers the PMD path in
+insert_pmd (which does not call validate_page_before_insert).  Works for
+any VMM since it needs no userspace NISV handling.
+
+7.3.8 adaptation: none.
+---
+ mm/huge_memory.c |  8 ++++++++
+ mm/memory.c      | 15 +++++++++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index 020fd8ab0..495da5fd8 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -32,6 +32,9 @@
+ #include <linux/userfaultfd_k.h>
+ #include <linux/page_idle.h>
+ #include <linux/shmem_fs.h>
++#ifdef CONFIG_ARM64
++#include <asm/cacheflush.h>
++#endif
+ #include <linux/oom.h>
+ #include <linux/numa.h>
+ #include <linux/page_owner.h>
+@@ -1690,6 +1693,11 @@ static vm_fault_t insert_pmd(struct vm_area_struct *vma, unsigned long addr,
+ 		pgtable = NULL;
+ 	}
+ 
++#ifdef CONFIG_ARM64
++	if (!write && fop.is_folio && folio_is_fsdax(fop.folio) && vma->vm_file &&
++	    sb_rdonly(file_inode(vma->vm_file)->i_sb))
++		set_bit(PG_dcache_clean, &fop.folio->flags.f);
++#endif
+ 	set_pmd_at(mm, addr, pmd, entry);
+ 	update_mmu_cache_pmd(vma, addr, pmd);
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+index 84771f889..5d56ceab5 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -41,6 +41,9 @@
+ 
+ #include <linux/kernel_stat.h>
+ #include <linux/mm.h>
++#ifdef CONFIG_ARM64
++#include <asm/cacheflush.h>
++#endif
+ #include <linux/mm_inline.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/numa_balancing.h>
+@@ -2538,6 +2541,18 @@ static int insert_page_into_pte_locked(struct vm_area_struct *vma, pte_t *pte,
+ 		inc_mm_counter(vma->vm_mm, mm_counter_file(folio));
+ 		folio_add_file_rmap_pte(folio, page, vma);
+ 	}
++#ifdef CONFIG_ARM64
++	/*
++	 * validate_page_before_insert() just cleared PG_dcache_clean via
++	 * flush_dcache_folio().  FS-DAX pages on a read-only superblock are
++	 * immutable and never written by the kernel through the linear map,
++	 * so restore clean before set_pte_at() -> __sync_icache_dcache() to
++	 * avoid DC CVAU on a read-only pmem memslot (ARM64 KVM NISV abort).
++	 */
++	if (!mkwrite && folio_is_fsdax(folio) && vma->vm_file &&
++	    sb_rdonly(file_inode(vma->vm_file)->i_sb))
++		set_bit(PG_dcache_clean, &folio->flags.f);
++#endif
+ 	set_pte_at(vma->vm_mm, addr, pte, pteval);
+ 	return 0;
+ }
+-- 
+2.56.1
+

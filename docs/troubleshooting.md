@@ -59,8 +59,18 @@ ublk 设备、卸载 `lower`，最后删除目录。有沙箱进程仍在使用�
 base 页直接置 `PG_dcache_clean`、不做 `flush_dcache_folio`；只有内核可能经线性映射写脏过的 overlay
 池页才保留 `flush_dcache_folio`。base 页从未被内核 D-cache 写过，标 clean 语义成立；overlay 在可写
 memslot 上，清理也不触发只读 NISV。修复后 daxfs 私有映射不再对只读 base pmem 发 `dc cvau`（改后需
-`make kernel` 并 `--force` 重建模板）。若不带 daxfs 此修复只用 QEMU 跳过 `dc cvau` 属于绕过根因，仅
-可作其它文件系统路径的独立平台补丁。
+`make kernel` 并 `--force` 重建模板）。
+
+同一根因在 **`pmem` 模式**（`readonly=on` virtio-pmem 上的 `erofs -o ro,dax=always`）同样存在：上游
+FS-DAX `dax_fault_iter` 用 `insert_page` 建非 special PTE（PMD 同理），且不会预置 `PG_dcache_clean`，
+exec 时同样走 `__sync_icache_dcache` 对只读 pmem 线性映射发 `dc cvau`；`--upper-pmem` 的可写 pmem1
+不受影响。该路径不经过 daxfs，由 `patches/kernel/0008` 在根因侧修复：在 `insert_page_into_pte_locked`
+（`set_pte_at` 紧前）与 `insert_pmd`（`set_pmd_at` 紧前）对 `!write && folio_is_fsdax && sb_rdonly`
+的 folio 置 `PG_dcache_clean`（不能在 `dax_fault_iter` 提前置位——`insert_page` 里的
+`validate_page_before_insert` 会调 `flush_dcache_folio` 把它清掉）。内核侧生效，QEMU 与 Firecracker 通用。
+用 QEMU 跳过 `dc cvau` 只能算用户态绕过，且漏掉 Firecracker（未启用 `KVM_CAP_ARM_NISV_TO_USER`，
+NISV 不退出到用户态）；旧 virtio-fs 版 QEMU 补丁还只匹配 `TYPE_VIRTIO_SHARED_MEMORY_MAPPING` 且未处理
+`cpu->vcpu_dirty`/`kvm_cpu_synchronize_state`，不适用于 virtio-pmem。
 
 ## nested KVM（无宿主 `/dev/kvm`）排障
 

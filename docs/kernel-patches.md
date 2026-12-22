@@ -1,6 +1,6 @@
 # 内核与 QEMU 补丁说明
 
-`patches/kernel/`（上游系列 0001–0005 + daxfs 挂接 0006 + vmemmap 物化计数 0007）与 `patches/qemu/` 的内容、适配点与验证方法。补丁机制本身（stamp、reset+重放、格式要求）见 AGENTS.md「构建与补丁机制」。
+`patches/kernel/`（上游系列 0001–0005 + daxfs 挂接 0006 + vmemmap 物化计数 0007 + arm64 只读 FS-DAX `PG_dcache_clean` 0008）与 `patches/qemu/` 的内容、适配点与验证方法。补丁机制本身（stamp、reset+重放、格式要求）见 AGENTS.md「构建与补丁机制」。
 
 ## FS-DAX pmem 共享 vmemmap（上游系列 1157080）
 
@@ -21,6 +21,10 @@ x86_64 侧：`0002` 内置 `select ARCH_SUPPORTS_VMEMMAP_REMAP if X86_64`，`000
 ## vmemmap 物化计数（0007）
 
 `patches/kernel/0007` 给补丁 0004 的 `__vmemmap_materialize_page()` 挂了一个 vm_event 计数器（`/proc/vmstat` 的 `vmemmap_materialized`）：只有真正替换共享只读 vmemmap PTE（分配私有页 + set_pte）才计数，CAS 竞争失败/已物化早退不计。为什么值得一个补丁：物化页永不释放，但此前唯一可观测效果是全局 MemFree 几 MiB 的抖动——与 KASLR/slab 噪声不可区分，pmem-vmemmap 套件只能靠带阈值的 MemFree 采样凑合（出现过同二进制 FAIL↔PASS 翻转）。有了精确计数后断言直接落在机制上：写路径 0 物化（数据直拷进 pmem；只有 ext2 元数据块走块设备 page cache 被弄脏时才物化其 struct page，同步后单文件 ≤ 8 页）、整文件首遍 mmap 恰为 文件大小/256 KiB（+ ≤8 页元数据，首文件 +1）、二遍 +0、原地覆盖 +0。TCG/x86 均可用。
+
+## arm64 只读 FS-DAX 的 `DC CVAU` NISV（0008）
+
+`patches/kernel/0008` 在 `mm/memory.c` 的 `insert_page_into_pte_locked`（`set_pte_at` 前一行）和 `mm/huge_memory.c` 的 `insert_pmd`（`set_pmd_at` 前一行）对 `!mkwrite`/`!write && folio_is_fsdax(folio) && sb_rdonly(file_inode(vma->vm_file)->i_sb)` 的 folio 置 `PG_dcache_clean`（仅 `#ifdef CONFIG_ARM64`）。注意不能只在 `fs/dax.c` 的 `dax_fault_iter` 里、`vmf_insert_page_mkwrite` 之前置位：`insert_page` 内部的 `validate_page_before_insert` 会调 `flush_dcache_folio` 把该位清掉（arm64 的 `flush_dcache_folio` 只清标志不刷缓存），随后 `__sync_icache_dcache` 仍发 `dc cvau`；放在 `set_pte_at`/`set_pmd_at` 紧前面则之后无任何代码清它。背景：`pmem` 模式的 lower 是 QEMU `readonly=on` virtio-pmem 上的 `erofs -o ro,dax=always`，上游 FS-DAX 用 `insert_page` 建非 special PTE（PMD 同理），exec 映射在 `set_pte_at` → `__sync_icache_dcache` 里因 `PG_dcache_clean=0` 对线性映射地址发 `dc cvau`，触发 ARM64 KVM 只读 memslot NISV → QEMU 注入 external abort（ESR `0x96000010`）panic。只读 superblock 的页不会被内核经线性映射写脏，标 clean 语义成立；只写 `struct page` 标志位（已物化的 vmemmap 元数据，非 pmem 数据），对 QEMU 和 Firecracker 都生效，不依赖用户态 NISV 处理。根因细节见 `docs/troubleshooting.md`。
 
 ## DAX invalidate refcount 告警
 
