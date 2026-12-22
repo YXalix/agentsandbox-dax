@@ -28,11 +28,14 @@
 #   to -idirafter /usr/include on CFLAGS_<target> when the host has
 #   kernel-headers (idirafter keeps musl/gcc headers ahead of glibc's);
 #   Bootlin sysroots bundle their own UAPI and pass the probe untouched.
-# * libseccomp >= 2.6 (seccomp_export_bpf_mem): seccompiler's build script
-#   unconditionally links -L/usr/local/lib -lseccomp for the HOST build.  If
-#   the host cannot resolve the symbol, the pinned release tarball is built
-#   into build/toolchain/libseccomp and exposed via RUSTFLAGS=-L (link time)
-#   plus LD_LIBRARY_PATH (runtime lookup of the build scripts).
+# * libseccomp >= 2.6 (seccomp_export_bpf_mem): seccompiler's bindings.rs
+#   carries #[link(name = "seccomp")], so every dependent link -- the host
+#   build script's included -- needs the symbol resolvable at link time and
+#   runtime.  Probe both; on failure the pinned release tarball is built
+#   rootlessly into build/toolchain/ and sudo-installed into /usr/local
+#   (the path seccompiler's build.rs already searches) plus an ldconfig
+#   entry -- RUSTFLAGS cannot smuggle -L into host links (cargo drops it
+#   when cross-compiling), so /usr/local is the one reliable hook.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -290,37 +293,36 @@ else
     export "AR_$T=ar" "RANLIB_$T=ranlib"
 fi
 
-# seccompiler's build script links the HOST against libseccomp unconditionally
-# (-L/usr/local/lib) and references seccomp_export_bpf_mem (libseccomp >= 2.6;
-# distros still ship 2.5.x).  When the host cannot resolve the symbol, build
-# the pinned release tarball into build/toolchain/ and expose it to every
-# rustc link via RUSTFLAGS (build scripts included; the final musl binary
-# drops the references with --gc-sections and stays static).
-seccomp_prefix="$ROOT/build/toolchain/libseccomp"
+# seccompiler's bindings.rs carries #[link(name = "seccomp")]: every link
+# that includes the rlib -- the host build script's included -- needs
+# seccomp_export_bpf_mem (libseccomp >= 2.6; distros ship 2.5.x or none)
+# resolvable at link time AND runtime.  Probe both; on failure build the
+# pinned release tarball rootlessly under build/toolchain/ and sudo-install
+# it into /usr/local -- the path seccompiler's build.rs already searches --
+# plus an ldconfig entry for the runtime lookup.  RUSTFLAGS cannot smuggle
+# -L into host links (cargo drops it when cross-compiling), so /usr/local
+# is the one reliable hook.
 host_cc="$(command -v cc || command -v gcc)"
 seccomp_probe="$ROOT/build/.seccomp-probe"
 cat > "$seccomp_probe.c" <<'EOF'
 extern int seccomp_export_bpf_mem(void);
 int main(void) { return seccomp_export_bpf_mem(0) == 0; }
 EOF
-if ! "$host_cc" "$seccomp_probe.c" -o "$seccomp_probe.bin" -L/usr/local/lib -lseccomp >/dev/null 2>&1; then
-    if [ ! -x "$seccomp_prefix/lib/libseccomp.so" ]; then
-        archive="$ROOT/build/dl/libseccomp-$SECCOMP_VERSION.tar.gz"
-        [ -f "$archive" ] || fetch_pinned "$SECCOMP_URL" "$SECCOMP_SHA256" "$archive"
-        src="$ROOT/build/toolchain/libseccomp-$SECCOMP_VERSION-src"
-        rm -rf "$src" "$src-build"
-        mkdir -p "$src"
-        tar -xzf "$archive" -C "$src" --strip-components=1
-        mkdir -p "$src-build"
-        (cd "$src-build" && "$src/configure" --prefix="$seccomp_prefix" &&
-            make -j"$JOBS" && make install)
-    fi
-    echo "### host libseccomp lacks seccomp_export_bpf_mem; using $seccomp_prefix/lib"
-    # -L covers the link; LD_LIBRARY_PATH covers the runtime lookup of the
-    # host build scripts (their DT_NEEDED libseccomp.so.2 would otherwise
-    # resolve to the distro's older copy via the ldconfig cache).
-    export RUSTFLAGS="${RUSTFLAGS:-} -L $seccomp_prefix/lib"
-    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$seccomp_prefix/lib"
+if ! "$host_cc" "$seccomp_probe.c" -o "$seccomp_probe.bin" -L/usr/local/lib -lseccomp >/dev/null 2>&1 ||
+    ! "$seccomp_probe.bin" >/dev/null 2>&1; then
+    archive="$ROOT/build/dl/libseccomp-$SECCOMP_VERSION.tar.gz"
+    [ -f "$archive" ] || fetch_pinned "$SECCOMP_URL" "$SECCOMP_SHA256" "$archive"
+    src="$ROOT/build/toolchain/libseccomp-$SECCOMP_VERSION-src"
+    bld="$ROOT/build/toolchain/libseccomp-$SECCOMP_VERSION-build"
+    echo "### building libseccomp $SECCOMP_VERSION into /usr/local (sudo install + ldconfig)"
+    rm -rf "$src" "$bld"
+    mkdir -p "$src" "$bld"
+    tar -xzf "$archive" -C "$src" --strip-components=1
+    (cd "$bld" && "$src/configure" --prefix=/usr/local && make -j"$JOBS")
+    sudo -n make -C "$bld" install
+    [ -f /etc/ld.so.conf.d/000-usr-local-lib.conf ] ||
+        printf '/usr/local/lib\n' | sudo -n tee /etc/ld.so.conf.d/000-usr-local-lib.conf >/dev/null
+    sudo -n ldconfig
 fi
 rm -f "$seccomp_probe.c" "$seccomp_probe.bin"
 

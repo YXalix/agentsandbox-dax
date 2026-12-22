@@ -100,13 +100,15 @@
   musl-native 用仓库 kernel tarball `make headers_install ARCH=arm64` 补进 sysroot；外来 musl
   （发行版包）退而给 `CFLAGS_<target>` 追加 `-idirafter /usr/include`（idirafter 排在 musl/gcc
   自带头之后，只兜底 `linux/`、`asm/`，不引入 glibc 头冲突；需宿主装 kernel-headers）。
-  seccompiler 的 build.rs 无条件 `-L/usr/local/lib -lseccomp`，要求宿主 libseccomp ≥ 2.6
-  （`seccomp_export_bpf_mem`；发行版多带 2.5.x）：链接探测失败时脚本自动把官方 release tarball
-  2.6.2（sha256 pin，免 gperf/autotools）构建到 `build/toolchain/libseccomp`，经
-  `RUSTFLAGS=-L`（链接期）+ `LD_LIBRARY_PATH`（build script 运行期，否则动态加载器按 ldconfig
-  命中发行版旧库报 undefined symbol）接入，全程免 root、不碰 /usr/local。产物是纯静态 musl
-  ELF——运行时不含 libseccomp（seccomp BPF 在构建期由 seccompiler-bin 预编译成 profile，运行时
-  deserialize_binary，最终链接的 seccomp 引用被 --gc-sections 丢弃）。
+  seccompiler 的 bindings.rs 带 `#[link(name = "seccomp")]`：所有包含该 rlib 的链接（含宿主
+  build script）都要求 `seccomp_export_bpf_mem`（libseccomp ≥ 2.6；发行版多带 2.5.x 或没有）
+  在链接期与运行期都可解析。脚本探测（链接+运行）失败时：官方 release tarball 2.6.2（sha256
+  pin，免 gperf/autotools）在 build/toolchain 下免 root 构建，`sudo make install` 到 /usr/local
+  （build.rs 硬编码的搜索路径）+ `/etc/ld.so.conf.d/000-usr-local-lib.conf` + ldconfig。不要走
+  RUSTFLAGS/LD_LIBRARY_PATH：cargo 交叉编译时 RUSTFLAGS 只进 target 编译，host build script
+  链接拿不到 -L。产物是纯静态 musl ELF——运行时不含 libseccomp（seccomp BPF 在构建期由
+  seccompiler-bin 预编译成 profile，运行时 deserialize_binary，最终链接的 seccomp 引用被
+  --gc-sections 丢弃）。
   模板侧用 `asdax template build --vmm firecracker --accel kvm`（Firecracker 无 TCG），`meta.json`
   的 `vmm` 字段缺省按 `qemu` 读；两种 VMM 的快照互不通用。
 - x86_64 宿主交叉构建 arm64 guest：`build-kernel.sh` 无 aarch64 gcc 时自动拉 Bootlin 到
