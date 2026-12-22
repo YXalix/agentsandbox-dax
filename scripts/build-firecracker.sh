@@ -6,7 +6,11 @@
 # local clone (FIRECRACKER_REPO, default upstream firecracker-microvm) with
 # the requested FIRECRACKER_REF tagged `pristine`; build/firecracker is a
 # git worktree kept at pristine + patches/firecracker/*.patch by
-# scripts/apply-patches.sh (stamp: build/.firecracker-patch-stamp).
+# scripts/apply-patches.sh (stamp: build/.firecracker-patch-stamp).  The
+# clone is shallow and keeps no resolvable ref for FIRECRACKER_REF, so each
+# successful fetch records "<repo> <ref> <commit>" in its fetch-state file;
+# later runs of the same ref skip the network entirely (FETCH_HEAD is
+# parsed as a one-time migration path for clones predating that file).
 #
 # FIRECRACKER_REPO / FIRECRACKER_REF / FIRECRACKER_PATCHES_DIR override the
 # source remote, tag/commit and patch directory.
@@ -81,9 +85,41 @@ else
     git -C "$REPO_DIR" remote set-url origin "$FIRECRACKER_REPO"
 fi
 
-echo "### fetching $FIRECRACKER_REF from $FIRECRACKER_REPO"
-git -C "$REPO_DIR" fetch -q --depth=1 origin "$FIRECRACKER_REF"
-COMMIT="$(git -C "$REPO_DIR" rev-parse FETCH_HEAD^{commit})"
+# Skip the network when the requested source is already in the local clone.
+# A shallow fetch leaves no resolvable ref for FIRECRACKER_REF (only
+# FETCH_HEAD and the locally-created pristine tag), so every successful
+# fetch records "<repo-url> <ref> <commit>" in $STATE; FETCH_HEAD (which
+# carries the same "tag '<ref>' of <url>" description) is parsed once as a
+# migration path for clones predating the state file.
+STATE="$REPO_DIR/fetch-state"
+
+COMMIT=""
+if [ -f "$STATE" ]; then
+    read -r st_repo st_ref st_commit < "$STATE" || true
+    if [ "${st_repo:-}" = "$FIRECRACKER_REPO" ] && [ "${st_ref:-}" = "$FIRECRACKER_REF" ] &&
+        git -C "$REPO_DIR" cat-file -e "${st_commit:-}^{commit}" 2>/dev/null; then
+        COMMIT="$st_commit"
+    fi
+fi
+if [ -z "$COMMIT" ] && [ -s "$REPO_DIR/FETCH_HEAD" ]; then
+    line="$(grep -F "'$FIRECRACKER_REF' of $FIRECRACKER_REPO" "$REPO_DIR/FETCH_HEAD" | head -n 1 || true)"
+    fh_commit="$(printf '%s\n' "$line" | awk '{print $1}')"
+    # FETCH_HEAD records the tag object for an annotated tag; peel to the
+    # commit the pristine tag compares against.
+    fh_commit="$(git -C "$REPO_DIR" rev-parse -q --verify "${fh_commit:-}^{commit}" 2>/dev/null)" || fh_commit=
+    if [ "$(git -C "$REPO_DIR" rev-parse refs/tags/pristine^{commit} 2>/dev/null)" = "$fh_commit" ]; then
+        COMMIT="$fh_commit"
+    fi
+fi
+
+if [ -n "$COMMIT" ]; then
+    echo "### $FIRECRACKER_REF ($COMMIT) already cached in $REPO_DIR, skipping fetch"
+else
+    echo "### fetching $FIRECRACKER_REF from $FIRECRACKER_REPO"
+    git -C "$REPO_DIR" fetch -q --depth=1 origin "$FIRECRACKER_REF"
+    COMMIT="$(git -C "$REPO_DIR" rev-parse FETCH_HEAD^{commit})"
+fi
+printf '%s %s %s\n' "$FIRECRACKER_REPO" "$FIRECRACKER_REF" "$COMMIT" > "$STATE"
 
 if [ -e "$WORK/.git" ] && ! git -C "$WORK" rev-parse --git-dir >/dev/null 2>&1; then
     rm -rf "$WORK"

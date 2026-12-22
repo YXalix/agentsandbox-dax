@@ -85,7 +85,9 @@
   daxfs 内核模块已整体移除**（`patches/host-daxfs/` 已删），`make artifacts` 不再需要宿主内核头文件。
 - **Firecracker 与 QEMU 同机制**：`make firecracker`（`scripts/build-firecracker.sh`）拉取
   `FIRECRACKER_REPO`（默认上游 `firecracker-microvm/firecracker`）的 `FIRECRACKER_REF`（默认
-  `v1.19.0`），`build/dl/firecracker.git`（`pristine` tag）+ `build/firecracker` worktree，经
+  `v1.19.0`），`build/dl/firecracker.git`（`pristine` tag；shallow 克隆里 FIRECRACKER_REF 不可解析，fetch
+  成功后记 `<repo> <ref> <commit>` 进缓存仓 `fetch-state`，同 repo+ref 命中即完全离线不联网，老缓存由
+  FETCH_HEAD+pristine 一次性回填，换 ref 才重新 fetch）+ `build/firecracker` worktree，经
   `scripts/apply-patches.sh` 叠加 `patches/firecracker/`（stamp `build/.firecracker-patch-stamp`），
   用 Bootlin musl 工具链（`build/toolchain/musl-<arch>`，缺失自动拉取）编静态 musl 二进制（保留官方
   seccomp 策略；GNU target 会回退到空 seccomp），`cmp -s` 安装到 `build/bin/firecracker`。
