@@ -143,7 +143,10 @@ rootfs.ext4}`；`sandboxes/<id>/{rootfs-cow.raw（ublk 稀疏私有 COW）, uppe
 --upper-pmem 的可写 upper）, qemu.log 或 firecracker.log + firecracker.pid + tap, console.log,
 runtime -> /tmp/asdax/<uuid>}`。`qmp.sock`/`gate.sock`（QEMU）或 `fc.sock`/`vsock.sock`
 （Firecracker）在 `runtime` 指向的短路径（checkout 超过 `SUN_LEN` 限制也能启动），运行目录随 VM
-销毁自动删除；各路径可用 `ASDAX_*` 环境变量或全局参数覆盖（`asdax --help`）。
+销毁自动删除。沙箱删除（kill/超时/启动失败/下次 serve 的 `cleanup_stale`）后 `sandboxes/<id>/`
+会被清掉，但 `console.log` 和 `qemu.log`/`firecracker.log` 会保留到
+`sandbox-logs/<id>/`（默认只留最新 200 份，`ASDAX_SANDBOX_LOG_KEEP` 可改，0 为不保留）；
+各路径可用 `ASDAX_*` 环境变量或全局参数覆盖（`asdax --help`）。
 
 ## 测试与基准
 

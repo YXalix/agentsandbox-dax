@@ -599,8 +599,9 @@ run/bench 产物（`benchmark/agent_replay/report/runs/<dir>/`）保留备查；
   `command-timing.csv` 与 `envd-metrics.csv`。
 - 时长预期：录制延迟 ≈7 分钟 + TCG 每步数秒到数十秒的执行开销；KVM 机器另测。
 - **第一次跑即镜像兼容性验证**：卡在第一步 `prepare.sh` 或桌面无响应时，看任务
-  `run.log` 的步骤 stdout/stderr，以及沙箱目录
-  `build/state/sandboxes/<id>/console.log`（guest 内核/PID 1 侧）。
+  `run.log` 的步骤 stdout/stderr，以及沙箱串口日志 `console.log`（guest 内核/PID 1 侧：
+  存活沙箱在 `build/state/sandboxes/<id>/console.log`，沙箱删除后移到
+  `build/state/sandbox-logs/<id>/console.log`）。
 
 ## B5 bench 参数与并发约束
 
@@ -632,7 +633,8 @@ asdax 侧的并发约束：
 - 模板可被任意多台沙箱同时使用；`template delete` 在还有沙箱占用时会被拒绝
   （`bench` 收尾会清理自己创建的沙箱）。
 - 判定与单条一致：任务 `succeeded` = 回放完成；排查先看 `tasks/<…>/run.log` 与
-  对应沙箱 `build/state/sandboxes/<id>/console.log`。
+  对应沙箱 `console.log`（沙箱删除前在 `build/state/sandboxes/<id>/`，删除后在
+  `build/state/sandbox-logs/<id>/`，默认保留最新 200 份）。
 
 ## B6 基线对比原理与预期
 

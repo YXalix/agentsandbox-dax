@@ -58,6 +58,9 @@
   `mkfs.erofs -Enoinline_data`（避免 `FLAT_INLINE` 丢失 `S_DAX` 导致大文件进 guest page cache），缓存
   scope 带 `-noinline` 后缀；默认 ext4。pmem lower/upper 镜像统一按 128 MiB（`PMEM_ALIGN`）补齐，保证
   guest 共享 FS-DAX vmemmap 生效。
+- 沙箱删除/超时/启动失败/`cleanup_stale` 时 `state/sandboxes/<id>/` 整体删除，但 `console.log` 与
+  `qemu.log`/`firecracker.log` 会移到 `state/sandbox-logs/<id>/` 供事后排查（默认保留最新 200 份，
+  `ASDAX_SANDBOX_LOG_KEEP` 调整，0 不保留；只清理 `sandbox-logs/`，不动存活沙箱目录）。
 
 ## 构建与补丁机制
 - **daxfs 文件系统的源码是仓库内真实目录 `kernel/daxfs/`，不是补丁**（vendor 自上游 multikernel/daxfs

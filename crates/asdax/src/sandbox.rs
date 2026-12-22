@@ -157,9 +157,15 @@ impl App {
                 );
                 teardown(&self.cfg, &dir).await;
                 self.release_port(port);
+                let logs = self.cfg.sandbox_logs().join(&id);
+                let where_logs = if logs.is_dir() {
+                    format!(" (logs: {})", logs.display())
+                } else {
+                    String::new()
+                };
                 // The wording lets the benchmark clean up after a failed create.
                 return Err(anyhow!(
-                    "sandbox {id} operation WaitReady failed: {error:#}"
+                    "sandbox {id} operation WaitReady failed: {error:#}{where_logs}"
                 ));
             }
         };
@@ -511,10 +517,82 @@ async fn remove_stale_tap(dir: &Path) {
     }
 }
 
+const DEFAULT_SANDBOX_LOG_KEEP: usize = 200;
+
+fn sandbox_log_keep() -> usize {
+    std::env::var("ASDAX_SANDBOX_LOG_KEEP")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_SANDBOX_LOG_KEEP)
+}
+
 async fn teardown(cfg: &Config, dir: &Path) {
     delete_stale_devices(cfg, dir).await;
+    let keep = sandbox_log_keep();
+    if let Some(logs) = archive_logs(cfg, dir, keep) {
+        info!("sandbox logs kept in {}", logs.display());
+    }
     if let Err(error) = std::fs::remove_dir_all(dir) {
         error!("removing {}: {error}", dir.display());
+    }
+    prune_sandbox_logs(cfg, keep);
+}
+
+/// Move a dead sandbox's small diagnostic logs out of its state directory
+/// into `state/sandbox-logs/<id>/` so they survive `remove_dir_all`.
+fn archive_logs(cfg: &Config, dir: &Path, keep: usize) -> Option<std::path::PathBuf> {
+    if keep == 0 {
+        return None;
+    }
+    let dest = cfg.sandbox_logs().join(dir.file_name()?);
+    let mut moved = 0usize;
+    for name in ["console.log", "qemu.log", "firecracker.log"] {
+        let src = dir.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        if let Err(error) =
+            std::fs::create_dir_all(&dest).and_then(|()| std::fs::rename(&src, dest.join(name)))
+        {
+            error!("archiving {}: {error}", src.display());
+            continue;
+        }
+        moved += 1;
+    }
+    if moved == 0 {
+        let _ = std::fs::remove_dir(&dest);
+        return None;
+    }
+    Some(dest)
+}
+
+fn prune_sandbox_logs(cfg: &Config, keep: usize) {
+    let root = cfg.sandbox_logs();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let mut dirs: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if dirs.len() <= keep {
+        return;
+    }
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, path) in dirs.into_iter().skip(keep) {
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            error!("pruning sandbox logs {}: {error}", path.display());
+        }
     }
 }
 
@@ -568,8 +646,10 @@ pub async fn cleanup_stale(cfg: &Config) -> Result<()> {
         let _ = overlay::umount(&dir.join("mnt"));
         let _ = overlay::umount(&dir.join("merged"));
         delete_stale_devices(cfg, &dir).await;
+        archive_logs(cfg, &dir, sandbox_log_keep());
         let _ = std::fs::remove_dir_all(dir);
     }
+    prune_sandbox_logs(cfg, sandbox_log_keep());
     delete_stale_pool_devices(cfg).await;
     Ok(())
 }
@@ -662,6 +742,77 @@ mod tests {
         cleanup_stale(&cfg).await.unwrap();
 
         assert!(std::fs::read_dir(&pool).unwrap().next().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn teardown_keeps_logs_and_drops_scratch_files() {
+        let root = std::env::temp_dir().join(format!("asdax-logs-test-{}", Uuid::new_v4()));
+        let cfg = crate::config::test_config(root.to_str().unwrap());
+        let dir = cfg.sandbox("sb-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("console.log"), b"console tail\n").unwrap();
+        std::fs::write(dir.join("qemu.log"), b"qemu stderr\n").unwrap();
+        std::fs::write(dir.join("rootfs-cow.raw"), b"scratch").unwrap();
+
+        teardown(&cfg, &dir).await;
+
+        assert!(!dir.exists());
+        let logs = cfg.sandbox_logs().join("sb-1");
+        assert_eq!(
+            std::fs::read(logs.join("console.log")).unwrap(),
+            b"console tail\n"
+        );
+        assert_eq!(
+            std::fs::read(logs.join("qemu.log")).unwrap(),
+            b"qemu stderr\n"
+        );
+
+        let empty = cfg.sandbox("sb-2");
+        std::fs::create_dir_all(&empty).unwrap();
+        teardown(&cfg, &empty).await;
+        assert!(!cfg.sandbox_logs().join("sb-2").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_cleanup_keeps_logs_and_prunes_old_archives() {
+        let root = std::env::temp_dir().join(format!("asdax-stale-logs-test-{}", Uuid::new_v4()));
+        let cfg = crate::config::test_config(root.to_str().unwrap());
+        std::fs::create_dir_all(root.join("templates")).unwrap();
+        for id in ["stale-a", "stale-b"] {
+            let dir = cfg.sandbox(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("console.log"), format!("{id}\n")).unwrap();
+        }
+
+        cleanup_stale(&cfg).await.unwrap();
+
+        assert!(
+            !cfg.sandboxes().exists()
+                || std::fs::read_dir(cfg.sandboxes()).unwrap().next().is_none()
+        );
+        assert_eq!(
+            std::fs::read_to_string(cfg.sandbox_logs().join("stale-a/console.log")).unwrap(),
+            "stale-a\n"
+        );
+
+        for i in 0..6 {
+            let dir = cfg.sandbox(&format!("sb-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("console.log"), format!("{i}\n")).unwrap();
+            archive_logs(&cfg, &dir, 6 + i);
+        }
+        prune_sandbox_logs(&cfg, 3);
+        let remaining: Vec<_> = std::fs::read_dir(cfg.sandbox_logs())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), 3);
+        for i in 3..6 {
+            assert!(cfg.sandbox_logs().join(format!("sb-{i}")).exists());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

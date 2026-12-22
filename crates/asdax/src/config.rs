@@ -144,6 +144,10 @@ impl Config {
     pub fn sandbox(&self, id: &str) -> PathBuf {
         self.sandboxes().join(id)
     }
+
+    pub fn sandbox_logs(&self) -> PathBuf {
+        self.state_dir.join("sandbox-logs")
+    }
 }
 
 /// `"20000-40000"` -> `(20000, 40000)`
