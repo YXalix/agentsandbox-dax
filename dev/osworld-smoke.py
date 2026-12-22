@@ -246,8 +246,9 @@ ab 复用模板时同理，需强制重建模板用 --rebuild）。
   procs_blocked / ctxt，envd 不暴露的原始口径）；报告按批次聚合 guest 整机
   CPU busy / steal / iowait 与每 VM busy 均值/峰值，并与 envd 的 cpu_used_pct
   及 wall_ts 最近邻对齐（used/cache 差值）作为两通道等价性证据。通道失败只
-  计数，不影响阶段成败。ab 报告额外生成 charts/cpu.svg（host/guest CPU 随
-  并发变化）与各并发档位的内存 + CPU 批次内时序图 timeseries-conc<N>.svg。
+  计数，不影响阶段成败。ab 对比报告精简为 daxfs 相对其它模式的内存节省、执行效率与 CPU
+  占用三节，并各配一张随并发变化的折线图（memory-savings.svg、execution-efficiency.svg、
+  cpu-usage.svg）。
 
 可选覆盖（分阶段复用输出目录时必须保持一致）
 ============================================

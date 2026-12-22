@@ -12,6 +12,7 @@ import csv
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -30,17 +31,10 @@ def read_developer_ratio_rows(bench_dir: Path) -> list[dict]:
         return list(csv.DictReader(stream))
 
 AB_CHART_SCRIPT = r'''
-"""Render multi-mode A/B SVG charts from comparison.json (runs in the venv).
+"""Render focused daxfs-benefit SVG charts from comparison.json (runs in the venv)."""
 
-comparison.json schema 2.0: `modes` (baseline first), per-batch entries keyed
-by mode name, `savings` keyed by experiment mode, and `run_dirs` pointing at
-each mode's run directory.
-"""
-
-import csv
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
 
 import matplotlib
@@ -48,38 +42,24 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-BASE_COLOR = "#c0392b"
-GOOD_COLOR = "#2e8b57"
-BAD_COLOR = "#c0392b"
-
-# Experiment-mode colors: baseline is always the dashed red, so each mode
-# keeps a stable hue of its own even as the baseline changes.
 MODE_COLORS = {
+    "daxfs": "#1a7f37",
     "pmem": "#1f6fb2",
     "ublk": "#e67e22",
-    "daxfs": "#2e8b57",
 }
-COLOR_CYCLE = ("#1f6fb2", "#2e8b57", "#8e44ad", "#e67e22", "#16a085")
-SECONDARY_CYCLE = ("#e67e22", "#8e44ad", "#16a085", "#d35400", "#7f8c8d")
-MARKERS = ("o", "s", "^", "D", "v")
-LINESTYLES = ("-", "--", "-.", ":")
+COLOR_CYCLE = ("#8e44ad", "#16a085", "#d35400", "#7f8c8d")
 
 
-def mode_style(index, mode):
-    """(color, linestyle, marker) for the mode at its position in `modes`."""
-    if index == 0:
-        return BASE_COLOR, "--", MARKERS[0]
-    return (
-        MODE_COLORS.get(mode) or COLOR_CYCLE[index % len(COLOR_CYCLE)],
-        "-",
-        MARKERS[index % len(MARKERS)],
-    )
+def mode_color(mode, index=0):
+    return MODE_COLORS.get(mode) or COLOR_CYCLE[index % len(COLOR_CYCLE)]
 
 
 def series_by_concurrency(batches, mode, group, field, scale):
     grouped = {}
     for batch in batches:
-        value = ((batch.get(mode) or {}).get(group) or {}).get(field)
+        entry = batch.get(mode) or {}
+        source = (entry.get(group) or {}) if group else entry
+        value = source.get(field)
         if isinstance(value, (int, float)):
             grouped.setdefault(int(batch["concurrency"]), []).append(value / scale)
     return {
@@ -89,12 +69,16 @@ def series_by_concurrency(batches, mode, group, field, scale):
     }
 
 
-def savings_series(batches, exp_mode, name, scale):
+def saving_pct_series(batches, focus, peer, group, field):
     grouped = {}
     for batch in batches:
-        value = ((batch.get("savings") or {}).get(exp_mode) or {}).get(name)
-        if isinstance(value, (int, float)):
-            grouped.setdefault(int(batch["concurrency"]), []).append(value / scale)
+        fentry = batch.get(focus) or {}
+        pentry = batch.get(peer) or {}
+        fsrc = (fentry.get(group) or {}) if group else fentry
+        psrc = (pentry.get(group) or {}) if group else pentry
+        fv, pv = fsrc.get(field), psrc.get(field)
+        if isinstance(fv, (int, float)) and isinstance(pv, (int, float)) and pv > 0:
+            grouped.setdefault(int(batch["concurrency"]), []).append((pv - fv) / pv * 100.0)
     return {
         conc: sum(values) / len(values)
         for conc, values in sorted(grouped.items())
@@ -102,345 +86,66 @@ def savings_series(batches, exp_mode, name, scale):
     }
 
 
-def plot_modes(ax, series_by_mode, modes, title, ylabel, lower_is_better=True):
-    """One line per mode (baseline dashed red, experiments solid)."""
-    data_by_mode = {mode: series_by_mode.get(mode) or {} for mode in modes}
-    xs = sorted(set().union(*(set(data) for data in data_by_mode.values())))
-    if not xs:
+def plot_lines(ax, lines, title, ylabel, fmt="{y:.1f}", zero_line=False):
+    lines = [(label, color, lw, ls, data) for label, color, lw, ls, data in lines if data]
+    if not lines:
         ax.set_visible(False)
         return
-    base_mode = modes[0]
-    base = data_by_mode[base_mode]
     plotted_y = []
-    for index, mode in enumerate(modes):
-        data = data_by_mode[mode]
-        if not data:
-            continue
-        cx = [c for c in xs if c in data]
-        cy = [data[c] for c in cx]
-        plotted_y.extend(cy)
-        color, linestyle, marker = mode_style(index, mode)
-        ax.plot(
-            cx,
-            cy,
-            color=color,
-            linestyle=linestyle,
-            marker=marker,
-            linewidth=2,
-            label=f"{mode} (baseline)" if index == 0 else mode,
-        )
-        offset = (0, 7) if index % 2 == 0 else (0, -13)
-        for x, y in zip(cx, cy):
-            ax.annotate(
-                f"{y:.1f}",
-                (x, y),
-                textcoords="offset points",
-                xytext=offset,
-                ha="center",
-                fontsize=8,
-                color=color,
-            )
-    # The good/bad shading and the "saves X%" caption only stay readable for
-    # a single pair; with 3+ lines the savings chart carries that message.
-    exp = data_by_mode[modes[1]] if len(modes) == 2 else None
-    if exp:
-        common = [c for c in xs if c in base and c in exp]
-        if common and lower_is_better:
-            ax.fill_between(
-                common,
-                [base[c] for c in common],
-                [exp[c] for c in common],
-                where=[exp[c] <= base[c] for c in common],
-                color=GOOD_COLOR,
-                alpha=0.12,
-                interpolate=True,
-            )
-            ax.fill_between(
-                common,
-                [base[c] for c in common],
-                [exp[c] for c in common],
-                where=[exp[c] > base[c] for c in common],
-                color=BAD_COLOR,
-                alpha=0.12,
-                interpolate=True,
-            )
-    if plotted_y:
-        span = max(plotted_y) - min(plotted_y)
-        pad = span * 0.16 if span > 0 else max(abs(plotted_y[0]) * 0.16, 1.0)
-        ax.set_ylim(min(plotted_y) - pad, max(plotted_y) + pad)
-    xlabel = "Concurrency"
-    if exp:
-        common = [c for c in xs if c in base and c in exp]
-        if common:
-            last = common[-1]
-            bval = base[last]
-            if bval > 0 and exp[last] != bval:
-                if lower_is_better:
-                    saved_pct = (bval - exp[last]) / bval * 100
-                    verb = "saves" if saved_pct >= 0 else "costs"
-                    xlabel = f"Concurrency   (at conc {last}: {modes[1]} {verb} {abs(saved_pct):.1f}%)"
-                else:
-                    diff = exp[last] - bval
-                    xlabel = f"Concurrency   (at conc {last}: {modes[1]} {diff:+.1f} pp vs {base_mode})"
-    ax.set_xticks(xs)
-    ax.set_xlabel(xlabel)
+    points_by_x = {}
+    for label, color, lw, ls, data in lines:
+        xs = sorted(data)
+        ys = [data[x] for x in xs]
+        plotted_y.extend(ys)
+        ax.plot(xs, ys, label=label, color=color, linewidth=lw, linestyle=ls, marker="o", markersize=5)
+        for x, y in zip(xs, ys):
+            points_by_x.setdefault(x, []).append((y, color))
+    all_xs = sorted(points_by_x)
+    if zero_line:
+        ax.axhline(0, color="#888888", linewidth=0.8)
+    span = max(plotted_y) - min(plotted_y)
+    pad = span * 0.18 if span > 0 else max(abs(plotted_y[0]) * 0.12, 0.5)
+    ax.set_ylim(min(plotted_y) - pad, max(plotted_y) + pad)
+    ax.set_xticks(all_xs)
+    ax.set_xlabel("Concurrency")
     ax.set_ylabel(ylabel)
     ax.set_title(title, fontsize=11)
     ax.grid(True, alpha=0.3)
     ax.legend(loc="best", fontsize=9)
 
-
-def save_savings(batches, path, base_mode, exp_modes):
-    metrics = (
-        ("qemu_pss_peak_kib", "QEMU Total PSS Saved", 1024),
-        ("qemu_ram_pss_peak_kib", "Guest RAM PSS Saved", 1024),
-        ("host_mem_used_peak_kib", "Host Used Saved", 1024),
-    )
-    colors = ["#1f6fb2", "#2e8b57", "#8e44ad"]
-    fig, (ax_mib, ax_pct) = plt.subplots(1, 2, figsize=(12, 4.6))
-    xs = sorted({int(b["concurrency"]) for b in batches})
-    for exp_index, exp_mode in enumerate(exp_modes):
-        linestyle = LINESTYLES[exp_index % len(LINESTYLES)]
-        for (field, label, scale), color in zip(metrics, colors):
-            mib = savings_series(batches, exp_mode, field, scale)
-            pct = savings_series(batches, exp_mode, f"{field}_percent", 1)
-            offset = (0, -16) if field == "host_mem_used_peak_kib" else (0, 8)
-            for ax, data, suffix in ((ax_mib, mib, ""), (ax_pct, pct, "%")):
-                cx = [c for c in xs if c in data]
-                cy = [data[c] for c in cx]
-                if not cy:
-                    continue
-                ax.plot(
-                    cx,
-                    cy,
-                    marker="o",
-                    linewidth=2,
-                    color=color,
-                    linestyle=linestyle,
-                    label=f"{exp_mode} {label}",
-                )
-                for x, y in zip(cx, cy):
-                    ax.annotate(
-                        f"{y:.1f}{suffix}", (x, y), textcoords="offset points",
-                        xytext=offset, ha="center", fontsize=8, color=color,
-                        bbox={"boxstyle": "square,pad=0.1", "fc": "white", "ec": "none", "alpha": 0.8},
-                    )
-    ax_mib.axhline(0, color="#888888", linewidth=0.8)
-    ax_pct.axhline(0, color="#888888", linewidth=0.8)
-    ax_mib.margins(y=0.22)
-    ax_pct.margins(y=0.22)
-    for ax, title, ylabel in (
-        (ax_mib, f"Savings vs {base_mode} ({base_mode} - mode)", f"Saved MiB (positive = mode uses less)"),
-        (ax_pct, f"Savings Percentage vs {base_mode}", "Saved %"),
-    ):
-        ax.set_title(title, fontsize=11)
-        ax.set_xlabel("Concurrency")
-        ax.set_ylabel(ylabel)
-        ax.set_xticks(xs)
-        ax.grid(True, alpha=0.3)
-        ax.legend(fontsize=9)
-    fig.tight_layout()
-    fig.savefig(path, format="svg")
-    plt.close(fig)
-
-
-GUEST_CPU_PARTS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
-
-
-def guest_cpu_sweeps(rows):
-    by_sandbox = {}
-    for row in rows:
-        try:
-            float(row.get("guest_cpu_idle_jiffies") or "")
-        except ValueError:
-            continue
-        by_sandbox.setdefault(row.get("sandbox_id") or "", []).append(row)
-    sweeps = {}
-    vm_mem = {}
-    for sandbox_id, series in by_sandbox.items():
-        series.sort(key=lambda r: float(r["timestamp"]))
-        for row in series:
-            try:
-                used = (int(row["guest_memtotal_kib"]) - int(row["guest_memavailable_kib"])) / 1024.0
-                cache = (int(row["guest_cached_kib"]) + int(row["guest_sreclaimable_kib"])) / 1024.0
-            except (KeyError, ValueError):
-                continue
-            vm_mem.setdefault(float(row["timestamp"]), []).append((used, cache))
-        for prev, cur in zip(series, series[1:]):
-            dt = float(cur["timestamp"]) - float(prev["timestamp"])
-            if dt <= 0 or dt > 5.0:
-                continue
-            try:
-                parts = {
-                    name: int(float(cur.get(f"guest_cpu_{name}_jiffies") or 0))
-                    - int(float(prev.get(f"guest_cpu_{name}_jiffies") or 0))
-                    for name in GUEST_CPU_PARTS
-                }
-            except ValueError:
-                continue
-            if any(v < 0 for v in parts.values()):
-                continue
-            busy = parts["user"] + parts["nice"] + parts["system"] + parts["irq"] + parts["softirq"]
-            whole = busy + parts["idle"] + parts["iowait"] + parts["steal"]
-            if whole <= 0:
-                continue
-            entry = sweeps.setdefault(float(cur["timestamp"]), [0, 0, 0, 0])
-            entry[0] += busy
-            entry[1] += whole
-            entry[2] += parts["steal"]
-            entry[3] += parts["iowait"]
-    xs = sorted(sweeps)
-    busy_pct = [100.0 * sweeps[x][0] / sweeps[x][1] for x in xs]
-    steal_pct = [100.0 * sweeps[x][2] / sweeps[x][1] for x in xs]
-    iowait_pct = [100.0 * sweeps[x][3] / sweeps[x][1] for x in xs]
-    mem_xs = sorted(vm_mem)
-    mem_used = [sum(v[0] for v in vm_mem[x]) / len(vm_mem[x]) for x in mem_xs]
-    mem_cache = [sum(v[1] for v in vm_mem[x]) / len(vm_mem[x]) for x in mem_xs]
-    return xs, busy_pct, steal_pct, iowait_pct, mem_xs, mem_used, mem_cache
-
-
-def plot_multi(ax, series_list, title, ylabel):
-    has = False
-    seen = {}
-    for xs, ys, color, ls, label in series_list:
-        if not xs:
-            continue
-        repeat_idx = seen.get(label, 0)
-        seen[label] = repeat_idx + 1
-        alpha = 0.5 if repeat_idx > 0 else 0.95
-        ax.plot(
-            xs, ys, color=color, linestyle=ls, linewidth=1.5, alpha=alpha,
-            label=label if repeat_idx == 0 else f"_{label}-rep{repeat_idx}",
-        )
-        has = True
-    if not has:
-        ax.set_visible(False)
-        return
-    ax.set_title(title, fontsize=10.5)
-    ax.set_xlabel("Elapsed seconds in batch")
-    ax.set_ylabel(ylabel)
-    ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8)
-
-
-def save_timeseries(run_dirs, batches, out_dir, modes):
-    base_mode = modes[0]
-    generated = []
-    run_batches = {}
-    for mode, run_dir in run_dirs.items():
-        summary_path = run_dir / "summary.json"
-        if not summary_path.is_file():
-            continue
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        for item in (summary.get("benchmark") or {}).get("batches") or []:
-            run_batches[(mode, int(item["ratio"]), int(item["repeat"]))] = item
-    by_conc = {}
-    for batch in batches:
-        by_conc.setdefault(int(batch["concurrency"]), []).append(batch)
-    for conc, items in sorted(by_conc.items()):
-        fig, axes = plt.subplots(2, 3, figsize=(16, 8.2))
-        has_data = False
-        panels = {idx: [] for idx in range(6)}
-        for index, mode in enumerate(modes):
-            color, ls, _ = mode_style(index, mode)
-            secondary = SECONDARY_CYCLE[index % len(SECONDARY_CYCLE)]
-            csv_path = run_dirs[mode] / "benchmark-host-metrics.csv"
-            agent_path = run_dirs[mode] / "benchmark-agent-guest-metrics.csv"
-            if not csv_path.is_file():
-                continue
-            with csv_path.open(encoding="utf-8", newline="") as stream:
-                rows = list(csv.DictReader(stream))
-            with agent_path.open(encoding="utf-8", newline="") as stream:
-                agent_rows = list(csv.DictReader(stream)) if agent_path.is_file() else []
-            for batch in items:
-                info = run_batches.get((mode, int(batch["ratio"]), int(batch["repeat"])))
-                if not info or not info.get("started_at") or not info.get("completed_at"):
-                    continue
-                started = datetime.fromisoformat(info["started_at"]).timestamp()
-                completed = datetime.fromisoformat(info["completed_at"]).timestamp()
-                window = [r for r in rows if started <= float(r["timestamp"]) <= completed]
-                awindow = [r for r in agent_rows if started <= float(r["timestamp"]) <= completed]
-                if not window:
-                    continue
-                has_data = True
-                t0 = float(window[0]["timestamp"])
-                rel = [float(r["timestamp"]) - t0 for r in window]
-                panels[0].append((rel, [float(r["qemu_pss_kib"]) / 1024 for r in window], color, ls, mode))
-                panels[1].append((rel, [float(r["qemu_ram_pss_kib"]) / 1024 for r in window], color, ls, mode))
-                panels[3].append((rel, [float(r.get("host_cpu_busy_pct") or 0) for r in window], color, ls, f"{mode} host"))
-                panels[3].append((rel, [float(r.get("qemu_cpu_pct") or 0) for r in window], secondary, ls, f"{mode} qemu"))
-                if any(float(r.get("ublk_cpu_pct") or 0) > 0 for r in window):
-                    panels[3].append((rel, [float(r.get("ublk_cpu_pct") or 0) for r in window], "#16a085", ls, f"{mode} ublkd"))
-                gx, gbusy, gsteal, giowait, mx, mused, mcache = guest_cpu_sweeps(awindow)
-                if gx:
-                    panels[4].append(([x - t0 for x in gx], gbusy, color, ls, f"{mode} busy"))
-                    panels[4].append(([x - t0 for x in gx], gsteal, secondary, ":", f"{mode} steal"))
-                    panels[5].append(([x - t0 for x in gx], giowait, color, ls, f"{mode} iowait"))
-                if mx:
-                    panels[2].append(([x - t0 for x in mx], mused, color, ls, f"{mode} mem_used"))
-                    panels[2].append(([x - t0 for x in mx], mcache, "#7f8c8d", ":", f"{mode} mem_cache"))
-        if not has_data:
-            plt.close(fig)
-            continue
-        specs = (
-            (f"Concurrency {conc}: QEMU Total PSS", "MiB"),
-            (f"Concurrency {conc}: Guest RAM PSS", "MiB"),
-            (f"Concurrency {conc}: Guest mem_used / mem_cache (per VM avg)", "MiB / VM"),
-            (f"Concurrency {conc}: Host / QEMU / ublkd CPU", "% of host CPU"),
-            (f"Concurrency {conc}: Guest Fleet CPU busy / steal", "% of guest vCPUs"),
-            (f"Concurrency {conc}: Guest Fleet CPU iowait", "% of guest vCPUs"),
-        )
-        for ax, series_list, (title, ylabel) in zip(axes.flat, panels.values(), specs):
-            plot_multi(ax, series_list, title, ylabel)
-        fig.tight_layout()
-        name = f"timeseries-conc{conc}.svg"
-        fig.savefig(out_dir / name, format="svg")
-        plt.close(fig)
-        generated.append(name)
-    return generated
-
-
-def save_cpu(batches, path, modes):
-    grids = (
-        ("Host CPU Busy % (mean / peak)", "cpu", "host_cpu_busy_pct_mean", "host_cpu_busy_pct_peak"),
-        ("QEMU CPU % of host (mean / peak)", "cpu", "qemu_cpu_pct_mean", "qemu_cpu_pct_peak"),
-        ("ublk daemon CPU % of host (mean / peak)", "cpu", "ublk_cpu_pct_mean", "ublk_cpu_pct_peak"),
-        ("Guest Fleet CPU Busy % (mean / peak)", "cpu", "guest_cpu_busy_pct_mean", "guest_cpu_busy_pct_peak"),
-        ("Guest Fleet CPU Steal % (mean / peak)", "cpu", "guest_cpu_steal_pct_mean", "guest_cpu_steal_pct_peak"),
-        ("Guest Fleet CPU iowait % (mean / peak)", "cpu", "guest_cpu_iowait_pct_mean", "guest_cpu_iowait_pct_peak"),
-        ("Per-VM Guest CPU Busy % (agent mean)", "cpu", "guest_cpu_per_vm_busy_pct_mean", None),
-        ("Per-VM Guest cpu_used_pct % (envd mean / p95)", "guest_metrics", "cpu_used_pct_mean", "cpu_used_pct_p95"),
-    )
-    fig, axes = plt.subplots(2, 4, figsize=(18, 8.2))
-    for ax, (title, group, mean_field, peak_field) in zip(axes.flat, grids):
-        plot_modes(
-            ax,
-            {
-                mode: series_by_concurrency(batches, mode, group, mean_field, 1)
-                for mode in modes
-            },
-            modes,
-            title,
-            "%",
-            lower_is_better=False,
-        )
-        if peak_field and ax.get_visible():
-            peak_vals = []
-            for index, mode in enumerate(modes):
-                color, _, _ = mode_style(index, mode)
-                series = series_by_concurrency(batches, mode, group, peak_field, 1)
-                xs = sorted(series)
-                if xs:
-                    peak_vals.extend(series[x] for x in xs)
-                    ax.plot(xs, [series[x] for x in xs], color=color, linestyle=":", linewidth=1.2, alpha=0.8, label=f"{mode} peak/p95")
-            if peak_vals:
-                lo, hi = ax.get_ylim()
-                ax.set_ylim(lo, max(hi, max(peak_vals) * 1.08))
-            ax.legend(fontsize=8)
-    fig.suptitle("Host & Guest CPU Scaling vs Concurrency", fontsize=13)
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
-    fig.savefig(path, format="svg")
-    plt.close(fig)
+    dpi = ax.figure.dpi or 100
+    ax_height_px = ax.get_position().height * ax.figure.get_figheight() * dpi
+    y_lo, y_hi = ax.get_ylim()
+    units_per_px = (y_hi - y_lo) / ax_height_px if ax_height_px > 0 else 0.0
+    min_gap_px = 17.0
+    for x, items in points_by_x.items():
+        items.sort(key=lambda item: item[0])
+        positions_px = [11.0] * len(items)
+        if units_per_px > 0:
+            for _ in range(12):
+                moved = False
+                for i in range(len(positions_px) - 1):
+                    y_i = ax.transData.transform((x, items[i][0]))[1] + positions_px[i]
+                    y_j = ax.transData.transform((x, items[i + 1][0]))[1] + positions_px[i + 1]
+                    if y_j - y_i < min_gap_px:
+                        push = (min_gap_px - (y_j - y_i)) / 2.0
+                        positions_px[i] -= push
+                        positions_px[i + 1] += push
+                        moved = True
+                if not moved:
+                    break
+        for (orig_y, color), offset_px in zip(items, positions_px):
+            ax.annotate(
+                fmt.format(y=orig_y),
+                (x, orig_y),
+                textcoords="offset points",
+                xytext=(0, offset_px * 72.0 / dpi),
+                ha="center",
+                va="center",
+                fontsize=8,
+                color=color,
+                bbox={"boxstyle": "square,pad=0.12", "fc": "white", "ec": "none", "alpha": 0.85},
+            )
 
 
 def main():
@@ -448,70 +153,91 @@ def main():
     comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
     batches = comparison["batches"]
     modes = comparison["modes"]
-    base_mode = comparison["baseline_mode"]
-    exp_modes = comparison["experiment_modes"]
-    run_dirs = {mode: Path(path) for mode, path in comparison["run_dirs"].items()}
+    focus = "daxfs" if "daxfs" in modes else modes[-1]
+    peers = [m for m in modes if m != focus]
     out_dir.mkdir(parents=True, exist_ok=True)
     generated = []
 
-    save_savings(batches, out_dir / "savings.svg", base_mode, exp_modes)
-    generated.append("savings.svg")
-
-    grids = (
-        (
-            "host-qemu-memory.svg",
-            "Host / QEMU Physical Memory (batch peak)",
-            (
-                ("QEMU Total PSS", "memory", "qemu_pss_peak_kib", 1024, "MiB"),
-                ("Guest RAM PSS", "memory", "qemu_ram_pss_peak_kib", 1024, "MiB"),
-                ("pmem Host PSS (all virtio-pmem VMAs)", "memory", "qemu_pmem_pss_peak_kib", 1024, "MiB"),
-                ("Host Used (MemTotal - MemAvailable)", "memory", "host_mem_used_peak_kib", 1024, "MiB"),
-            ),
-        ),
-        (
-            "per-vm-memory.svg",
-            "Per-VM Scaling and Private Memory (batch peak)",
-            (
-                ("QEMU Total PSS per VM", "memory", "qemu_pss_per_vm_peak_kib", 1024, "MiB / VM"),
-                ("Guest RAM PSS per VM", "memory", "qemu_ram_pss_per_vm_peak_kib", 1024, "MiB / VM"),
-                ("Guest RAM Private RSS (total)", "memory", "qemu_ram_private_peak_kib", 1024, "MiB"),
-                ("QEMU Other PSS (total)", "memory", "qemu_other_pss_peak_kib", 1024, "MiB"),
-            ),
-        ),
-        (
-            "guest-memory.svg",
-            "Guest envd Memory and Rootfs Pagecache (batch peak)",
-            (
-                ("Guest mem_used (Total - Available)", "guest_metrics", "mem_used_peak_bytes", 2**20, "MiB"),
-                ("Guest mem_used Growth (peak - first)", "guest_metrics", "mem_used_growth_bytes", 2**20, "MiB"),
-                ("Guest mem_cache (Cached + SReclaimable)", "guest_metrics", "mem_cache_peak_bytes", 2**20, "MiB"),
-                ("Rootfs Shared Base fincore", "memory", "rootfs_lower_fincore_peak_bytes", 2**20, "MiB"),
-            ),
-        ),
-    )
-    for filename, suptitle, panels in grids:
-        fig, axes = plt.subplots(2, 2, figsize=(12, 8.5))
-        for ax, (title, group, field, scale, ylabel) in zip(axes.flat, panels):
-            plot_modes(
-                ax,
-                {
-                    mode: series_by_concurrency(batches, mode, group, field, scale)
-                    for mode in modes
-                },
-                modes,
-                title,
-                ylabel,
+    def mode_lines(group, field, scale):
+        result = []
+        for i, mode in enumerate(modes):
+            result.append(
+                (
+                    f"{mode} (focus)" if mode == focus else mode,
+                    mode_color(mode, i),
+                    2.5 if mode == focus else 1.8,
+                    "-" if mode == focus else "--",
+                    series_by_concurrency(batches, mode, group, field, scale),
+                )
             )
-        fig.suptitle(suptitle, fontsize=13)
-        fig.tight_layout(rect=(0, 0, 1, 0.96))
-        fig.savefig(out_dir / filename, format="svg")
-        plt.close(fig)
-        generated.append(filename)
+        return result
 
-    save_cpu(batches, out_dir / "cpu.svg", modes)
-    generated.append("cpu.svg")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.8))
+    plot_lines(
+        ax1,
+        mode_lines("memory", "qemu_pss_peak_kib", 1024),
+        "QEMU Total PSS Peak (lower is better)",
+        "MiB",
+        fmt="{y:.0f}",
+    )
+    plot_lines(
+        ax2,
+        [
+            (f"{focus} vs {peer}", mode_color(peer, j + 1), 1.8, "-", saving_pct_series(batches, focus, peer, "memory", "qemu_pss_peak_kib"))
+            for j, peer in enumerate(peers)
+        ],
+        f"Memory Saved by {focus} vs Peer (positive = {focus} saves)",
+        "%",
+        fmt="{y:.1f}",
+        zero_line=True,
+    )
+    fig.suptitle(f"1. Memory Benefit ({focus} vs {', '.join(peers)})", fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(out_dir / "memory-savings.svg", format="svg")
+    plt.close(fig)
+    generated.append("memory-savings.svg")
 
-    generated.extend(save_timeseries(run_dirs, batches, out_dir, modes))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.8))
+    plot_lines(
+        ax1,
+        mode_lines("", "trajectory_elapsed_sec_mean", 1),
+        "Mean Trajectory Completion Time (lower is better)",
+        "s",
+        fmt="{y:.2f}",
+    )
+    plot_lines(
+        ax2,
+        mode_lines("", "throughput_tasks_per_sec", 1),
+        "Throughput (higher is better)",
+        "tasks/s",
+        fmt="{y:.3f}",
+    )
+    fig.suptitle(f"2. Execution Efficiency ({focus} vs {', '.join(peers)})", fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(out_dir / "execution-efficiency.svg", format="svg")
+    plt.close(fig)
+    generated.append("execution-efficiency.svg")
+
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
+    cpu_panels = (
+        ("Host CPU Busy Mean", "host_cpu_busy_pct_mean"),
+        ("QEMU CPU Mean", "qemu_cpu_pct_mean"),
+        ("ublk Daemon CPU Mean", "ublk_cpu_pct_mean"),
+    )
+    for ax, (title, field) in zip(axes, cpu_panels):
+        plot_lines(
+            ax,
+            mode_lines("cpu", field, 1),
+            f"{title} (lower is better)",
+            "% of host CPU",
+            fmt="{y:.1f}",
+        )
+    fig.suptitle(f"3. CPU Usage ({focus} vs {', '.join(peers)})", fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(out_dir / "cpu-usage.svg", format="svg")
+    plt.close(fig)
+    generated.append("cpu-usage.svg")
+
     print(json.dumps(generated))
 
 
@@ -1169,6 +895,7 @@ class ReportMixin:
                 "ratio": ratio,
                 "repeat": repeat,
                 "bench_kind": "developer",
+                **self.developer_trajectory_timing(trial_dir),
                 "concurrency": concurrency,
                 "running_peak": int(float(row.get("running_concurrency") or concurrency)),
                 "total": None,
@@ -1197,6 +924,7 @@ class ReportMixin:
         tasks = sum(b["succeeded"] + b["interrupted"] + b["failed"] for b in batches)
         return {
             "bench_kind": "developer",
+            **self.pooled_trajectory_timing(batches),
             "base_count": self.base_count,
             "ratios": self.ratios,
             "repeats": self.repeats,
@@ -1245,6 +973,7 @@ class ReportMixin:
                 {
                     "ratio": int(path.parent.parent.name.split("-")[1]),
                     "repeat": int(path.parent.name.split("-")[1]),
+                    **self.trajectory_timing_summary(batch_documents),
                     "concurrency": batch.get("concurrency"),
                     "running_peak": (batch.get("running_slots") or {}).get(
                         "peak_active"
@@ -1276,6 +1005,7 @@ class ReportMixin:
                 bench_host_rows = list(csv.DictReader(stream))
         return {
             "bench_kind": "batch",
+            **self.trajectory_timing_summary(documents),
             "base_count": self.base_count,
             "ratios": self.ratios,
             "repeats": self.repeats,
@@ -1304,6 +1034,68 @@ class ReportMixin:
                 self.benchmark_pagecache_metrics
             ),
             "batches": batches,
+        }
+
+    @staticmethod
+    def trajectory_timing_summary(documents: list[dict]) -> dict:
+        def mean_of(name: str) -> float | None:
+            values = [
+                float(document[name])
+                for document in documents
+                if isinstance(document.get(name), (int, float))
+            ]
+            return sum(values) / len(values) if values else None
+
+        return {
+            "trajectory_count": sum(
+                isinstance(document.get("elapsed_sec"), (int, float))
+                for document in documents
+            ),
+            "trajectory_elapsed_sec_mean": mean_of("elapsed_sec"),
+            "first_command_to_last_command_sec_mean": mean_of(
+                "first_command_to_last_command_sec"
+            ),
+        }
+
+    @staticmethod
+    def developer_trajectory_timing(trial_dir: Path) -> dict:
+        path = trial_dir / "trajectory-latency.csv"
+        total_sec = 0.0
+        total_runs = 0
+        if path.is_file():
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                for row in csv.DictReader(stream):
+                    try:
+                        runs = int(float(row.get("run_count") or 0))
+                        avg_sec = float(row.get("avg_sec"))
+                    except (TypeError, ValueError):
+                        continue
+                    if runs > 0:
+                        total_sec += avg_sec * runs
+                        total_runs += runs
+        return {
+            "trajectory_count": total_runs,
+            "trajectory_elapsed_sec_mean": (
+                total_sec / total_runs if total_runs else None
+            ),
+            "first_command_to_last_command_sec_mean": None,
+        }
+
+    @staticmethod
+    def pooled_trajectory_timing(batches: list[dict]) -> dict:
+        total_runs = sum(int(b.get("trajectory_count") or 0) for b in batches)
+        weighted = sum(
+            float(b["trajectory_elapsed_sec_mean"]) * int(b["trajectory_count"])
+            for b in batches
+            if b.get("trajectory_elapsed_sec_mean") is not None
+            and b.get("trajectory_count")
+        )
+        return {
+            "trajectory_count": total_runs,
+            "trajectory_elapsed_sec_mean": (
+                weighted / total_runs if total_runs else None
+            ),
+            "first_command_to_last_command_sec_mean": None,
         }
 
     def _agent_metrics_line(self, agent_metrics: dict, bytes_mib) -> str:
@@ -1513,7 +1305,32 @@ class ReportMixin:
                     f"每 VM RAM PSS 峰值 {kib_mib(memory.get('qemu_ram_pss_per_vm_peak_kib'))} MiB；"
                     f"{self.mode} lower fincore 峰值 {bytes_mib(memory.get('rootfs_lower_fincore_peak_bytes'))} MiB"
                 )
-            lines.append("")
+            lines.extend(
+                [
+                    "",
+                    "| ratio/repeat | 并发 | 批次耗时 (s) | 平均轨迹耗时 (s) | 平均首末命令耗时 (s) | 吞吐 (tasks/s) |",
+                    "| --- | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for batch in benchmark["batches"]:
+                elapsed = batch.get("elapsed_sec")
+                traj_mean = batch.get("trajectory_elapsed_sec_mean")
+                cmd_mean = batch.get("first_command_to_last_command_sec_mean")
+                throughput = batch.get("throughput_tasks_per_sec")
+                lines.append(
+                    f"| {batch['ratio']}/{batch['repeat']} | {batch['concurrency']} | "
+                    f"{'n/a' if elapsed is None else f'{elapsed:.1f}'} | "
+                    f"{'n/a' if traj_mean is None else f'{traj_mean:.2f}'} | "
+                    f"{'n/a' if cmd_mean is None else f'{cmd_mean:.2f}'} | "
+                    f"{'n/a' if throughput is None else f'{throughput:.3f}'} |"
+                )
+            lines.extend(
+                [
+                    "",
+                    "平均轨迹耗时为批次内各任务 `elapsed_sec` 均值（含沙箱创建与清理；developer bench 为 `trajectory-latency.csv` 完成运行命令时间加权均值）；平均首末命令耗时为 `first_command_to_last_command_sec` 均值（纯命令回放窗口）。",
+                    "",
+                ]
+            )
 
         if self.comparison:
             base_mode = self.comparison["baseline_mode"]
@@ -1806,6 +1623,16 @@ class ReportMixin:
                 ("guest_envd_cpu_used_pct_peak", "guest_metrics", "cpu_used_pct_peak"),
                 ("elapsed_sec", "", "elapsed_sec"),
                 ("throughput_tasks_per_sec", "", "throughput_tasks_per_sec"),
+                (
+                    "trajectory_elapsed_sec_mean",
+                    "",
+                    "trajectory_elapsed_sec_mean",
+                ),
+                (
+                    "first_command_to_last_command_sec_mean",
+                    "",
+                    "first_command_to_last_command_sec_mean",
+                ),
             )
             if baseline.get("bench_kind") == "developer":
                 metrics += (
@@ -1856,6 +1683,12 @@ class ReportMixin:
                     "failed": batch.get("failed"),
                     "elapsed_sec": batch.get("elapsed_sec"),
                     "throughput_tasks_per_sec": batch.get("throughput_tasks_per_sec"),
+                    "trajectory_elapsed_sec_mean": batch.get(
+                        "trajectory_elapsed_sec_mean"
+                    ),
+                    "first_command_to_last_command_sec_mean": batch.get(
+                        "first_command_to_last_command_sec_mean"
+                    ),
                     "memory": mem_only,
                     "cpu": cpu,
                     "guest_metrics": batch.get("guest_metrics"),
@@ -1897,6 +1730,129 @@ class ReportMixin:
             "batches": comparisons,
         }
 
+    def benefit_report(self) -> dict:
+        comparison = self.comparison
+        modes = comparison["modes"]
+        focus = "daxfs" if "daxfs" in modes else modes[-1]
+        peers = [m for m in modes if m != focus]
+        run_dirs = comparison.get("run_dirs") or {}
+
+        accel = "unknown"
+        first_summary = Path(run_dirs[modes[0]]) / "summary.json" if modes[0] in run_dirs else None
+        if first_summary is not None and first_summary.is_file():
+            accel = json.loads(first_summary.read_text(encoding="utf-8")).get("host", {}).get("accel", "unknown")
+
+        groups: dict[int, list[dict]] = {}
+        for batch in comparison.get("batches") or []:
+            groups.setdefault(int(batch["concurrency"]), []).append(batch)
+        concs = sorted(groups)
+
+        def mean_val(conc: int, mode: str, section: str, field: str, scale: float = 1) -> float | None:
+            values = []
+            for batch in groups[conc]:
+                entry = batch.get(mode) or {}
+                source = (entry.get(section) or {}) if section else entry
+                value = source.get(field)
+                if isinstance(value, (int, float)):
+                    values.append(value / scale)
+            return sum(values) / len(values) if values else None
+
+        def make_table(caption: str, unit: str, decimals: int, section: str, field: str,
+                       scale: float, kind: str) -> dict:
+            headers = ["并发", *[str(mode) for mode in modes]]
+            for peer in peers:
+                if kind == "throughput":
+                    headers.append(f"{focus} 相对 {peer} 提升")
+                elif kind == "cpu":
+                    headers.append(f"相对 {peer} 少占 (pp)")
+                else:
+                    headers.append(f"{focus} 相对 {peer} 节省")
+            rows = []
+            for conc in concs:
+                vals = {m: mean_val(conc, m, section, field, scale) for m in modes}
+                cells = [str(conc), *[(f"{vals[m]:.{decimals}f}" if vals[m] is not None else "n/a") for m in modes]]
+                for peer in peers:
+                    pv, fv = vals[peer], vals[focus]
+                    if pv is None or fv is None or (kind != "cpu" and pv == 0):
+                        cells.append("n/a")
+                    elif kind == "throughput":
+                        diff = fv - pv
+                        if abs(diff) < 0.5 * 10 ** (-decimals):
+                            diff = 0.0
+                        pct = diff / pv * 100
+                        cells.append(f"{diff:+.{decimals}f} ({0.0 if abs(pct) < 0.05 else pct:+.1f}%)")
+                    elif kind == "cpu":
+                        diff = pv - fv
+                        cells.append(f"{0.0 if abs(diff) < 0.005 else diff:+.2f}")
+                    else:
+                        diff = pv - fv
+                        pct = diff / pv * 100
+                        if abs(diff) < 0.5 * 10 ** (-decimals):
+                            diff = 0.0
+                        cells.append(f"{diff:+.{decimals}f} ({0.0 if abs(pct) < 0.05 else pct:+.1f}%)")
+                rows.append(cells)
+            return {"caption": f"{caption}（{unit}）", "headers": headers, "rows": rows}
+
+        mode_list = ", ".join(modes)
+        meta = [
+            f"评估重点：**{focus}**；对比对象：{', '.join(peers)}（模式顺序：{mode_list}）",
+            f"运行目录：{'; '.join(f'`{m}`={run_dirs[m]}' for m in modes if m in run_dirs)}",
+            f"加速方式：`{accel}`；表格按并发聚合（同一并发多个批次/repeat 取均值），与下方折线图各点数值一致。",
+            f"差值口径：内存、轨迹耗时、CPU 差值均为 **对比对象 − {focus}**，正数表示 {focus} 有收益（更省内存 / 完成更快 / CPU 更低）；吞吐提升列为 **({focus} − 对比对象) / 对比对象**，正数表示吞吐更高。",
+        ]
+        footer = [
+            "本报告只展开 daxfs 收益的三类核心指标；各 PSS 分量、每 VM PSS、guest 内部内存与 steal/iowait、首末命令耗时、批次墙钟、fincore 等完整字段仍保存在 `comparison.json`、各模式 `summary.json` 及 `benchmark-host-metrics.csv` 中。",
+            "内存峰值列为同一时刻总和的批次最大值（QEMU 总 PSS），未混用不同采样时刻的分量峰值。",
+        ]
+        if accel == "tcg":
+            footer.append("当前加速方式为 TCG：仅内存结构可参考，耗时与 CPU 数值不能作为性能结论。")
+
+        sections = [
+            {
+                "title": "1. 内存节省",
+                "notes": [
+                    f"主指标为 QEMU 总 PSS 峰值（宿主上 QEMU 物理页分摊总和），跨模式公平可比；另附 Host Used（MemTotal − MemAvailable）整机参考，后者含宿主 page cache 与非 QEMU 开销。",
+                    "节省单元格为「差值 MiB (节省百分比)」，括号内为相对对比对象的百分比。",
+                ],
+                "tables": [
+                    make_table("QEMU 总 PSS 峰值", "MiB", 1, "memory", "qemu_pss_peak_kib", 1024, "diff"),
+                    make_table("Host Used 峰值参考（MemTotal − MemAvailable）", "MiB", 1, "memory", "host_mem_used_peak_kib", 1024, "diff"),
+                ],
+                "chart": ("memory-savings.svg", f"{focus} 内存节省随并发变化"),
+            },
+            {
+                "title": "2. 执行效率",
+                "notes": [
+                    "平均轨迹完成时间 = 批次内各任务 `elapsed_sec` 均值（含沙箱创建与清理），再对同并发批次取均值；developer bench 下取 `trajectory-latency.csv` 完成运行加权均值。",
+                    "节省单元格为「缩短秒数 (百分比)」；吞吐为完成任务数 / 批次耗时（tasks/s），提升列正数表示吞吐更高。",
+                ],
+                "tables": [
+                    make_table("平均轨迹完成时间，越小越好", "s", 2, "", "trajectory_elapsed_sec_mean", 1, "diff"),
+                    make_table("吞吐，越大越好", "tasks/s", 3, "", "throughput_tasks_per_sec", 1, "throughput"),
+                ],
+                "chart": ("execution-efficiency.svg", f"{focus} 执行效率随并发变化"),
+            },
+            {
+                "title": "3. CPU 占用",
+                "notes": [
+                    "均为批次内均值，以整机 CPU 容量为分母（0–100%），Host、QEMU、ublk daemon 三表同分母。",
+                    f"「相对 X 少占」为 `X CPU% − {focus} CPU%` 的百分点差（pp），正数表示 {focus} CPU 占用更低。",
+                ],
+                "tables": [
+                    make_table("Host CPU busy 均值", "%", 2, "cpu", "host_cpu_busy_pct_mean", 1, "cpu"),
+                    make_table("QEMU CPU 均值（占整机）", "%", 2, "cpu", "qemu_cpu_pct_mean", 1, "cpu"),
+                    make_table("ublk daemon CPU 均值（占整机）", "%", 2, "cpu", "ublk_cpu_pct_mean", 1, "cpu"),
+                ],
+                "chart": ("cpu-usage.svg", f"{focus} CPU 占用随并发变化"),
+            },
+        ]
+        return {
+            "title": f"{focus} 收益报告（{mode_list}）",
+            "meta": meta,
+            "sections": sections,
+            "footer": footer,
+        }
+
     def write_comparison(self) -> None:
         run_dirs = {mode: self.run_dir / mode for mode in self.ab_modes}
         summary_by_mode = {
@@ -1912,216 +1868,26 @@ class ReportMixin:
             encoding="utf-8",
         )
 
-        def kib_mib(value: float | None) -> str:
-            return "n/a" if value is None else f"{value / 1024:.1f}"
-
-        def percent(value: float | None) -> str:
-            return "n/a" if value is None else f"{value:.1f}%"
-
-        def bytes_mib(value: float | None) -> str:
-            return "n/a" if value is None else f"{value / 2**20:.1f}"
-
-        def saving_cell(savings: dict, name: str) -> str:
-            return (
-                f"{kib_mib(savings.get(name))} "
-                f"({percent(savings.get(f'{name}_percent'))})"
-            )
-
-        def byte_saving_cell(savings: dict, name: str) -> str:
-            return (
-                f"{bytes_mib(savings.get(name))} "
-                f"({percent(savings.get(f'{name}_percent'))})"
-            )
-
-        def guest_span(metrics: dict, name: str) -> str:
-            first = metrics.get(f"{name}_first_bytes")
-            peak = metrics.get(f"{name}_peak_bytes")
-            if first is None or peak is None:
-                return "n/a"
-            return f"{bytes_mib(first)}→{bytes_mib(peak)}"
-
-        base_mode = self.comparison["baseline_mode"]
-        exp_modes = self.comparison["experiment_modes"]
-        modes = self.comparison["modes"]
-        lines = [
-            f"# {' vs '.join(modes)} 多沙箱内存 A/B",
-            "",
-            f"- {base_mode} 基线：`{run_dirs[base_mode]}`",
-            *[f"- {mode} 实验组：`{run_dirs[mode]}`" for mode in exp_modes],
-            f"- 节省 = {base_mode} − 实验组；每个实验组分别相对基线计算，"
-            "正数表示实验组占用更少，负数表示实验组占用更多。",
-            "- 以下为各批采样窗口内的独立峰值差；各列可能来自不同采样时刻，不能把不同列直接相加。",
-            "- RAM PSS 是 guest RAM VMA 在 host 上的实际物理页分摊；pmem host PSS 是所有 virtio-pmem VMA 的分摊（pmem: lower+upper；daxfs: pmem0 region + pmem1 backing）。",
-            "- host used = MemTotal - MemAvailable；它把大部分可回收 page cache 视为可用，不等于全部驻留物理页。",
-            "",
-        ]
-
-        # 各模式绝对值对照：跨模式总量对比以这些列为准。
-        absolute_header = []
-        for mode in modes:
-            absolute_header.extend(
-                (f"{mode} 总 PSS", f"{mode} RAM PSS", f"{mode} host used")
-            )
-        lines.extend(
-            [
-                "## 各模式峰值绝对值（MiB）",
-                "",
-                "| ratio/repeat | 并发 | " + " | ".join(absolute_header) + " |",
-                "| --- | ---: | " + " ---: | " * len(absolute_header),
-            ]
-        )
-        for batch in self.comparison["batches"]:
-            cells = []
-            for mode in modes:
-                memory = (batch.get(mode) or {}).get("memory") or {}
-                cells.append(kib_mib(memory.get("qemu_pss_peak_kib")))
-                cells.append(kib_mib(memory.get("qemu_ram_pss_peak_kib")))
-                cells.append(kib_mib(memory.get("host_mem_used_peak_kib")))
-            lines.append(
-                f"| {batch['ratio']}/{batch['repeat']} | {batch['concurrency']} | "
-                + " | ".join(cells)
-                + " |"
-            )
-
-        def savings_section(exp_mode: str) -> list[str]:
-            section = [
-                "",
-                f"## {exp_mode} 相对 {base_mode} 的节省（节省 = {base_mode} − {exp_mode}）",
-                "",
-                "| ratio/repeat | 并发 | RAM PSS 节省 MiB (%) | pmem lower/region PSS 节省 MiB (%) | pmem upper PSS 节省 MiB (%) | pmem backing PSS 节省 MiB (%) | pmem host PSS 节省 MiB (%) | 其他 PSS 节省 MiB (%) | QEMU 总 PSS 节省 MiB (%) | host used 节省 MiB (%) |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-            ]
-            for batch in self.comparison["batches"]:
-                savings = batch["savings"][exp_mode]
-                cells = [
-                    saving_cell(savings, name)
-                    for name in (
-                        "qemu_ram_pss_peak_kib",
-                        "qemu_pmem_lower_pss_peak_kib",
-                        "qemu_pmem_upper_pss_peak_kib",
-                        "qemu_pmem_backing_pss_peak_kib",
-                        "qemu_pmem_pss_peak_kib",
-                        "qemu_other_pss_peak_kib",
-                        "qemu_pss_peak_kib",
-                        "host_mem_used_peak_kib",
-                    )
-                ]
-                section.append(
-                    f"| {batch['ratio']}/{batch['repeat']} | {batch['concurrency']} | "
-                    + " | ".join(cells)
-                    + " |"
-                )
-            return section
-
-        for exp_mode in exp_modes:
-            lines.extend(savings_section(exp_mode))
-        lines.extend(
-            [
-                "",
-                "## Guest envd 内存（MiB）",
-                "",
-                "- guest mem_used = MemTotal - MemAvailable：内核仅保留 min(文件缓存/2, wmark_low)（约 55 MiB）与一半 SReclaimable，已排除绝大部分文件页缓存，不能再减 mem_cache。",
-                "- guest mem_cache = Cached + SReclaimable（含 tmpfs/shmem 与非 DAX 文件缓存）；ublk 的 guest cache 对应 pmem/daxfs 的宿主机 pmem 页，不是额外开销，跨模式物理总量以 QEMU 总 PSS 为准。",
-            ]
-        )
-        for exp_mode in exp_modes:
-            lines.extend(
-                [
-                    "",
-                    f"### {exp_mode} 相对 {base_mode}（峰值节省 = {base_mode} − {exp_mode}）",
-                    "",
-                    f"| ratio/repeat | 并发 | {base_mode} used 首→峰 | {exp_mode} used 首→峰 | used 峰值节省 | {base_mode} cache 首→峰 | {exp_mode} cache 首→峰 | cache 峰值节省 |",
-                    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-                ]
-            )
-            for batch in self.comparison["batches"]:
-                savings = batch["savings"][exp_mode]
-                base_guest = batch[base_mode].get("guest_metrics") or {}
-                exp_guest = batch[exp_mode].get("guest_metrics") or {}
-                lines.append(
-                    f"| {batch['ratio']}/{batch['repeat']} | {batch['concurrency']} | "
-                    f"{guest_span(base_guest, 'mem_used')} | {guest_span(exp_guest, 'mem_used')} | "
-                    f"{byte_saving_cell(savings, 'guest_mem_used_peak_bytes')} | "
-                    f"{guest_span(base_guest, 'mem_cache')} | {guest_span(exp_guest, 'mem_cache')} | "
-                    f"{byte_saving_cell(savings, 'guest_mem_cache_peak_bytes')} |"
-                )
-        def pct(value: float | None) -> str:
-            return "n/a" if value is None else f"{value:.1f}%"
-
-        def sec(value: float | None) -> str:
-            return "n/a" if value is None else f"{value:.1f}s"
-
-        lines.extend(
-            [
-                "",
-                "## CPU 与吞吐对比",
-                "",
-                "- host CPU busy = 整机 `/proc/stat` 非 idle jiffies 占比（0–100%）；QEMU / ublk daemon CPU 为各自进程 utime+stime 占整机 CPU 容量的百分比（同分母，可直接与 host busy 对比）。",
-                "- guest 整机 CPU busy / steal / iowait 来自 agent vsock 通道的 `/proc/stat` jiffies 差值（按 vCPU 加权）；每 VM CPU busy 为各沙箱忙碌占比的均值。",
-                "- envd `cpu_used_pct` 为单 VM 内全部 vCPU 的平均忙碌百分比（gopsutil，0–100%）。",
-            ]
-        )
-        for exp_mode in exp_modes:
-            lines.extend(
-                [
-                    "",
-                    f"### {base_mode} → {exp_mode}",
-                    "",
-                    f"| ratio/repeat | 并发 | 批次耗时 {base_mode}→{exp_mode} | 吞吐 {base_mode}→{exp_mode} (tasks/s) | Host CPU busy 均值/峰值 | QEMU CPU 均值/峰值 | ublk daemon CPU 均值/峰值 | Guest 整机 busy 均值/峰值 | Guest steal 均值/峰值 | Guest 每 VM busy 均值 |",
-                    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-                ]
-            )
-            for batch in self.comparison["batches"]:
-                bc = batch[base_mode].get("cpu") or {}
-                ec = batch[exp_mode].get("cpu") or {}
-                lines.append(
-                    f"| {batch['ratio']}/{batch['repeat']} | {batch['concurrency']} | "
-                    f"{sec(batch[base_mode].get('elapsed_sec'))}→{sec(batch[exp_mode].get('elapsed_sec'))} | "
-                    f"{(batch[base_mode].get('throughput_tasks_per_sec') or 0):.3f}→{(batch[exp_mode].get('throughput_tasks_per_sec') or 0):.3f} | "
-                    f"{pct(bc.get('host_cpu_busy_pct_mean'))}/{pct(bc.get('host_cpu_busy_pct_peak'))} → "
-                    f"{pct(ec.get('host_cpu_busy_pct_mean'))}/{pct(ec.get('host_cpu_busy_pct_peak'))} | "
-                    f"{pct(bc.get('qemu_cpu_pct_mean'))}/{pct(bc.get('qemu_cpu_pct_peak'))} → "
-                    f"{pct(ec.get('qemu_cpu_pct_mean'))}/{pct(ec.get('qemu_cpu_pct_peak'))} | "
-                    f"{pct(bc.get('ublk_cpu_pct_mean'))}/{pct(bc.get('ublk_cpu_pct_peak'))} → "
-                    f"{pct(ec.get('ublk_cpu_pct_mean'))}/{pct(ec.get('ublk_cpu_pct_peak'))} | "
-                    f"{pct(bc.get('guest_cpu_busy_pct_mean'))}/{pct(bc.get('guest_cpu_busy_pct_peak'))} → "
-                    f"{pct(ec.get('guest_cpu_busy_pct_mean'))}/{pct(ec.get('guest_cpu_busy_pct_peak'))} | "
-                    f"{pct(bc.get('guest_cpu_steal_pct_mean'))}/{pct(bc.get('guest_cpu_steal_pct_peak'))} → "
-                    f"{pct(ec.get('guest_cpu_steal_pct_mean'))}/{pct(ec.get('guest_cpu_steal_pct_peak'))} | "
-                    f"{pct(bc.get('guest_cpu_per_vm_busy_pct_mean'))} → {pct(ec.get('guest_cpu_per_vm_busy_pct_mean'))} |"
-                )
-        lines.extend(
-            [
-                "",
-                "各组绝对值、每 VM RAM/总 PSS、RAM private/shared、QEMU RSS、guest mem_used/mem_cache 首末峰值与增长量及 host MemTotal-MemFree 差值见 comparison.json。",
-                "各组完整的 lower/upper/backing、memory.raw fincore 见各自 pagecache CSV；块设备 page cache 以 QEMU 对应 VMA 的 smaps 为准。",
-                "TCG 可做内存结构对照；耗时与性能结论必须在 KVM 上复测。",
-            ]
-        )
+        report = self.benefit_report()
         charts = self.write_comparison_charts()
-        if charts:
-            titles = {
-                "savings.svg": f"实验组收益随并发变化（相对 {base_mode}）",
-                "host-qemu-memory.svg": "宿主机 / QEMU 物理内存随并发变化",
-                "per-vm-memory.svg": "每 VM 扩展性与私有内存随并发变化",
-                "guest-memory.svg": "Guest 内部内存与 Pagecache 随并发变化",
-                "cpu.svg": "Host / Guest CPU 随并发变化",
-            }
-            lines.extend(
-                [
-                    "",
-                    "## 折线对比图",
-                    "",
-                    f"- 自包含 HTML 报告：[comparison.html]({self.comparison_html.name})",
-                    "",
-                ]
-            )
-            for name in charts:
-                title = titles.get(name, f"批次时序对比（{name}）")
-                lines.extend([f"### {title}", "", f"![{title}](charts/{name})", ""])
-        self.comparison_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        if charts:
-            self.write_comparison_html(charts)
+        lines = [f"# {report['title']}", ""]
+        lines.extend(f"- {item}" for item in report["meta"])
+        for section in report["sections"]:
+            lines.extend(["", f"## {section['title']}", ""])
+            lines.extend(f"- {note}" for note in section["notes"])
+            for table in section["tables"]:
+                lines.extend(["", f"**{table['caption']}**", ""])
+                lines.append("| " + " | ".join(table["headers"]) + " |")
+                lines.append("| " + " | ".join(["---"] + ["---:"] * (len(table["headers"]) - 1)) + " |")
+                for row in table["rows"]:
+                    lines.append("| " + " | ".join(row) + " |")
+            chart_name, chart_title = section["chart"]
+            if chart_name in charts:
+                lines.extend(["", f"![{chart_title}](charts/{chart_name})"])
+            lines.append("")
+        lines.extend(["---", "", *[f"- {item}" for item in report["footer"]], ""])
+        self.comparison_md.write_text("\n".join(lines), encoding="utf-8")
+        self.write_comparison_html(charts)
 
     def write_comparison_charts(self) -> list[str]:
         if not self.python.is_file():
@@ -2152,167 +1918,76 @@ class ReportMixin:
 
     def write_comparison_html(self, charts: list[str]) -> None:
         self.stage = "ab-html"
-        comparison = self.comparison
-        modes = comparison["modes"]
-        base_mode = comparison["baseline_mode"]
-        exp_modes = comparison["experiment_modes"]
-        run_dirs = comparison["run_dirs"]
-        batches = comparison["batches"]
-        last = batches[-1]
+        report = self.benefit_report()
 
-        def card(exp_mode: str, title: str, field: str, unit: str, scale: float) -> str:
-            savings = last["savings"][exp_mode]
-            value = savings.get(field)
-            pct = savings.get(f"{field}_percent")
-            if value is None:
-                return ""
-            pct_text = f"{pct:.1f}%" if isinstance(pct, (int, float)) else "n/a"
-            css = "good" if value >= 0 else "bad"
-            verb = "节省" if value >= 0 else "多出"
+        def esc(text: str) -> str:
             return (
-                f'<div class="card"><div class="card-title">{exp_mode}：{title}'
-                f'（并发 {last["concurrency"]}）</div>'
-                f'<div class="card-value {css}">{abs(value) / scale:,.1f} {unit}</div>'
-                f'<div class="card-sub">{verb} {pct_text}（{base_mode} − {exp_mode}）</div></div>'
+                str(text)
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
             )
 
-        cards = "".join(
-            card(exp_mode, title, field, unit, scale)
-            for exp_mode in exp_modes
-            for title, field, unit, scale in (
-                ("QEMU 总 PSS", "qemu_pss_peak_kib", "MiB", 1024),
-                ("Guest RAM PSS", "qemu_ram_pss_peak_kib", "MiB", 1024),
-                ("Host Used", "host_mem_used_peak_kib", "MiB", 1024),
-                ("Guest mem_cache 峰值", "guest_mem_cache_peak_bytes", "MiB", 2**20),
-            )
-        )
-        titles = {
-            "savings.svg": f"1. 实验组收益随并发变化（相对 {base_mode}）",
-            "host-qemu-memory.svg": "2. 宿主机 / QEMU 物理内存随并发变化",
-            "per-vm-memory.svg": "3. 每 VM 扩展性与私有内存随并发变化",
-            "guest-memory.svg": "4. Guest 内部内存与 Pagecache 随并发变化",
-            "cpu.svg": "5. Host / Guest CPU 随并发变化",
-        }
-        chart_sections = []
-        for name in charts:
-            heading = titles.get(name, f"6. 批次时序对比（{name}）")
-            svg = (self.comparison_charts_dir / name).read_text(encoding="utf-8")
-            svg = svg[svg.find("<svg") :]
-            chart_sections.append(f"<section><h2>{heading}</h2>{svg}</section>")
+        def rich(text: str) -> str:
+            return re.sub(r"`([^`]+)`", r"<code>\1</code>", esc(text))
 
-        def mib(value: float | None) -> str:
-            return "n/a" if value is None else f"{value / 1024:,.1f}"
-
-        def bmib(value: float | None) -> str:
-            return "n/a" if value is None else f"{value / 2**20:,.1f}"
-
-        def pct_text(value: float | None) -> str:
-            return "n/a" if value is None else f"{value:.1f}%"
-
-        header_cells = ["ratio/repeat", "并发"]
-        for mode in modes:
-            header_cells.extend(
-                (
-                    f"{mode} QEMU PSS",
-                    f"{mode} RAM PSS",
-                    f"{mode} pmem host PSS",
-                    f"{mode} host used",
-                    f"{mode} mem_used",
-                    f"{mode} mem_cache",
-                    f"{mode} host CPU",
-                    f"{mode} guest CPU",
-                    f"{mode} guest steal",
+        meta_items = "".join(f"<li>{rich(item)}</li>" for item in report["meta"])
+        section_blocks = []
+        for section in report["sections"]:
+            notes = "".join(f"<li>{rich(note)}</li>" for note in section["notes"])
+            tables_html = []
+            for table in section["tables"]:
+                headers = "".join(f"<th>{esc(h)}</th>" for h in table["headers"])
+                body = "".join(
+                    "<tr>" + "".join(f"<td>{esc(c)}</td>" for c in row) + "</tr>"
+                    for row in table["rows"]
                 )
-            )
-        rows = []
-        for batch in batches:
-            cells = [f"{batch['ratio']}/{batch['repeat']}", str(batch["concurrency"])]
-            for mode in modes:
-                entry = batch[mode] or {}
-                memory = entry.get("memory") or {}
-                guest = entry.get("guest_metrics") or {}
-                cpu = entry.get("cpu") or {}
-                cells.extend(
-                    (
-                        mib(memory.get("qemu_pss_peak_kib")),
-                        mib(memory.get("qemu_ram_pss_peak_kib")),
-                        mib(memory.get("qemu_pmem_pss_peak_kib")),
-                        mib(memory.get("host_mem_used_peak_kib")),
-                        bmib(guest.get("mem_used_peak_bytes")),
-                        bmib(guest.get("mem_cache_peak_bytes")),
-                        pct_text(cpu.get("host_cpu_busy_pct_mean")),
-                        pct_text(cpu.get("guest_cpu_busy_pct_mean")),
-                        pct_text(cpu.get("guest_cpu_steal_pct_mean")),
-                    )
+                tables_html.append(
+                    f"<h3>{esc(table['caption'])}</h3>"
+                    f"<table><thead><tr>{headers}</tr></thead><tbody>{body}</tbody></table>"
                 )
-            rows.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
-        config = {
-            key: comparison.get(key)
-            for key in ("base_count", "ratios", "repeats", "total_multiplier")
-        }
-        accel = json.loads(
-            (self.run_dir / base_mode / "summary.json").read_text(encoding="utf-8")
-        ).get("host", {}).get("accel", "unknown")
-        def mode_link(mode: str) -> str:
-            label = (
-                f"{mode} 基线：<code>{run_dirs[mode]}</code>"
-                if mode == base_mode
-                else f"{mode} 实验组：<code>{run_dirs[mode]}</code>"
+            chart_name, chart_title = section["chart"]
+            svg_html = ""
+            if chart_name in charts and (self.comparison_charts_dir / chart_name).is_file():
+                svg = (self.comparison_charts_dir / chart_name).read_text(encoding="utf-8")
+                svg = svg[svg.find("<svg") :]
+                svg_html = f'<div class="chart">{svg}</div>'
+            section_blocks.append(
+                f"<section><h2>{esc(section['title'])}</h2>"
+                f'<ul class="note">{notes}</ul>'
+                + "".join(tables_html)
+                + svg_html
+                + "</section>"
             )
-            html_path = Path(run_dirs[mode]) / "benchmark" / "index.html"
-            if html_path.is_file():
-                return label + f'（<a href="{mode}/benchmark/index.html">{mode} 单组报告</a>）'
-            return label
-
-        mode_links = "；<br>".join(mode_link(mode) for mode in modes)
+        footer = "".join(f"<li>{esc(item)}</li>" for item in report["footer"])
         html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{' vs '.join(modes)} 多沙箱内存 A/B</title>
+<title>{esc(report['title'])}</title>
 <style>
 body {{ font-family: -apple-system, "Noto Sans CJK SC", "Segoe UI", sans-serif; margin: 0; background: #f6f8fa; color: #1f2328; }}
 main {{ max-width: 1280px; margin: 0 auto; padding: 24px; }}
-h1 {{ margin-bottom: 4px; }} h2 {{ margin-top: 32px; font-size: 18px; }}
-.meta, .note {{ color: #57606a; font-size: 13px; line-height: 1.6; }}
-.cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin: 20px 0; }}
-.card {{ background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; }}
-.card-title {{ font-size: 13px; color: #57606a; }}
-.card-value {{ font-size: 26px; font-weight: 700; margin: 6px 0; }}
-.card-sub {{ font-size: 12px; color: #57606a; }}
-.good {{ color: #1a7f37; }} .bad {{ color: #cf222e; }}
-section {{ background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 16px; margin-bottom: 20px; }}
-section svg {{ width: 100%; height: auto; }}
-table {{ width: 100%; border-collapse: collapse; background: #fff; font-size: 13px; }}
-th, td {{ border: 1px solid #d0d7de; padding: 6px 8px; text-align: right; }}
-th {{ background: #f0f3f6; }} td:nth-child(-n+2), th:nth-child(-n+2) {{ text-align: center; }}
-a {{ color: #0969da; }}
+h1 {{ margin-bottom: 8px; font-size: 24px; }} h2 {{ margin-top: 0; font-size: 19px; }} h3 {{ font-size: 14px; color: #333; margin-bottom: 8px; }}
+.meta {{ background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 12px 20px; font-size: 13px; line-height: 1.6; }}
+.note {{ color: #57606a; font-size: 13px; line-height: 1.6; }}
+section {{ background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 20px; margin-top: 20px; }}
+table {{ width: 100%; border-collapse: collapse; margin-bottom: 18px; font-size: 13px; }}
+th, td {{ border: 1px solid #d0d7de; padding: 6px 10px; text-align: right; font-variant-numeric: tabular-nums; }}
+th {{ background: #f0f3f6; }}
+th:first-child, td:first-child {{ text-align: center; font-weight: 600; }}
+td:last-child, th:last-child {{ background: #f6fbf7; }}
+.chart {{ margin-top: 8px; }}
+.chart svg {{ width: 100%; height: auto; }}
+code {{ background: #f0f3f6; padding: 1px 4px; border-radius: 3px; font-size: 12px; }}
 </style>
 </head>
 <body><main>
-<h1>{' vs '.join(modes)} 多沙箱内存 A/B</h1>
-<div class="meta">
-生成时间：{now_iso()}；加速方式：{accel}；并发参数：{config}；repeat 批次取均值。<br>
-{mode_links}。<br>
-</div>
-<div class="cards">{cards}</div>
-<div class="note">
-口径：各点为批次采样窗口内峰值的均值；节省 = 基线 {base_mode} − 实验组，按实验组分别计算；
-guest mem_used = MemTotal − MemAvailable（已排除绝大部分可回收文件页缓存，不能再减 mem_cache）；
-guest mem_cache = Cached + SReclaimable（ublk 把文件缓存放在 guest RAM，pmem/daxfs 主要放在宿主机 pmem 映射中），跨模式物理总量以 QEMU 总 PSS 为准。
-TCG 仅用于功能与内存结构验证，性能结论请在 KVM 复测。
-</div>
-{''.join(chart_sections)}
-<section>
-<h2>7. 峰值数据汇总（内存 MiB，CPU %）</h2>
-<table>
-<thead><tr>
-{''.join(f'<th>{cell}</th>' for cell in header_cells)}
-</tr></thead>
-<tbody>{''.join(rows)}</tbody>
-</table>
-</section>
+<h1>{esc(report['title'])}</h1>
+<ul class="meta">{meta_items}</ul>
+{''.join(section_blocks)}
+<section><h2>附注</h2><ul class="note">{footer}</ul></section>
 </main></body></html>
 """
         self.comparison_html.write_text(html, encoding="utf-8")

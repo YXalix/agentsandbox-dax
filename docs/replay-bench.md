@@ -108,6 +108,12 @@ sudo -E python3 dev/osworld-smoke.py --stage ab "$S" \
   且 profile `trajectory_error` 为 None（OSWorld 另查 prepare 标记）。
 - `guest_metrics` 来自 envd 周期样本；`elapsed_sec` 为批次墙钟耗时；`throughput_tasks_per_sec`
   为完成任务数 / `elapsed_sec`。
+- `trajectory_elapsed_sec_mean` 为批次内各任务 `replay-result.json` `elapsed_sec` 均值
+  （单任务端到端墙钟，含沙箱创建与删除清理）；`first_command_to_last_command_sec_mean` 为
+  `first_command_to_last_command_sec` 均值（纯命令回放窗口，不含建/删沙箱）。两者都写入
+  `benchmark` 顶层（跨任务汇总）和 `benchmark.batches[*]`，并进入 `summary.md` 表格、
+  `comparison.json/md/html` 与 `charts/trajectory-time.svg`；时间项也按
+  `savings = 基线 − 实验组` 计算（正数 = 实验组更快）。
 
 ### `--bench-kind developer`（suite `developer bench`，固定时长稳态窗口）
 - 首轮沙箱先 fast-forward 到随机中轨迹步（前缀命令真实执行、跳过思考延迟），所有首轮沙箱就位后
@@ -124,6 +130,8 @@ sudo -E python3 dev/osworld-smoke.py --stage ab "$S" \
   采样齐全且窗口内有 agent vsock 样本。
 - 指标口径（写入 `benchmark.batches[*]`）：
   - `elapsed_sec` 取固定测量窗口 `requested_duration_sec`（同组各模式相等，savings 接近 0）；
+  - `trajectory_elapsed_sec_mean` 取 `trajectory-latency.csv` 各轨迹 `avg_sec` 按 `run_count`
+    加权的均值（只统计完成运行，不含录制思考延迟的墙钟），`first_command_to_last_command_sec_mean` 为 `null`；
   - `guest_metrics` 由窗口内 agent vsock `/proc` 样本聚合（`mem_used_first/peak/growth_bytes`、
     `mem_cache_*` 等），`envd` 专属字段（`cpu_used_pct_*`）为 `null`；
   - `mode_entry` 额外带 `completed_tasks` / `interrupted_tasks` / `sample_commands` /
@@ -165,9 +173,13 @@ sudo -E python3 dev/osworld-smoke.py --stage ab "$S" \
 - **吞吐指标方向相反**：`throughput_tasks_per_sec`、`throughput_commands_per_sec` 越高越好，
   沿用统一减法 `基线 − 实验组`，因此**负值才表示实验组吞吐更高**。比较吞吐请直接看各模式绝对值
   或带 `+/-` 读 savings 符号，不要套用「正数=省资源」的直觉。
-- 图表：`savings.svg`、`host-qemu-memory.svg`、`per-vm-memory.svg`、`guest-memory.svg`、`cpu.svg`
-  以及各并发档位的 `timeseries-conc<N>.svg`；`comparison.html` 自包含内嵌 SVG。在 developer 模式下
-  单组 suite `index.html` 不生成，HTML 顶部自动只放有 `index.html` 的单组链接。
+- 精简对比报告（`comparison.md` / `comparison.html`）：聚焦 **daxfs 相对其它模式（ublk/pmem）的收益**，
+  只展开三节——1. 内存节省（QEMU 总 PSS 峰值为主指标，Host Used 参考）、2. 执行效率（平均轨迹完成
+  时间 + 吞吐）、3. CPU 占用（Host CPU busy、QEMU CPU、ublk daemon CPU 均值）；表格按并发聚合
+  （同并发多批次取均值），每节配一张对应折线图：`memory-savings.svg`、`execution-efficiency.svg`、
+  `cpu-usage.svg`，`comparison.html` 自包含内嵌 SVG。`comparison.json`（schema 2.0，仍以 `modes[0]`
+  为基线算 savings）与各模式 `summary.json` 保留全部字段供细查。developer 模式下若存在单组
+  suite `index.html` 链接仍在各模式 `summary.md` 中给出。
 
 ## 参数与环境变量优先级
 
@@ -210,8 +222,8 @@ SWE-bench 为 `SWB_<SUFFIX>`）> profile 默认值。
   --warmup 10s`。自动识别旧非 `backing-pmem` 的 `swb-*` daxfs 模板并重建为 `backing_pmem=true`
   （`meta.build.argv` 含 `--backing-pmem --overlay-pool <manifest 值>`）；两模式构建与 4 组 trial
   （含 2 条不同 OCI 镜像子集池的 fast-forward prewarm）全通，`ratio-summary.csv` 全部 `status=ok`，
-  `ab rc=0`。窗口内 vsock agent 每批采到 290–708 个 guest 样本并驱动 `guest-memory.svg` 与 guest
-  savings，`comparison.json`（schema 2.0）、`comparison.html`、全部 SVG 生成成功。
+  `ab rc=0`。窗口内 vsock agent 每批采到 290–708 个 guest 样本并用于 guest CPU/内存聚合，`comparison.json`
+  （schema 2.0）、`comparison.html`、三张收益折线图 SVG 生成成功。
 - **复用与离线 report**：同一目录无需重传 `--only` 跑 `--stage report` RC=0 并重出 `comparison`；
   `template_status` 对 `ublk` 和 `daxfs` 两组模板均返回可复用。
 - **SWE-bench `--bench-kind bench`**：同一 2 轨迹子集在 daxfs `--backing-pmem` 模板上 `--skip-delays`
