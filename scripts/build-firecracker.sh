@@ -341,8 +341,11 @@ fi
 host_cc="$(command -v cc || command -v gcc)"
 seccomp_probe="$ROOT/build/.seccomp-probe"
 cat > "$seccomp_probe.c" <<'EOF'
-extern int seccomp_export_bpf_mem(void);
-int main(void) { return seccomp_export_bpf_mem(0) == 0; }
+int seccomp_export_bpf_mem(const void *ctx, void *buf, unsigned long *len);
+int main(void) {
+    void *volatile sym = (void *)&seccomp_export_bpf_mem;
+    return sym == 0;
+}
 EOF
 if ! "$host_cc" "$seccomp_probe.c" -o "$seccomp_probe.bin" -L/usr/local/lib -lseccomp >/dev/null 2>&1 ||
     ! "$seccomp_probe.bin" >/dev/null 2>&1; then
