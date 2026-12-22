@@ -17,6 +17,7 @@
 #include <linux/splice.h>
 #include <linux/prefetch.h>
 #include <linux/string.h>
+#include <linux/cacheflush.h>
 #include "daxfs.h"
 
 /*
@@ -876,6 +877,34 @@ static unsigned long daxfs_data_to_pfn(struct daxfs_info *info, void *data)
 	return phys ? (phys >> PAGE_SHIFT) : 0;
 }
 
+static bool daxfs_pfn_in_overlay(struct daxfs_info *info, unsigned long pfn)
+{
+	struct daxfs_overlay *ovl = info->overlay;
+
+	return ovl && pfn >= ovl->pool_pfn_start && pfn < ovl->pool_pfn_end;
+}
+
+/*
+ * Base pages are immutable and the kernel never dirties their D-cache lines,
+ * so pre-mapping executable private pages only needs D-cache cleaning for
+ * overlay pages written through the linear map.  Cleaning base pages on every
+ * sweep would also issue DC CVAU against read-only pmem memslots, which ARM64
+ * KVM otherwise exits on without an instruction syndrome.
+ */
+static void daxfs_sync_private_page(struct daxfs_info *info, struct page *page,
+				    struct vm_area_struct *vma)
+{
+#ifdef PG_dcache_clean
+	if (!daxfs_pfn_in_overlay(info, page_to_pfn(page)))
+		set_bit(PG_dcache_clean, &page_folio(page)->flags.f);
+	else
+		flush_dcache_folio(page_folio(page));
+#else
+	flush_dcache_folio(page_folio(page));
+#endif
+	flush_icache_pages(vma, page, 1);
+}
+
 /*
  * Map a copy of data the page cache must not hold. Nothing could migrate
  * the copy, so it must not be movable: hot-remove of ZONE_MOVABLE expects
@@ -1268,8 +1297,7 @@ nocache:
 					folio_put(folio);
 					continue;
 				}
-				flush_dcache_folio(folio);
-				flush_icache_pages(vma, page, 1);
+				daxfs_sync_private_page(info, page, vma);
 				entry = pte_sw_mkyoung(mk_pte(page, prot));
 				folio_get(folio);
 				inc_mm_counter(vma->vm_mm, mm_counter_file(folio));
@@ -1445,6 +1473,7 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 			page = pfn_to_page(result.pfn);
 			if (vmemmap_materialize_page(page, 0))
 				return VM_FAULT_OOM;
+			daxfs_sync_private_page(info, page, vma);
 			folio_get(page_folio(page));
 			ret = vmf_insert_page_mkwrite(vmf, page, false);
 			folio_put(page_folio(page));
@@ -1584,8 +1613,7 @@ static vm_fault_t daxfs_dax_map_pages(struct vm_fault *vmf,
 				folio_put(folio);
 				continue;
 			}
-			flush_dcache_folio(folio);
-			flush_icache_pages(vma, page, 1);
+			daxfs_sync_private_page(info, page, vma);
 			entry = pte_sw_mkyoung(mk_pte(page, prot));
 			folio_get(folio);
 			inc_mm_counter(vma->vm_mm, mm_counter_file(folio));

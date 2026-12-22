@@ -66,6 +66,8 @@ struct daxfs_overlay {
 	struct daxfs_overlay_header *header; /* On-DAX header */
 	struct daxfs_overlay_bucket *buckets; /* On-DAX bucket array */
 	void *pool;                          /* On-DAX pool area */
+	unsigned long pool_pfn_start;        /* Page-aligned pool PFN bounds */
+	unsigned long pool_pfn_end;
 	u32 bucket_count;
 	u32 bucket_mask;                     /* bucket_count - 1 */
 	u8 bucket_bits;                      /* ilog2(bucket_count) */

@@ -30,7 +30,7 @@ from typing import Mapping, Optional, Sequence, Tuple
 from .agent import Agent, AgentError
 from .arch import ROOT, Arch, arch, default_accel, default_vmm, firecracker_binary
 
-LAB_DIR = os.path.join(ROOT, "build", "lab")
+LAB_DIR = os.environ.get("LAB_DIR", os.path.join(ROOT, "build", "lab"))
 MIB = 1 << 20
 GIB = 1 << 30
 """pmem devices plug into memory slots, so the machine needs room reserved."""

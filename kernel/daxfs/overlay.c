@@ -539,6 +539,14 @@ int daxfs_overlay_init(struct daxfs_info *info)
 		ovl_offset + le64_to_cpu(hdr->bucket_offset));
 	ovl->pool = daxfs_mem_ptr(info,
 		ovl_offset + le64_to_cpu(hdr->pool_offset));
+	{
+		phys_addr_t pool_phys = daxfs_ptr_to_phys(info, ovl->pool);
+		u64 pool_size = le64_to_cpu(hdr->pool_size);
+
+		ovl->pool_pfn_start = ALIGN(pool_phys, PAGE_SIZE) >> PAGE_SHIFT;
+		ovl->pool_pfn_end =
+			ALIGN_DOWN(pool_phys + pool_size, PAGE_SIZE) >> PAGE_SHIFT;
+	}
 
 	info->overlay = ovl;
 

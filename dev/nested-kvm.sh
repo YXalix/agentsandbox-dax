@@ -27,11 +27,19 @@ mknod -m 600 "$R/dev/console" c 5 1
 # modprobe prints each module after its dependencies; keep that order.
 mapfile -t MODULES < <(
     for m in virtio virtio_ring virtio_pci virtio_blk 9pnet 9pnet_virtio 9p ext4 \
-        loop ublk_drv; do
-        modprobe -d / -S "$RELEASE" --show-depends "$m"
-    done | sed -n 's|^insmod //\(lib.*\.ko\).*|/\1|p' | awk '!seen[$0]++'
+        loop ublk_drv vhost_vsock; do
+        modprobe -d / -S "$RELEASE" --show-depends "$m" 2>/dev/null || true
+    done | sed -n 's|^insmod //\([^ ]*\.ko\).*|/\1|p' | awk '!seen[$0]++'
 )
-cp --parents "${MODULES[@]}" "$R"
+for m in "${MODULES[@]}"; do
+    if [ -f "$m" ]; then
+        mkdir -p "$R$(dirname "$m")"
+        cp -fL "$m" "$R$m"
+    elif [ -f "$m.xz" ]; then
+        mkdir -p "$R$(dirname "$m")"
+        xz -dc "$m.xz" >"$R$m"
+    fi
+done
 
 # The inner guest boot smoke: a tiny aarch64 initramfs built up front (the
 # outer VM runs a foreign-arch kernel, so anything it executes must match it),
@@ -144,7 +152,7 @@ grep -E '^NESTED|smoke\.|qemu exit|TESTROOT INIT|FAILED|failed' "$W/console.log"
 echo "--- outer qemu stderr ---"; tail -5 "$W/qemu.log"
 # The outer VM exits 0 either way; what matters is the test's own status.
 if [ "$STATUS" -eq 0 ]; then
-    STATUS=$(sed -n 's/^NESTED: test exit=//p' "$W/console.log" | tail -n 1)
+    STATUS=$(sed -n 's/^NESTED: test exit=\([0-9][0-9]*\).*/\1/p' "$W/console.log" | tr -d '\r' | tail -n 1)
     STATUS=${STATUS:-1}
 fi
 exit "$STATUS"
