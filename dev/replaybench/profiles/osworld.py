@@ -135,8 +135,10 @@ class OsworldProfile(DatasetProfile):
         template = self.template_specs(ctx, mode)[0].name
         if ctx.only_stems or ctx.limit:
             names = {f"{stem}.replay.json" for stem in ctx.selected_stems}
-            selected = {key: value for key, value in image_map.items() if key in names}
-            return selected or {f"{stem}.replay.json": template for stem in ctx.selected_stems}
+            keys = [key for key in image_map if key in names]
+            if not keys:
+                keys = [f"{stem}.replay.json" for stem in ctx.selected_stems]
+            return {key: template for key in keys}
         return {name: template for name in image_map}
 
     def trajectory_error(self, ctx, document: dict) -> str | None:
