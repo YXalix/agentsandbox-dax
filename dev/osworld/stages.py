@@ -791,7 +791,6 @@ class StageMixin:
         return True, f"template '{template}' matches config and current kernel/QEMU"
 
     def ab_stage(self) -> None:
-        base_mode, exp_mode = self.ab_modes
         self.ab_config_path.write_text(
             json.dumps(
                 {
@@ -822,14 +821,13 @@ class StageMixin:
             self.ab_child(f"ab-{mode}-bench", "bench", mode)
         for mode in self.ab_modes:
             self.ab_child(f"ab-{mode}-report", "report", mode)
-        self.write_comparison(self.run_dir / base_mode, self.run_dir / exp_mode)
+        self.write_comparison()
 
     def report_stage(self) -> None:
         if self.is_ab_report_root():
-            base_mode, exp_mode = self.ab_modes
             for mode in self.ab_modes:
                 self.ab_child(f"ab-{mode}-report", "report", mode)
-            self.write_comparison(self.run_dir / base_mode, self.run_dir / exp_mode)
+            self.write_comparison()
             return
         found = False
         failed = []

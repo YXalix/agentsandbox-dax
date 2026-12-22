@@ -351,8 +351,9 @@ def main() -> int:
     parser.add_argument(
         "--ab-modes",
         help=(
-            "baseline,experiment mode pair for --stage ab "
-            "(default: OSWORLD_AB_MODES or ublk,pmem; e.g. pmem,daxfs)"
+            "baseline,experiment[,...] mode list for --stage ab; the first "
+            "mode is the baseline each other mode is compared against "
+            "(default: OSWORLD_AB_MODES or ublk,pmem; e.g. ublk,pmem,daxfs)"
         ),
     )
     parser.add_argument(

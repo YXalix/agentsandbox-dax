@@ -101,11 +101,12 @@ run-config.json 会校验跨阶段参数一致（轨迹与并发参数除外）�
   pagecache 通道时，即使轨迹顶层 succeeded=true 也判为失败（bench 同样检查）。
 * bench：运行多轨迹 runner bench，按 ratios 逐批改变并发，采集全部 guest、host、
   QEMU 与 pagecache 时序。需要 build 产物，可不经 mock/replay。
-* ab：自动构建基线与实验组模板，以相同参数依次执行两组 bench，输出两组 HTML 报告、
-  comparison.json/md、charts/*.svg 折线图与自包含 comparison.html。
+* ab：自动构建基线与各实验组模板，以相同参数依次执行各组 bench，输出各组 HTML 报告、
+  comparison.json/md、charts/*.svg 折线图与自包含 comparison.html（2..3 个模式，
+  首个模式为基线，其余实验组分别与基线对比）。
 * report：离线重建 command-timing.csv、envd-metrics.csv 和 index.html，并汇总
   replay/ 与 benchmark/ 中已有的 replay-result.json。不需要重复并发参数，自动沿用
-  run-config.json；对 ab 根目录执行 --stage report 会读取 ab-config.json，刷新两组
+  run-config.json；对 ab 根目录执行 --stage report 会读取 ab-config.json，刷新各组
   单模式报告并重新生成 comparison.md / comparison.html / charts/。
 
 多轨迹并发与 A/B 对比
@@ -119,11 +120,15 @@ run-config.json 会校验跨阶段参数一致（轨迹与并发参数除外）�
     dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R-pmem-daxfs" \
         --ab-modes pmem,daxfs --base-count 1 --ratios 1,2 --repeats 1
 
+    # 三个模式一次跑全：ublk（基线）、pmem、daxfs 各自与 ublk 对比
+    dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R-all" \
+        --ab-modes ublk,pmem,daxfs --base-count 1 --ratios 1,2 --repeats 1
+
     # 原地重跑已有 ab 目录的 bench 并重新出图（复用模板，不重建）
     dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R-pmem-daxfs" \
         --ab-modes pmem,daxfs --force
 
-    # 强制重新构建两组模板后再跑 bench（自动清理旧 bench 产物）
+    # 强制重新构建各组模板后再跑 bench（自动清理旧 bench 产物）
     dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R-pmem-daxfs" \
         --ab-modes pmem,daxfs --rebuild
 
@@ -133,16 +138,19 @@ run-config.json 会校验跨阶段参数一致（轨迹与并发参数除外）�
   的 mode/memory/smp/disk/accel/upper_pmem/backing_pmem 匹配，且 snapshot.vmstate
   不旧于当前 build/kernel/Image 与 build/bin/<guest 架构 QEMU>；全部满足则直接
   复用并跳过 build，否则自动构建该模式。
-* 因此推荐先对两个模式分别执行 --stage build 与 --stage replay 完成单轨迹冒烟，
-  再直接运行 --stage ab --ab-modes <m1>,<m2> -o "$R"：两组冒烟产物保留在
+* 因此推荐先对各模式分别执行 --stage build 与 --stage replay 完成单轨迹冒烟，
+  再直接运行 --stage ab --ab-modes <m1>,<m2>[,<m3>] -o "$R"：各组冒烟产物保留在
   R/<mode>/replay/，ab 只跑多轨迹 bench 与对比报告，不再重复拉镜像/格式化 rootfs。
 * --force 只清理旧 bench 产物与采样后重跑；--rebuild（或 OSWORLD_REBUILD=1）
   强制重建模板并自动连带 --force 清理旧 bench 产物。
 
---ab-modes 接受 pmem、ublk、daxfs 中任意两个不同模式，格式为 基线,实验组
-（默认 ublk,pmem；也支持 ublk,daxfs）。节省 = 基线 − 实验组，正数表示实验组占用
-更少，负数表示实验组开销更大。ab 根目录写入 ab-config.json 记录模式对与镜像参数，
-重复执行或离线 report 时会校验一致性；也兼容事先只含 R/<mode>/ 单模式冒烟产物的目录。
+--ab-modes 接受 pmem、ublk、daxfs 中任意 2..3 个互不相同的模式，格式为
+基线,实验组[,实验组2]（默认 ublk,pmem；三模式即 ublk,pmem,daxfs）。首个模式是
+基线，节省 = 基线 − 实验组、按实验组分别计算：正数表示该实验组占用更少，负数
+表示占用更多。comparison.json（schema 2.0）按模式名存各批绝对值、savings 按实验
+组嵌套；折线图基线恒为红色虚线，各实验组实线。ab 根目录写入 ab-config.json 记录
+模式列表与镜像参数，重复执行或离线 report 时会校验一致性；也兼容事先只含
+R/<mode>/ 单模式冒烟产物的目录（子目录须为 --ab-modes 的子集）。
 
 ratio=k 时启动 k 个执行进程、每进程最多 N=base-count 个 worker，RUNNING 上限和每批
 任务数（total-multiplier=1 时）都是 k*N；重复次数由 repeats 控制。默认 N=2、
@@ -162,8 +170,8 @@ ab 复用模板时同理，需强制重建模板用 --rebuild）。
 
 产物布局
 ========
-单模式产物位于 R/<mode>/（pmem、ublk 或 daxfs）；ab 根目录额外包含 ab-config.json、
-comparison.* 和 charts/：
+单模式产物位于 R/<mode>/（pmem、ublk 或 daxfs，ab 各模式的子目录并存）；ab 根目录
+额外包含 ab-config.json、comparison.* 和 charts/：
   run-config.json                   跨阶段一致的输入、模板参数与轨迹选择
   stages.jsonl                      每次阶段执行的状态、耗时和错误
   summary.json / summary.md         最近一次执行及已有回放/并发的汇总
@@ -181,8 +189,8 @@ comparison.* 和 charts/：
   benchmark-host-metrics.csv        多轨迹 host/QEMU 时序，不覆盖单轨迹文件
   benchmark-pagecache-metrics.csv   多轨迹 backing fincore 明细
   benchmark-image-map.json          全部指向当前模板的 bench 映射
-  ab-config.json                    ab 模式对与公共参数（仅 ab 根目录）
-  comparison.json / comparison.md   ab 同并发批次的内存差值与百分比（仅 ab 根目录）
+  ab-config.json                    ab 模式列表与公共参数（仅 ab 根目录）
+  comparison.json / comparison.md   ab 同并发批次的各模式绝对值与逐实验组差值百分比（仅 ab 根目录）
   comparison.html / charts/         ab 自包含对比报告与各指标随并发变化折线图（仅 ab 根目录）
 
 采样口径
@@ -239,7 +247,7 @@ comparison.* 和 charts/：
 可选覆盖（分阶段复用输出目录时必须保持一致）
 ============================================
 OSWORLD_MODE / --mode           pmem、ublk 或 daxfs，默认 pmem
-OSWORLD_AB_MODES / --ab-modes   ab 的 基线,实验组 模式对，默认 ublk,pmem
+OSWORLD_AB_MODES / --ab-modes   ab 的 基线,实验组[,实验组2] 模式列表，默认 ublk,pmem
 OSWORLD_REBUILD=1 / --rebuild   ab 强制重建模板（默认复用兼容且未过期的模板）
 OSWORLD_TEMPLATE               模板名，默认 osworld-smoke[-ublk|-daxfs]；
                                在 ab 中作为前缀自动追加 -<mode>

@@ -56,13 +56,20 @@ def parse_ratios(value: str) -> list[int]:
     return ratios
 
 
-def parse_ab_modes(value: str) -> tuple[str, str]:
+def parse_ab_modes(value: str) -> tuple[str, ...]:
+    """Parse a 基线,实验组[,...] list; the first mode is the baseline."""
     modes = tuple(item.strip() for item in value.split(",") if item.strip())
-    if len(modes) != 2 or any(mode not in MODES for mode in modes) or modes[0] == modes[1]:
+    if (
+        len(modes) < 2
+        or len(modes) > len(MODES)
+        or len(set(modes)) != len(modes)
+        or any(mode not in MODES for mode in modes)
+    ):
         raise ValueError(
-            f"ab-modes must be two distinct modes from {','.join(MODES)}, got {value!r}"
+            f"ab-modes must be 2-{len(MODES)} distinct modes from "
+            f"{','.join(MODES)}, got {value!r}"
         )
-    return modes[0], modes[1]
+    return modes
 
 
 def positive_int(value: str) -> int:

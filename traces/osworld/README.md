@@ -31,9 +31,9 @@ S=/path/to/agent-workload-benchmark-suite
 # 单轨迹全流程（镜像缺省按 guest 架构取 manifest.json；--mode 可换 ublk / daxfs）
 dev/osworld-smoke.py "$S" --mode daxfs
 
-# 多轨迹 ublk vs daxfs A/B
+# 多轨迹 A/B（2..3 个模式，首个为基线；这里三模式一次对比）
 dev/osworld-smoke.py --stage ab "$S" -o build/osworld-smoke/runs/osworld-ab \
-  --ab-modes ublk,daxfs --base-count 2 --ratios 1,2,4 --repeats 1
+  --ab-modes ublk,pmem,daxfs --base-count 2 --ratios 1,2,4 --repeats 1
 ```
 
 单轨迹 runbook 见 [../../docs/osworld-single-trace.md](../../docs/osworld-single-trace.md)，

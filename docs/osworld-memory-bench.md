@@ -14,7 +14,7 @@ N 沙箱内存对比协议。
 
 ## 维护中的入口：osworld-smoke ab
 
-ublk vs daxfs（或任意两种模式）的成对并发对比直接用维护中的 harness，
+ublk vs daxfs（或任意 2..3 种模式）的并发对比直接用维护中的 harness，
 模板构建、per-mode image map、guest/host/QEMU/PSS 采样、对比报告全部自动：
 
 ```bash
@@ -24,11 +24,18 @@ R=build/osworld-smoke/runs/osworld-ab-ublk-daxfs
 
 sudo -E env "PATH=$PATH" "HOME=$HOME" dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R" \
     --ab-modes ublk,daxfs --base-count 1 --ratios 1,2 --repeats 3
+
+# 三个模式一次对比：ublk（基线）、pmem、daxfs 各自与 ublk 比
+R=build/osworld-smoke/runs/osworld-ab-all
+sudo -E env "PATH=$PATH" "HOME=$HOME" dev/osworld-smoke.py --stage ab "$S" "$I" -o "$R" \
+    --ab-modes ublk,pmem,daxfs --base-count 1 --ratios 1,2 --repeats 3
 ```
 
-- `ab` 自动构建 `osworld-smoke-ublk` 与 `osworld-smoke-daxfs` 两个模板
-  （`--rebuild` 强制重建），以相同参数先后跑两组 bench 并出
-  comparison.json/md 与 charts。节省 = 基线 − 实验组，基线 = `--ab-modes` 第一个。
+- `ab` 自动构建 `--ab-modes` 各模式对应的模板（`osworld-smoke[-ublk|-daxfs]`，
+  `--rebuild` 强制重建），以相同参数先后跑各组 bench 并出
+  comparison.json/md 与 charts。节省 = 基线 − 实验组、按实验组分别计算
+  （comparison.json schema 2.0：批次按模式名存绝对值，savings 按实验组嵌套），
+  基线 = `--ab-modes` 第一个。
 - 每组 `--repeats` 次并交替执行（ab 内部已交替）；guest 内存与并发选取看宿主
   余量：OSWorld 桌面镜像 guest 内存较大，31 GiB 级宿主从 base-count 1、
   ratios 1,2 起步，逐步加到内存预算顶格，对比两种模式各自能承载的并发数

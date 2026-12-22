@@ -65,7 +65,8 @@ dev/osworld-smoke.py --stage report "$S" "$I" -o "$R" --mode "$MODE"  # 离线 C
 ```
 
 一键单轨迹也支持 `dev/osworld-smoke.py --stage all "$S" "$I" --mode ublk`。
-上述命令实际读写 `R/$MODE/`，同一个 `R` 可分别保留两组完整实验。传入已含
+上述命令实际读写 `R/$MODE/`，同一个 `R` 可分别保留各模式完整实验（2..3 个模式
+并存，`ab` 一次全部对比）。传入已含
 `run-config.json` 的旧单模式目录时继续原地读写；直接传 `R/ublk` 或 `R/pmem` 也可以。
 
 `mock`/`replay` 可单独执行，但依赖 `build` 的模板和 Python 环境；`report` 不需要
@@ -107,16 +108,19 @@ ublk 将 OCI 各层扁平化为**单个 `rootfs.ext4`**，每沙箱一个 COW ub
 `rootfs-cow.raw`）叠加其上，guest 直接 rw 挂载、无 overlayfs，`--disk` 容量预留进
 ext4；pmem 仍为 `rootfs.erofs + upper-pmem.ext4`。两组完整结果
 分别在 `R/ublk/`、`R/pmem/`。两组 RAM 都使用同一个共享 buffered loop 块设备上的
-`MAP_PRIVATE` 映射，避免把 RAM 后端差异混入 rootfs 收益。`R/comparison.md` 分列
-guest RAM PSS、pmem lower/upper/host PSS、QEMU other/总 PSS 与 host used 差值，
-`comparison.json` 另含各项绝对值、RSS、每 VM PSS、guest used/cache 首末峰值与
-增长量。`R/comparison.html`（自包含）与 `R/charts/*.svg` 用 venv 中的 matplotlib
-生成各指标随并发变化的 ublk/pmem 折线对比图：收益 MiB 与百分比、宿主机/QEMU
-PSS、每 VM PSS、guest mem_used/mem_cache 以及各并发批次的 PSS 时序叠加。
+`MAP_PRIVATE` 映射，避免把 RAM 后端差异混入 rootfs 收益。`R/comparison.md` 除各
+模式峰值绝对值表外，按实验组分列 guest RAM PSS、pmem lower/upper/host PSS、
+QEMU other/总 PSS 与 host used 差值，`comparison.json` 另含各项绝对值、RSS、
+每 VM PSS、guest used/cache 首末峰值与增长量。`R/comparison.html`（自包含）与
+`R/charts/*.svg` 用 venv 中的 matplotlib 生成各指标随并发变化的多模式折线对比图
+（基线红色虚线，实验组实线）：收益 MiB 与百分比、宿主机/QEMU PSS、每 VM PSS、
+guest mem_used/mem_cache 以及各并发批次的 PSS 时序叠加。
 对 ab 根目录执行 `dev/osworld-smoke.py --stage report "$S" "$I" -o "$R"` 会重新
-生成两组单模式报告并刷新上述对比图。节省定义为
-**ublk − pmem**，正数表示 pmem 占用更少。默认模板名为 `osworld-smoke-ublk` 和
-`osworld-smoke`；显式 `OSWORLD_TEMPLATE` 在 ab 中作为前缀并自动追加模式后缀。
+生成各组单模式报告并刷新上述对比图。默认对比（`--ab-modes ublk,pmem`）的节省定义为
+**ublk − pmem**，正数表示 pmem 占用更少；`--ab-modes` 也接受三个模式
+（如 `ublk,pmem,daxfs`，首个为基线，节省按实验组分别计算）。默认模板名为
+`osworld-smoke-ublk` 和 `osworld-smoke`；显式 `OSWORLD_TEMPLATE` 在 ab 中作为
+前缀并自动追加模式后缀。
 
 也可单独运行基线，在其他阶段后加 `--mode ublk`（或设 `OSWORLD_MODE=ublk`）：
 
@@ -138,7 +142,8 @@ pmem lower/upper RSS/PSS、QEMU other PSS、每 VM RAM/总 PSS、host used 与�
 fincore 峰值；每批和全局均有 guest 汇总。跨 QEMU 合计 RAM PSS 表示 guest RAM 在
 host 上的实际物理页分摊，pmem host PSS 表示 lower+upper 的 host 侧分摊；guest
 envd used 则是 guest 内部逻辑用量。RSS 重复计算共享页，不能单独判收益。`ab` 按
-ratio/repeat 对齐两组批次，输出 ublk − pmem 的峰值差与百分比；各项是独立峰值，
+ratio/repeat 对齐各组批次，按实验组分别输出「基线 − 实验组」的峰值差与百分比
+（默认 ublk − pmem）；各项是独立峰值，
 可能来自不同采样时刻，不能直接相加。正式容量结论应增加 repeats 并交替执行顺序。
 
 单模式结果默认写到 `build/osworld-smoke/runs/<时间戳>-<pid>/<mode>/`（可用
@@ -161,9 +166,9 @@ benchmark/                     # 多轨迹 ratio/repeat、任务、CSV 与 HTML
 benchmark-host-metrics.csv      # 多轨迹 host/QEMU 时序
 benchmark-pagecache-metrics.csv # 多轨迹 backing fincore 明细
 benchmark-image-map.json        # 全部指向当前模板的映射
-ublk/ 与 pmem/                  # ab 两组独立完整结果（仅 ab）
-comparison.json / comparison.md # ab 同并发内存差值与百分比（仅 ab）
-comparison.html / charts/       # ab 各指标随并发的 ublk/pmem 折线对比图（仅 ab）
+ublk/ 与 pmem/                  # ab 各组独立完整结果（仅 ab，2..3 个模式目录并存）
+comparison.json / comparison.md # ab 同并发各模式绝对值与逐实验组差值百分比（仅 ab）
+comparison.html / charts/       # ab 各指标随并发的多模式折线对比图（仅 ab）
 ```
 
 `pagecache-metrics.csv` 的 `kind` 区分 `pmem_lower`（共享 `rootfs.erofs`）、
