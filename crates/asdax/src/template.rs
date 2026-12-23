@@ -109,10 +109,10 @@ pub struct TemplateMeta {
     /// mounts with `dax=always`, instead of a virtio-blk disk (pmem only).
     #[serde(default)]
     pub upper_pmem: bool,
-    /// Attach a virtio-balloon device with free page reporting enabled
-    /// (`free-page-reporting=on`, QEMU only).  Guest free pages reported via
-    /// FPR are discarded locally with MADV_DONTNEED; balloon inflation itself
-    /// is never driven by asdax.
+    /// Attach a virtio-balloon device offering free page reporting (QEMU
+    /// `free-page-reporting=on`, Firecracker `free_page_reporting: true`).
+    /// Guest FPR behavior is driven by kernel cmdline (`fpr_order`); balloon
+    /// inflation itself is never driven by asdax.
     #[serde(default)]
     pub balloon: bool,
     /// Minimum free page reporting order passed to the guest kernel as
@@ -198,6 +198,15 @@ const fn default_fpr_order() -> u32 {
     6
 }
 
+impl TemplateMeta {
+    /// Guest FPR policy shared by QEMU `-append` and Firecracker `boot_args`;
+    /// the VMM balloon device only needs to offer the FPR feature bit.
+    pub fn fpr_kernel_arg(&self) -> Option<String> {
+        self.balloon
+            .then(|| format!("page_reporting.page_reporting_order={}", self.fpr_order))
+    }
+}
+
 pub fn load(cfg: &Config, name: &str) -> Result<TemplateMeta> {
     let dir = cfg.template(name);
     let text = std::fs::read_to_string(dir.join(META)).with_context(|| {
@@ -279,8 +288,9 @@ pub struct BuildArgs {
     #[arg(long)]
     pub backing_pmem: bool,
 
-    /// Attach a virtio-balloon PCI device with free-page-reporting=on so the
-    /// guest's free page reporting reclaims unused guest RAM on the host (QEMU only)
+    /// Attach a virtio-balloon device with free page reporting capability so
+    /// the guest kernel cmdline (`page_reporting.page_reporting_order`) can
+    /// drive free page reporting on both QEMU and Firecracker
     #[arg(long)]
     pub balloon: bool,
 
@@ -343,10 +353,6 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     anyhow::ensure!(
         !args.backing_pmem || args.mode == Mode::Daxfs,
         "--backing-pmem requires --mode daxfs"
-    );
-    anyhow::ensure!(
-        !args.balloon || args.vmm == Vmm::Qemu,
-        "--balloon is only supported with QEMU"
     );
     anyhow::ensure!(
         args.fpr_order <= 10,

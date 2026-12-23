@@ -47,11 +47,9 @@ fn qemu_args(
         meta.arch.console()
     );
     extend_root_args(&mut args, &mut append, meta, root);
-    if meta.balloon {
-        append.push_str(&format!(
-            " page_reporting.page_reporting_order={}",
-            meta.fpr_order
-        ));
+    if let Some(fpr_arg) = meta.fpr_kernel_arg() {
+        append.push(' ');
+        append.push_str(&fpr_arg);
     }
     extend_common_args(
         &mut args,

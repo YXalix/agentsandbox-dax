@@ -75,10 +75,6 @@ impl FirecrackerVm {
             incoming,
         } = options;
         anyhow::ensure!(
-            !meta.balloon,
-            "virtio-balloon is only supported on QEMU templates"
-        );
-        anyhow::ensure!(
             cfg.firecracker.is_file(),
             "firecracker not found at {} (run make firecracker)",
             cfg.firecracker.display()
@@ -175,6 +171,9 @@ impl FirecrackerVm {
                 )
                 .await?;
             vm.api.put("/entropy", json!({})).await?;
+            if meta.balloon {
+                vm.api.put("/balloon", balloon_device()).await?;
+            }
             vm.api
                 .put("/actions", json!({ "action_type": "InstanceStart" }))
                 .await?;
@@ -377,10 +376,29 @@ fn boot_source(
     {
         append.push_str(" aenv_daxfs_backing=pmem");
     }
+    if let Some(fpr_arg) = meta.fpr_kernel_arg() {
+        append.push(' ');
+        append.push_str(&fpr_arg);
+    }
     json!({
         "kernel_image_path": cfg.kernel,
         "initrd_path": cfg.initrd,
         "boot_args": append,
+    })
+}
+
+/// Balloon with FPR capability and zero target size: the guest enables
+/// reporting from its kernel cmdline `page_reporting.page_reporting_order`.
+/// Firecracker natively discards reported pages in the snapshot `MAP_PRIVATE`
+/// RAM mapping via `remap_anonymous_range` (no host writeback).  Snapshot
+/// restore brings the device back from `balloon_device` in the vmstate.
+fn balloon_device() -> Value {
+    json!({
+        "amount_mib": 0,
+        "deflate_on_oom": false,
+        "stats_polling_interval_s": 0,
+        "free_page_hinting": false,
+        "free_page_reporting": true,
     })
 }
 
@@ -758,6 +776,22 @@ mod tests {
                 .unwrap()
                 .ends_with("aenv_root=pmem aenv_upper=pmem")
         );
+
+        let balloon_meta = TemplateMeta {
+            balloon: true,
+            fpr_order: 6,
+            ..meta()
+        };
+        let body = boot_source(&cfg, &balloon_meta, &root, &link(), Ipv4Addr::new(1, 1, 1, 1));
+        assert!(
+            body["boot_args"]
+                .as_str()
+                .unwrap()
+                .ends_with("aenv_root=pmem page_reporting.page_reporting_order=6")
+        );
+        let dev = balloon_device();
+        assert_eq!(dev["amount_mib"], 0);
+        assert_eq!(dev["free_page_reporting"], true);
     }
 
     #[test]

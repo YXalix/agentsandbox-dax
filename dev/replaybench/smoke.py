@@ -480,7 +480,7 @@ def build_parser(default_dataset: str = "osworld") -> argparse.ArgumentParser:
     parser.add_argument(
         "--balloon",
         action="store_true",
-        help="attach virtio-balloon with free-page-reporting=on (QEMU only; default balloon templates get a -balloon suffix)",
+        help="attach virtio-balloon with free page reporting and set page_reporting.page_reporting_order on kernel cmdline (QEMU and Firecracker; default balloon templates get a -balloon suffix)",
     )
     parser.add_argument(
         "--fpr-order",

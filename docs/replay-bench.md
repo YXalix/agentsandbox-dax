@@ -31,7 +31,7 @@ runner 代码与报告生成模块，模板、轨迹、image map、采样与 A/B
 | 默认模式 / ab 默认模式 | `pmem` / `ublk,pmem` | `daxfs` / `ublk,daxfs` |
 | daxfs 构建参数 | `--lower erofs --backing-pmem`（overlay pool 用 asdax 默认） | `--lower erofs --backing-pmem --overlay-pool <manifest 值>` |
 | ublk / pmem 构建参数 | ublk `--lower ext4`；pmem `--lower erofs --upper-pmem` | 同左（可用 `--customize` 覆盖默认 customize） |
-| virtio-balloon / FPR（QEMU） | 默认关闭；加 `--balloon` 开启，`--fpr-order` 默认 6 | 同左 |
+| virtio-balloon / FPR（QEMU / Firecracker） | 默认关闭；加 `--balloon` 开启，`--fpr-order` 默认 6 | 同左 |
 | 默认 customize | `dev/osworld-customize-rootfs.sh`（去 swap、放宽桌面/prepare 超时） | 无（`--customize` 或 `SWB_CUSTOMIZE` 指定） |
 | 默认 guest 资源 | 4G / smp 2 / disk 8G | memory 取 manifest（默认 4G）/ smp 2 / disk 20G |
 | 默认 bench 子命令 | `--bench-kind bench` | `--bench-kind developer` |
@@ -46,14 +46,19 @@ overlay 池。`--overlay-pool` 决定 overlay 池大小（`mkdaxfs -O`），即�
 ENOSPC。`dev/replay.py`（跨模式逐步对拍 rc/stdout/stderr）和 `dev/swb-templates.py` 构建 `daxfs`
 模板时同样带 `--backing-pmem`。
 
-`--balloon`（环境变量 `BALLOON=1`）仅在 QEMU 下有效（`asdax template build --balloon` 显式拒绝 Firecracker）：
-QEMU 启动参数增加固定 PCI 槽位的 `virtio-balloon-pci,id=balloon0,free-page-reporting=on`
-（x86 `addr=0x7`、arm64 `addr=0x6`，紧跟 agent vsock 槽位之后），内核 cmdline 追加
-`page_reporting.page_reporting_order=<fpr_order>`（默认 6，即按 2^6=64 页=256 KiB 块起报，覆盖驱动默认的 5；
-`--fpr-order` / `FPR_ORDER` 可配，范围 0–10）。只启用 free page reporting 让 guest 主动上报空闲页，
-asdax 不做 balloon inflation，因此 guest `MemTotal` 不变。依赖 QEMU 补丁 `0003` 才能在沙箱的
-`share=off,readonly=on` 内存后端上真正释放 COW 页。默认模板名自动加 `-balloon` 后缀（如
-`osworld-smoke-balloon`、`osworld-smoke-daxfs-balloon`），不覆盖无 balloon 模板；`--template` 显式给全名时按原名使用。
+`--balloon`（环境变量 `BALLOON=1`）在 QEMU 和 Firecracker 下均可用，guest 侧 FPR 策略统一从内核
+cmdline 出发：两个 VMM 都在内核 cmdline 追加 `page_reporting.page_reporting_order=<fpr_order>`
+（默认 6，即按 2^6=64 页=256 KiB 块起报，覆盖内核默认的 pageblock_order；`--fpr-order` / `FPR_ORDER`
+可配，范围 0–10）。VMM 设备只负责提供 `VIRTIO_BALLOON_F_FREE_PAGE_REPORTING` 能力：QEMU 加固定 PCI
+槽位的 `virtio-balloon-pci,id=balloon0,free-page-reporting=on`（x86 `addr=0x7`、arm64 `addr=0x6`，紧跟
+agent vsock 槽位之后），Firecracker 在 `InstanceStart` 前 `PUT /balloon`（`amount_mib=0`、
+`free_page_reporting=true`、不开启 hinting/stats），设备随快照保存并在 `/snapshot/load` 时自动恢复。
+只启用 free page reporting 让 guest 主动上报空闲页，asdax 不做 balloon inflation，因此 guest
+`MemTotal` 不变。宿主侧回收路径不同：QEMU 沙箱是 `share=off,readonly=on` 私有映射，依赖补丁 `0003`
+落到 `MADV_DONTNEED` 才能释放 COW 页；Firecracker 沙箱快照内存是 `MAP_PRIVATE` 文件映射，原生
+`discard_range` 已走 `remap_anonymous_range`（匿名映射覆盖），无需补丁。默认模板名自动加 `-balloon`
+后缀（如 `osworld-smoke-balloon`、`osworld-smoke-daxfs-balloon`），不覆盖无 balloon 模板；`--template`
+显式给全名时按原名使用。
 
 ## 快速开始
 

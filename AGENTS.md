@@ -93,7 +93,10 @@
   FETCH_HEAD+pristine 一次性回填，换 ref 才重新 fetch）+ `build/firecracker` worktree，经
   `scripts/apply-patches.sh` 叠加 `patches/firecracker/`（stamp `build/.firecracker-patch-stamp`），
   用 Bootlin musl 工具链（`build/toolchain/musl-<arch>`，缺失自动拉取）编静态 musl 二进制（保留官方
-  seccomp 策略；GNU target 会回退到空 seccomp），`cmp -s` 安装到 `build/bin/firecracker`。
+  seccomp 策略；GNU target 会回退到空 seccomp），`cmp -s` 安装到 `build/bin/firecracker`。脚本显式传
+  target `+crt-static` 并用 `file` 拦截非静态产物：新版 Rust musl target 默认动态链接，且 Arch 发行版
+  `/usr/bin/musl-gcc` 的 specs 写死 `Scrt1.o`/`-dynamic-linker` 会产出启动即 SIGSEGV 的动态 musl PIE——
+  遇到时用 `CC_<target>=$PWD/build/toolchain/musl-<arch>/bin/<arch>-buildroot-linux-musl-gcc` 走 Bootlin。
   **Bootlin tarball 是 x86-64 宿主二进制**：非 x86_64 宿主（如在 aarch64 机器上原生构建）拉来也跑不了
   （Exec format error）。`find_musl_gcc` 顺序：`CC_<target>` 环境变量 → PATH 上的 cross/musl gcc →
   原生 musl 前缀（`$MUSL_PREFIX`、`/usr/local/musl`、`/opt/musl` 的 `bin/musl-gcc`）→ x86_64 宿主
@@ -144,8 +147,11 @@
   restore 要三件事齐备：`x-ignore-shared` capability → `migrate-incoming` → RAM backend 预填模板
   `memory.raw` 内容（空文件直接 FPAC Oops）。沙箱 RAM 后端是 `memory-backend-file,share=off,readonly=on`，
   上游 QEMU discard 对它走 `fallocate(PUNCH_HOLE)` 必失败；`patches/qemu/0003` 改为 `MADV_DONTNEED` 本地丢弃，
-  是 `--balloon`（`virtio-balloon-pci,free-page-reporting=on` + cmdline `page_reporting.page_reporting_order`，
-  默认 FPR order 6、QEMU only、默认模板名带 `-balloon` 后缀）能真正释放宿主页的前提。
+  是 QEMU 下 `--balloon` 能真正释放宿主页的前提（Firecracker 沙箱 RAM 为 `MAP_PRIVATE` 映射，原生
+  `discard_range` 走匿名重映射，不需要该补丁）。`--balloon` 两种 VMM 通用：guest FPR order 统一由内核
+  cmdline `page_reporting.page_reporting_order`（默认 6）决定，设备只提供 FPR 能力（QEMU
+  `virtio-balloon-pci,free-page-reporting=on`，Firecracker 启动前 `PUT /balloon` `free_page_reporting=true`，
+  随快照保存恢复；默认模板名带 `-balloon` 后缀）。
 - replay-bench 在 root 下跑（含 `--stage ab/build` 内部 `make artifacts release`）必须保留用户 PATH 与 HOME：
   `sudo -n env "PATH=$PATH" "HOME=$HOME" ...`（只传 PATH 不传 HOME 会让 root 另拉 rustup 工具链并把 `target/` 写成 root 属主）。
 - 测内存增量：`MemFree` 净值会被回写/回收噪声抵消；读数前 `sync; echo 3 > /proc/sys/vm/drop_caches`，定

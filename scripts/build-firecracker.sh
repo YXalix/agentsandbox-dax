@@ -367,12 +367,21 @@ rm -f "$seccomp_probe.c" "$seccomp_probe.bin"
 
 (
     cd "$WORK"
+    # Recent Rust musl targets default to dynamic musl linking unless crt-static
+    # is requested explicitly; Firecracker must be a self-contained static ELF.
+    rustflags_var="CARGO_TARGET_${TU}_RUSTFLAGS"
+    existing_rustflags="${!rustflags_var:-}"
+    export "$rustflags_var=${existing_rustflags:+$existing_rustflags }-C target-feature=+crt-static"
     CARGO_BUILD_JOBS="$JOBS" cargo build --release --locked -p firecracker --target "$TARGET"
 )
 
 BIN="$WORK/build/cargo_target/$TARGET/release/firecracker"
 [ -f "$BIN" ] || BIN="$WORK/target/$TARGET/release/firecracker"
 [ -f "$BIN" ] || { echo "firecracker binary not found under $WORK" >&2; exit 1; }
+file "$BIN" | grep -q "static" || {
+    echo "### firecracker binary is not static (distro musl-gcc specs ignoring crt-static? set CC_$T to the Bootlin musl-gcc): $(file "$BIN")" >&2
+    exit 1
+}
 
 cmp -s "$BIN" "$OUT" || \cp -f "$BIN" "$OUT" </dev/null
 echo "### installed $OUT ($("$OUT" --version | head -n 1), $TARGET)"
