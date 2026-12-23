@@ -2,14 +2,15 @@
 
 仓库自带的 SWE-bench 回放轨迹池（`replays/` 下 55 条，与外部
 `agent-workload-benchmark-suite` 的 `artifacts/swe-bench` 运行集一一对应），每条轨迹经
-`manifest.json` 绑定到一对模板（daxfs 主名 + `-ublk` 基线）及其 OCI 来源；模板的构建参数同时记录在各自
-meta.json 的 `build` 字段里（`make rebuild-templates` 可从模板自身记录重放）。
-`dataset.yaml` 声明 `replays/` 布局，使 suite runner 的 `--trajectory-dir traces/swe-bench`
-只读取 `replays/*.replay.json`，不会把同层的 `manifest.json` 误当轨迹。
+`manifest.json` 绑定 OCI 镜像、`memory`、`overlay_pool` 与历史 `swb-*` 模板名。`dataset.yaml` 声明
+`replays/` 布局。
 
-构建参数：`--memory 4G`（取 manifest）`--smp 2 --disk 20G --accel kvm`，ublk 用
-`--lower ext4`，daxfs 用 `--lower erofs` 并另加 `--backing-pmem` 与 `--overlay-pool`
-（逐条取 manifest，默认 4G）。下表模板名中的无后缀 `swb-*` 即当前 `--backing-pmem` 模板。
+当前统一的轨迹回放基准 `tracebench`（`python3 -m tracebench`，默认 `--dataset swe-bench`；OSWorld 场景
+用 `--dataset osworld` 读 `../osworld/`）直接读取这里的 `manifest.json` 与
+`replays/*.replay.json`，按需构建自己的 `stb-<label>-<stem>-<hash>` 模板（默认 `--memory 4G`、
+`--smp 1 --accel kvm --disk 20G`，ublk 用 `--lower ext4`，daxfs 用 `--lower erofs --backing-pmem
+--overlay-pool <manifest>`），不依赖下表中的旧 `swb-*` 模板。下表保留轨迹与镜像/overlay-pool 索引供查阅
+（`swb-*` 为早期模板命名，新测试不要求预先存在）。
 
 | 轨迹 | 步数 | 模板 | 镜像 | overlay 池 |
 | --- | ---: | --- | --- | ---: |
@@ -69,31 +70,19 @@ meta.json 的 `build` 字段里（`make rebuild-templates` 可从模板自身记
 | `vaskoz__dailycodingproblem-go-763` | 33 | `swb-vaskoz-dailycodingproblem-go-763[-ublk]` | `swerebench-x86-vaskoz-dailycodingproblem-go:763-75b96f3` | 2G |
 | `wikidata__wikidata-toolkit-717` | 101 | `swb-wikidata-wikidata-toolkit-717[-ublk]` | `swerebench-x86-wikidata-wikidata-toolkit:v1.0.0` | 4G |
 
-## 单轨迹 A/B 对拍（正确性）
+## 并发回放与对比测试（tracebench）
+
+统一入口为仓库根目录的 `python3 -m tracebench`（或 `make trace-bench ARGS="..."`）：普通用户直接运行，
+内部通过 `sudo -n` 完成模板构建、`asdax serve` 与 root VMM 的 `/proc` 采样，自动构建/复用 `stb-*` 模板、
+启停独立的 `asdax serve`、做纯宿主机内存/CPU 采样并输出 HTML + SVG + 2x PNG 报告到 `swe-runs/`（已 gitignore）。
 
 ```bash
-sudo -E uv run --with e2b==2.46.0 python3 dev/replay.py \
-    --trajectory vaskoz__dailycodingproblem-go-763
+# 默认 5 条不同类型的轨迹、daxfs vs ublk、每条 8 沙箱并发、4G RAM / 1 vCPU、跳过思考延迟
+python3 -m tracebench
+
+# 指定任意轨迹子集 / 保留 delay_time / 三模式对比
+python3 -m tracebench aftership__clickhouse-sql-parser-128 alangpierce__sucrase-800 --backends daxfs,pmem,ublk
+python3 -m tracebench --keep-delays --run-name with-delay
 ```
 
-一次回放 = 同一轨迹在 ublk（基线）与 daxfs 两个模板上各跑一遍，
-逐步对拍 rc/stdout/stderr（`compare.csv`），结果与 serve 日志落在
-`build/replay/runs/<轨迹>-<时间戳>/`。`--modes ublk` 可只跑基线，
-`--image/--name/--overlay-pool/--memory` 可覆盖 manifest 值。
-镜像源与拉取凭据沿用 docker 配置；模板缺失时自动按 manifest 里的
-镜像构建。
-
-## 高并发性能测试（吞吐 / 超分）
-
-`dev/replay.py` 是单轨迹逐步对拍工具；多沙箱高并发与 A/B 内存/吞吐对比优先用统一 harness
-（自动建/复用模板、写子集 image map、采样 guest vsock `/proc` 与 QEMU PSS/fincore、出对比报告）：
-
-```bash
-sudo -E python3 dev/replay-bench.py --dataset swe-bench "$S" \
-  --stage ab --ab-modes ublk,daxfs --only vaskoz__dailycodingproblem-go-763 \
-  --base-count 2 --ratios 1,2 --repeats 1 --duration 5m -o build/swe-bench/runs/demo-ab
-```
-
-手工调 suite runner 时 per-mode image map 可用 `python3 dev/swb-image-maps.py` 生成到
-`build/replay/image-maps/`（模板批量构建薄壳 `dev/swb-templates.py`）。完整协议与手工 runbook 见
-`docs/replay-bench.md` 与 `docs/swebench-replay.md`。
+完整参数、内存/CPU 口径与报告说明见 [../../docs/trace-bench.md](../../docs/trace-bench.md)。

@@ -33,7 +33,7 @@ def helper(name: str, info: Arch = None) -> str:
         same = re.sub(r"^amd64$", "x86_64", re.sub(r"^arm64$", "aarch64", platform.machine()))
         cc = "gcc" if info.name == same else CROSS[info.name]
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    # -pthread: daxfs-bench spawns writer threads; a no-op for the rest.
+    # -pthread is harmless for the single-threaded helper programs.
     subprocess.run([cc, "-static", "-O2", "-Wall", "-pthread", "-o", out + ".tmp", source], check=True)
     os.replace(out + ".tmp", out)
     return out

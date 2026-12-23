@@ -3,4 +3,5 @@
 /dev/tcg-debug/
 /plans/
 /.zcode/
+/swe-runs/
 __pycache__/

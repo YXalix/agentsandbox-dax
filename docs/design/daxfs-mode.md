@@ -40,7 +40,7 @@ guest 内核侧 `kernel/daxfs/`（`pcache.c`）与 `patches/mkdaxfs/0002` 解除
 - `python3 -m lab test daxfs-split-rootfs`（root）：split 镜像直接作 guest rootfs（ublk loop → 只读 virtio-blk `backing=/dev/vda`），`switch_root` 后 base 读（marker/seed/busybox exec）正确，guest 内 write/mmap 写、删除、嵌套目录一致，并回归 daxfs base 目录上叠挂 tmpfs。
 - `python3 -m lab test product-cow-isolation`（root，Rust 自测试）：双沙箱安全回归——沙箱 A 直接 `pwrite` 篡改 `/dev/pmem0`（超级块+base inode+4 MiB pcache/overlay）后，沙箱 B 与新建沙箱 C 读取完全正常、模板 `region.raw` sha256 不变；overlay 写隔离（B 的 COW region 块数不受 A 影响）；销毁零 ublk 超时。
 - `python3 -m lab test daxfs-share`：两 guest 共享同一 daxfs virtio-pmem 镜像的页共享证明（与 `erofs-daxfs-share` 同模块两种 FS）。
-- 性能与热点：`make bench-daxfs` 与 profiling kit，见 [../verification-playbook.md](../verification-playbook.md)。
+- 端到端性能与内存对比：`python3 -m tracebench`（`make trace-bench`）SWE-bench 并发轨迹回放基准，见 [../trace-bench.md](../trace-bench.md)。
 
 已知限制：daxfs overlay 对「baked 符号链接被替换」会丢条目（模板布局用真目录规避）。
 

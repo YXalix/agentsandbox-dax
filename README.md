@@ -8,11 +8,10 @@
 
 深入文档（`docs/`）：各模式内存模型与约束 [docs/modes.md](docs/modes.md)；daxfs 设计与内核机制
 [docs/design/daxfs-mode.md](docs/design/daxfs-mode.md)；内核/QEMU 补丁及补丁工作流
-[docs/kernel-patches.md](docs/kernel-patches.md)；回归套件、daxfs bench、OSWorld ab、
-SWE-bench 回放手册 [docs/verification-playbook.md](docs/verification-playbook.md)；OSWorld 单轨迹
-与多沙箱内存对比 [docs/osworld-single-trace.md](docs/osworld-single-trace.md) /
-[docs/osworld-memory-bench.md](docs/osworld-memory-bench.md)；SWE-bench 外部套件回放
-[docs/swebench-replay.md](docs/swebench-replay.md)；排查卡住 [docs/troubleshooting.md](docs/troubleshooting.md)。
+[docs/kernel-patches.md](docs/kernel-patches.md)；产品回归套件手册
+[docs/verification-playbook.md](docs/verification-playbook.md)；SWE-bench 并发轨迹基准（执行效率 +
+内存/CPU 消耗 + 论文风 HTML/SVG/PNG 报告）[docs/trace-bench.md](docs/trace-bench.md)；排查卡住
+[docs/troubleshooting.md](docs/troubleshooting.md)。
 
 ## 工作模式
 
@@ -157,8 +156,13 @@ runtime -> /tmp/asdax/<uuid>}`。`qmp.sock`/`gate.sock`（QEMU）或 `fc.sock`/`
   agent 执行命令与取文件，是冒烟与基准的统一 harness：`python3 -m lab up|exec|get|put|console|ls|down`。
 - **Firecracker 回归**：`python3 -m lab test product-firecracker`（产品路径，三种模式快照恢复与
   共享）；`LAB_VMM=firecracker python3 -m lab test` 让 lab 快集改用 Firecracker。
-- **daxfs 性能基准**：`make bench-daxfs`（`BENCH_LABEL`/`BENCH_MODE`/`BENCH_PERF=1`，结果落
-  `build/bench/`）；**模板重建**：`make rebuild-templates`——内核/VMM 变更后按各模板 meta.json
-  记录的原 argv 重放，`--check` 只报新鲜度；**A/B 基线内核**：`scripts/kernel-ab.sh <补丁号|daxfs:<ref>>`。
-- 各套件断言、lab 测试写法与全套手册见 [docs/verification-playbook.md](docs/verification-playbook.md)；
+- **并发轨迹基准（唯一保留的端到端性能/内存基准，支持 SWE-bench 与 OSWorld）**：`python3 -m tracebench`
+  （默认 SWE-bench）或 `python3 -m tracebench --dataset osworld`，也可 `make trace-bench ARGS="..."`
+  （纯标准库主进程 + E2B worker 子进程 + 宿主机 `/proc` 采样；支持 asdax `daxfs`/`pmem`/`ublk` 各模式、
+  QEMU/Firecracker、balloon、AgentENV、picobox 后端混比；默认各场景 5 条轨迹 × 8 沙箱并发，SWE-bench 为
+  4G/1 vCPU、OSWorld 为 4G/2 vCPU/8G disk 且共享单模板并自动带 customize 脚本，报告含 HTML + SVG + 2x PNG
+  落在 `swe-runs/`）。详见 [docs/trace-bench.md](docs/trace-bench.md)。
+- **模板重建**：`make rebuild-templates`——内核/VMM 变更后按各模板 meta.json 记录的原 argv 重放，
+  `--check` 只报新鲜度；**A/B 基线内核**：`scripts/kernel-ab.sh <补丁号|daxfs:<ref>>`。
+- 回归套件断言、lab 测试写法与全套手册见 [docs/verification-playbook.md](docs/verification-playbook.md)；
   手工工具：`dev/sdk-smoke.py`、`dev/pmem-shared-smoke.sh`（双沙箱 pmem 共享证明）。

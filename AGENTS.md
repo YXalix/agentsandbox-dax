@@ -1,8 +1,9 @@
 # AGENTS.md
 
-面向在本仓库工作的 AI agent。只记“高频、稳定、能省一次探索”的事实；用户流程与设计看 README.md，回归/基准
-手册（各套断言、bench、OSWorld ab、SWE-bench 回放）看 `docs/verification-playbook.md`，补丁工作流细则看
-`docs/kernel-patches.md`，PMEM 文件系统全景与论文索引看 `docs/pmem-fs-survey.md`。
+面向在本仓库工作的 AI agent。只记“高频、稳定、能省一次探索”的事实；用户流程与设计看 README.md，产品回归
+手册（各套断言）看 `docs/verification-playbook.md`，并发轨迹基准 tracebench（SWE-bench 与 OSWorld，唯一保留的
+端到端性能/内存基准）看 `docs/trace-bench.md`，补丁工作流细则看 `docs/kernel-patches.md`，PMEM 文件系统全景与论文
+索引看 `docs/pmem-fs-survey.md`。
 
 ## 环境事实
 - **双架构**：guest 架构默认跟随宿主（`ASDAX_GUEST_ARCH` 可覆盖为 `aarch64|x86_64`）。本仓库开发机是
@@ -152,7 +153,8 @@
   cmdline `page_reporting.page_reporting_order`（默认 6）决定，设备只提供 FPR 能力（QEMU
   `virtio-balloon-pci,free-page-reporting=on`，Firecracker 启动前 `PUT /balloon` `free_page_reporting=true`，
   随快照保存恢复；默认模板名带 `-balloon` 后缀）。
-- replay-bench 在 root 下跑（含 `--stage ab/build` 内部 `make artifacts release`）必须保留用户 PATH 与 HOME：
+- tracebench 主进程以普通用户跑（产物留在用户目录），只有 `asdax serve`、`template build` 和 root VMM
+  的 `/proc/<pid>/smaps` / picobox `HUGE_PAGES` 读取经 `sudo -n` 执行；`template build` 走
   `sudo -n env "PATH=$PATH" "HOME=$HOME" ...`（只传 PATH 不传 HOME 会让 root 另拉 rustup 工具链并把 `target/` 写成 root 属主）。
 - 测内存增量：`MemFree` 净值会被回写/回收噪声抵消；读数前 `sync; echo 3 > /proc/sys/vm/drop_caches`，定
   量结论用 /proc/vmstat 计数器（补丁 0007 的 `vmemmap_materialized`，每次真实物化 +1，无采样抖动）。块 IO 不走 fault 路径，验证 FS-DAX 物化必须
@@ -197,8 +199,9 @@
   固定在 `build/testroot/rootfs`（保留不删），其 argv 重放永远可用。
 - `asdax template build --image ... --customize <脚本>` 在解层后、`mkfs` 前对暂存 rootfs 执行（`$1` 为
   rootfs 路径；脚本路径+内容纳入 lower 缓存键）。OSWorld 镜像自带 4.4 GiB `/swapfile`：pmem overlayfs 下
-  `swapon` 会全量 copy-up 进 upper 堵死启动，`dev/osworld-smoke.py` 默认用
-  `dev/osworld-customize-rootfs.sh` 去 swap、mask `swapfile.swap`、放宽桌面/prepare 等待到 300 s。
+  `swapon` 会全量 copy-up 进 upper 堵死启动；构建 OSWorld 模板用保留的
+  `dev/osworld-customize-rootfs.sh` 去 swap、mask `swapfile.swap`、放宽桌面/prepare 等待到 300 s（旧 OSWorld
+  模板 meta.json 的 `build.argv` 也引用该脚本）。
 
 ## 验证入口
 - `make smoke`（免 root 快集）/ `make smoke-all`（追加 root 集）= `python3 -m lab test [--all]`；单套
@@ -206,16 +209,29 @@
   =FAIL），日志在 `build/selftest/last/<suite>.log`。
 - Firecracker：`python3 -m lab test product-firecracker`（产品路径三种模式）；`LAB_VMM=firecracker
   python3 -m lab test`（lab 快集改跑 Firecracker）；`python3 -m lab up --vmm firecracker`。
-- 各套断言与阈值、lab 测试写法、daxfs bench（`make bench-daxfs`）、OSWorld 模式 ab、SWE-bench 轨迹回放（
-  `traces/swe-bench/` + `dev/replay.py`）的完整手册：**`docs/verification-playbook.md`**。自带轨迹池在
-  `traces/{swe-bench,osworld}/`（均与外部 suite 逐字节一致）；`dev/osworld-smoke.py` 默认读
-  `traces/osworld/`（`--traces-dir`/`OSWORLD_TRACES_DIR` 可覆盖），镜像位置参数可省略（按 guest 架构取
-  `traces/osworld/manifest.json`），外部 `agent-workload-benchmark-suite` 只提供 `agent_replay` runner 代码。
-  SWE-bench 轨迹在 `traces/swe-bench/replays/`（`dataset.yaml` 声明布局，避免 runner 把同层 `manifest.json`
-  当轨迹）。OSWorld 与 SWE-bench 的多沙箱回放/压测/A/B 共用引擎 `dev/replaybench/`（DatasetProfile 见
-  `dev/replaybench/profiles/`），统一入口 `dev/replay-bench.py --dataset {osworld,swe-bench} <SUITE>`（完整协议
-  `docs/replay-bench.md`）；`dev/osworld-smoke.py` 是保留 `OSWORLD_*` 的薄壳。SWE-bench `daxfs` 默认
-  `--backing-pmem` + manifest `overlay_pool`，`--bench-kind developer`（默认，固定窗口，guest 内存走 vsock
-  agent 采样）与 `--bench-kind bench`（整轨迹批次）都支持。`dev/swb-templates.py` / `dev/swb-image-maps.py`
-  是同一 Profile 的薄壳（后者输出到 `build/replay/image-maps/`，`--check` 校验），不要手改外部 suite
-  `artifacts/` 下的副本。
+- 各套断言与阈值、lab 测试写法手册：**`docs/verification-playbook.md`**。旧基准/回放驱动
+  （`dev/replay-bench.py`、`dev/replaybench/`、`dev/replay.py`、`dev/osworld-smoke.py`、`dev/swb-*.py`、
+  `lab/bench.py`、`make bench-daxfs`）已删除，不要恢复或重新引入 guest 内采样基准。唯一保留的端到端基准是
+  **`tracebench/`**（`python3 -m tracebench` / `make trace-bench ARGS="..."`，手册 `docs/trace-bench.md`）：
+  - 纯标准库主进程 + `tracebench/backends.py` 后端适配层（asdax `daxfs`/`pmem`/`ublk` 自定义
+    `asdax:<mode>?k=v`、`agentenv`、`picobox`）+ E2B worker 子进程（asdax 只支持 `Sandbox.create` 后直接
+    `commands.run`，**不支持 `Sandbox.connect`**；VMM PID 读 `state/sandboxes/<sid>/{qemu,firecracker}.pid`）。
+  - 数据集 Profile 解耦在 `tracebench/datasets.py`（`--dataset swe-bench` 默认 / `--dataset osworld`）。
+    SWE-bench 读 `traces/swe-bench`（默认干净 5 条 × 8 并发、4G/1 vCPU、逐轨迹独立模板）；OSWorld 按
+    `traces/osworld/dataset.yaml` 选 `replays-x86`/`replays-arm`（默认 5 条 × 8 并发、4G/manifest `smp`=2
+    vCPU/manifest `disk` 8G、`--command-timeout` 600、默认 `--customize dev/osworld-customize-rootfs.sh`、
+    `overlay-pool` 默认 64M），同一镜像各后端共享 1 个 `stb-<label>-osworld-<hash>` 模板（只建一次）。
+    `--all-traces` 跑当前池全量，`--exclude-stems` 排除问题轨迹。`--concurrency` 支持 `1,2,4,8` 列表（或重复指定）：
+    每个并发数独立跑一轮（独立目录 `<run-name>-c<N>`、独立 serve 起停与报告，模板复用不重建），不生成跨并发对比，
+    跨并发比较由用户自己做。模板按含 customize/overlay_pool 的配置哈希
+    命名（先串行 build 再启 serve），`asdax serve` 用自动分配的空闲端口与 `--port-range 24600-25600`，退出 SIGTERM 清沙箱。
+  - **纯宿主机采样**（不在 guest 内跑采样命令）：root VMM `smaps` 与 picobox HUGE_PAGES 由一个常驻
+    `sudo -n` 助手批量读。asdax `/dev/ublkbN` VMA 归属靠 `ublk-pool/<id>` 记录反查后端文件（`memory.raw` =
+    guest RAM，`backing.img` = 共享只读文件层）+ 沙箱目录 `region-ublk.id`（可写 COW region）；FC 的 4G
+    guest RAM 会拆成两段同设备 VMA，不能按单段 VMA 大小匹配。CPU 主指标是各副本轨迹首尾 VMM
+    utime+stime 差值之和。
+  - 行为门槛：SWE-bench 查 Maven `Tests run: N` 分叉；OSWorld 查每个副本 `prepare.sh` 步 `rc=0` 且 stdout
+    含 `OSWORLD_TASK_PREPARED`（任一失败即排除出聚合）。报告输出到 gitignored 的 `swe-runs/`（HTML + SVG +
+    `rsvg-convert` 2x PNG；Figure 1–3 每 10 条分页防挤压，详情页 picobox 3 线、AgentENV 单 RSS 线、asdax
+    guest RAM/共享文件 PSS/可写 pmem 小多图）。
+  - `traces/osworld/`（18+18 条 GUI 轨迹）与 `traces/swe-bench/`（55 条）都是 tracebench 的活动轨迹池。
