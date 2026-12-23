@@ -123,6 +123,14 @@ impl GuestArch {
         }
     }
 
+    /// PCI slot of the optional virtio-balloon device, right after `pci_slots()[4]`.
+    pub fn balloon_slot(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "0x6",
+            Self::X86_64 => "0x7",
+        }
+    }
+
     /// Boot console of the guest kernel (first serial port).
     pub fn console(self) -> &'static str {
         match self {

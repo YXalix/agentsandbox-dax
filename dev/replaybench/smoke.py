@@ -63,6 +63,14 @@ class Smoke(StageMixin, ReportMixin):
             profile.modes,
         )
         self.rebuild = bool(args.rebuild) or self.env("REBUILD") == "1"
+        self.balloon = bool(args.balloon) or self.env("BALLOON") == "1"
+        self.fpr_order = (
+            args.fpr_order
+            if args.fpr_order is not None
+            else int(self.env("FPR_ORDER") or 6)
+        )
+        if not 0 <= self.fpr_order <= 10:
+            raise ValueError(f"fpr-order must be between 0 and 10, got {self.fpr_order}")
         self.template_arg = args.template or self.env("TEMPLATE")
         self.memory_override = self._opt(args.memory, "MEMORY")
         self.memory = self.memory_override or profile.default_memory
@@ -468,6 +476,16 @@ def build_parser(default_dataset: str = "osworld") -> argparse.ArgumentParser:
         "--rebuild",
         action="store_true",
         help="force rebuilding templates in --stage ab (default: reuse compatible templates)",
+    )
+    parser.add_argument(
+        "--balloon",
+        action="store_true",
+        help="attach virtio-balloon with free-page-reporting=on (QEMU only; default balloon templates get a -balloon suffix)",
+    )
+    parser.add_argument(
+        "--fpr-order",
+        type=int,
+        help="guest free page reporting order (page_reporting.page_reporting_order, default: 6)",
     )
     return parser
 

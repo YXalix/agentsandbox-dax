@@ -1,0 +1,47 @@
+From 7968a1c6bc8662fe06469369a985d0d31dd318fb Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzzhou@gmail.com>
+Date: Tue, 22 Dec 2026 21:05:03 +0800
+Subject: [PATCH] memory: discard private read-only RAM mappings via
+ MADV_DONTNEED
+
+ram_block_discard_shared_range() prefers fallocate(PUNCH_HOLE) whenever the
+RAMBlock has an fd, which fails with EACCES on RAM_READONLY_FD mappings and
+with EINVAL on block devices -- jumping to err before MADV_DONTNEED runs.
+Guest free-page reporting (virtio-balloon free-page-reporting=on) and balloon
+inflation therefore discarded nothing and spammed errors for snapshot RAM
+backends mapped MAP_PRIVATE over a read-only ublk/loop device.
+
+Skip fallocate for private mappings on read-only fds and fall through to the
+existing MADV_DONTNEED branch.  That branch already selects MADV_DONTNEED
+when !qemu_ram_is_shared(rb).  These mappings previously failed every discard,
+so no working behavior changes and the underlying shared template image is
+never hole-punched.
+---
+ system/physmem.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/system/physmem.c b/system/physmem.c
+index c21ea9291..96b0eaf59 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -4120,7 +4120,16 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
+          *    shared anonymous memory requires madvise REMOVE
+          */
+         need_madvise = (rb->page_size == qemu_real_host_page_size());
+-        need_fallocate = rb->fd != -1;
++        /*
++         * Private read-only mappings of a shared backing store (snapshot RAM
++         * restored MAP_PRIVATE over a loop/block device) must not punch holes
++         * into the backing file: fallocate fails on read-only fds or block
++         * devices before madvise is ever reached, and punching would corrupt
++         * other mappings of the same template image.  Discard only local PTEs
++         * with MADV_DONTNEED so free-page reporting / balloon discard works.
++         */
++        need_fallocate = rb->fd != -1 &&
++                         (qemu_ram_is_shared(rb) || !(rb->flags & RAM_READONLY_FD));
+         if (need_fallocate) {
+             /* For a file, this causes the area of the file to be zero'd
+              * if read, and for hugetlbfs also causes it to be unmapped
+-- 
+2.56.1
+

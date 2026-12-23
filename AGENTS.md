@@ -142,7 +142,12 @@
   不了。上游 virtio-pmem 没注册 vmstate（`patches/qemu/0002` 补上）：快照恢复后第一次 DAX flush 必然
   `virtio pmem device needs a reset` + 写 EIO——只读 erofs 永不 flush 所以旧模板发现不了。手动复现
   restore 要三件事齐备：`x-ignore-shared` capability → `migrate-incoming` → RAM backend 预填模板
-  `memory.raw` 内容（空文件直接 FPAC Oops）。
+  `memory.raw` 内容（空文件直接 FPAC Oops）。沙箱 RAM 后端是 `memory-backend-file,share=off,readonly=on`，
+  上游 QEMU discard 对它走 `fallocate(PUNCH_HOLE)` 必失败；`patches/qemu/0003` 改为 `MADV_DONTNEED` 本地丢弃，
+  是 `--balloon`（`virtio-balloon-pci,free-page-reporting=on` + cmdline `page_reporting.page_reporting_order`，
+  默认 FPR order 6、QEMU only、默认模板名带 `-balloon` 后缀）能真正释放宿主页的前提。
+- replay-bench 在 root 下跑（含 `--stage ab/build` 内部 `make artifacts release`）必须保留用户 PATH 与 HOME：
+  `sudo -n env "PATH=$PATH" "HOME=$HOME" ...`（只传 PATH 不传 HOME 会让 root 另拉 rustup 工具链并把 `target/` 写成 root 属主）。
 - 测内存增量：`MemFree` 净值会被回写/回收噪声抵消；读数前 `sync; echo 3 > /proc/sys/vm/drop_caches`，定
   量结论用 /proc/vmstat 计数器（补丁 0007 的 `vmemmap_materialized`，每次真实物化 +1，无采样抖动）。块 IO 不走 fault 路径，验证 FS-DAX 物化必须
   mmap 触发。`/proc/meminfo` 的 `Cached` **不含块设备 page cache**：buffered 块读要同时看 `Buffers`、

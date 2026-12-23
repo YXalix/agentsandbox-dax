@@ -47,6 +47,12 @@ fn qemu_args(
         meta.arch.console()
     );
     extend_root_args(&mut args, &mut append, meta, root);
+    if meta.balloon {
+        append.push_str(&format!(
+            " page_reporting.page_reporting_order={}",
+            meta.fpr_order
+        ));
+    }
     extend_common_args(
         &mut args,
         cfg,
@@ -251,6 +257,20 @@ fn extend_common_args(
         // the VM on the host, and the port allocator already keeps them apart.
         "-device".into(),
         format!("vhost-vsock-pci,id=vsock0,guest-cid={port},addr={agent_slot}"),
+    ]);
+    if meta.balloon {
+        // Free page reporting (VIRTIO_BALLOON_F_REPORTING) reclaims guest free
+        // pages without host-driven balloon inflation; template and sandbox
+        // must use the same pinned PCI address for snapshot restore.
+        args.extend([
+            "-device".into(),
+            format!(
+                "virtio-balloon-pci,id=balloon0,free-page-reporting=on,addr={}",
+                meta.arch.balloon_slot()
+            ),
+        ]);
+    }
+    args.extend([
         "-serial".into(),
         format!("file:{}", dir.join("console.log").display()),
         "-serial".into(),
@@ -463,6 +483,8 @@ mod tests {
             memory_device: None,
             disk: 20 << 30,
             upper_pmem: false,
+            balloon: false,
+            fpr_order: 6,
             backing_pmem: false,
             daxfs_backing: None,
             daxfs_backing_size: 0,
@@ -925,6 +947,44 @@ mod tests {
             append,
             "console=ttyS0 reboot=k panic=-1 aenv_gate=1 ip=dhcp aenv_root=ublk"
         );
+    }
+
+    #[test]
+    fn balloon_device_and_fpr_order_are_pinned_per_arch() {
+        let meta = TemplateMeta {
+            balloon: true,
+            fpr_order: 6,
+            arch: GuestArch::X86_64,
+            ..daxfs_meta()
+        };
+        let args = qemu_args(
+            &config(),
+            &meta,
+            &VmPaths {
+                state_dir: Path::new("/state/vm"),
+                runtime_dir: Path::new("/run/vm"),
+            },
+            20_000,
+            &Root::Daxfs {
+                region: "/dev/ublkb5".into(),
+                backing: "/dev/ublkb6".into(),
+            },
+            Path::new("/state/memory.raw"),
+            true,
+        );
+        assert!(args.iter().any(|a| {
+            a == "virtio-balloon-pci,id=balloon0,free-page-reporting=on,addr=0x7"
+        }));
+        let append = &args[args.iter().position(|a| a == "-append").unwrap() + 1];
+        assert!(append.contains("page_reporting.page_reporting_order=6"));
+
+        let meta = TemplateMeta {
+            balloon: true,
+            fpr_order: 5,
+            ..daxfs_meta()
+        };
+        assert_eq!(meta.arch.balloon_slot(), "0x6");
+        assert_eq!(meta.fpr_order, 5);
     }
 
     #[test]

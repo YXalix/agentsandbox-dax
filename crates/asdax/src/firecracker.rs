@@ -75,6 +75,10 @@ impl FirecrackerVm {
             incoming,
         } = options;
         anyhow::ensure!(
+            !meta.balloon,
+            "virtio-balloon is only supported on QEMU templates"
+        );
+        anyhow::ensure!(
             cfg.firecracker.is_file(),
             "firecracker not found at {} (run make firecracker)",
             cfg.firecracker.display()
@@ -712,6 +716,8 @@ mod tests {
             memory_device: None,
             disk: 2 << 30,
             upper_pmem: false,
+            balloon: false,
+            fpr_order: 6,
             backing_pmem: false,
             daxfs_backing: None,
             daxfs_backing_size: 0,

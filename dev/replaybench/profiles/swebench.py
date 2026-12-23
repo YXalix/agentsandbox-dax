@@ -104,6 +104,8 @@ class SweBenchProfile(DatasetProfile):
             entry = manifest[stem]
             base_name = entry["name"]
             name = base_name if mode == "daxfs" else f"{base_name}-{mode}"
+            if ctx.balloon:
+                name = f"{name}-balloon"
             memory = ctx.memory_override or entry.get("memory") or self.default_memory
             disk = ctx.disk_override or entry.get("disk") or ctx.disk
             specs.append(
@@ -117,6 +119,8 @@ class SweBenchProfile(DatasetProfile):
                     lower="ext4" if mode == "ublk" else "erofs",
                     upper_pmem=mode == "pmem",
                     backing_pmem=mode == "daxfs",
+                    balloon=ctx.balloon,
+                    fpr_order=ctx.fpr_order,
                     overlay_pool=entry.get("overlay_pool", "4G") if mode == "daxfs" else None,
                     customize=ctx.customize,
                     stem=stem,

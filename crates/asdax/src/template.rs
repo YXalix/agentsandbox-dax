@@ -109,6 +109,16 @@ pub struct TemplateMeta {
     /// mounts with `dax=always`, instead of a virtio-blk disk (pmem only).
     #[serde(default)]
     pub upper_pmem: bool,
+    /// Attach a virtio-balloon device with free page reporting enabled
+    /// (`free-page-reporting=on`, QEMU only).  Guest free pages reported via
+    /// FPR are discarded locally with MADV_DONTNEED; balloon inflation itself
+    /// is never driven by asdax.
+    #[serde(default)]
+    pub balloon: bool,
+    /// Minimum free page reporting order passed to the guest kernel as
+    /// `page_reporting.page_reporting_order` when `balloon` is set.
+    #[serde(default = "default_fpr_order")]
+    pub fpr_order: u32,
     /// The image's ENV, WORKDIR and USER, handed to envd when a sandbox starts.
     pub image: ImageSettings,
     /// Recorded build arguments; absent for templates built before the field
@@ -182,6 +192,10 @@ impl LowerFs {
 
 const fn default_disk_size() -> u64 {
     20 << 30
+}
+
+const fn default_fpr_order() -> u32 {
+    6
 }
 
 pub fn load(cfg: &Config, name: &str) -> Result<TemplateMeta> {
@@ -265,6 +279,16 @@ pub struct BuildArgs {
     #[arg(long)]
     pub backing_pmem: bool,
 
+    /// Attach a virtio-balloon PCI device with free-page-reporting=on so the
+    /// guest's free page reporting reclaims unused guest RAM on the host (QEMU only)
+    #[arg(long)]
+    pub balloon: bool,
+
+    /// Free page reporting order (2^order 4 KiB pages per reported block;
+    /// 6 = 256 KiB; must be <= kernel MAX_PAGE_ORDER 10)
+    #[arg(long, default_value_t = 6)]
+    pub fpr_order: u32,
+
     /// Writable overlay pool inside the daxfs region (copy-up of modified
     /// base files plus new files).  mkdaxfs defaults it to 64 MiB, which a
     /// single toolchain cache fill (`go clean -cache && go build`) overflows
@@ -319,6 +343,14 @@ fn validate_build(args: &BuildArgs) -> Result<()> {
     anyhow::ensure!(
         !args.backing_pmem || args.mode == Mode::Daxfs,
         "--backing-pmem requires --mode daxfs"
+    );
+    anyhow::ensure!(
+        !args.balloon || args.vmm == Vmm::Qemu,
+        "--balloon is only supported with QEMU"
+    );
+    anyhow::ensure!(
+        args.fpr_order <= 10,
+        "--fpr-order must be <= 10 (kernel MAX_PAGE_ORDER)"
     );
     anyhow::ensure!(
         args.mode != Mode::Daxfs || args.overlay_pool.is_multiple_of(MIB),
@@ -399,6 +431,10 @@ fn build_record(args: &BuildArgs) -> BuildRecord {
     if args.backing_pmem {
         argv.push("--backing-pmem".to_string());
     }
+    if args.balloon {
+        argv.push("--balloon".to_string());
+        push(&mut argv, "--fpr-order", &args.fpr_order.to_string());
+    }
     if args.mode == Mode::Daxfs {
         push(&mut argv, "--overlay-pool", &size_arg(args.overlay_pool));
     }
@@ -440,6 +476,8 @@ fn template_meta(
         memory_device: None,
         disk: args.disk,
         upper_pmem: args.upper_pmem,
+        balloon: args.balloon,
+        fpr_order: args.fpr_order,
         backing_pmem: args.backing_pmem,
         daxfs_backing_size,
         image,
@@ -1146,6 +1184,8 @@ mod tests {
 
     fn build_args(mode: Mode, lower: Option<LowerFs>) -> BuildArgs {
         BuildArgs {
+            balloon: false,
+            fpr_order: 6,
             name: "test-lower".into(),
             image: Some("registry.example/osworld:latest".into()),
             rootfs: None,
@@ -1211,7 +1251,9 @@ mod tests {
             env: Vec::new(),
             disk: 8 << 30,
             upper_pmem: false,
-            backing_pmem: false,
+            balloon: false,
+        fpr_order: 6,
+        backing_pmem: false,
             overlay_pool: 64 << 20,
             force: false,
         };
@@ -1249,7 +1291,9 @@ mod tests {
             env: Vec::new(),
             disk: 8 << 30,
             upper_pmem: false,
-            backing_pmem: false,
+            balloon: false,
+        fpr_order: 6,
+        backing_pmem: false,
             overlay_pool: 64 << 20,
             force: false,
         };
@@ -1349,6 +1393,8 @@ mod tests {
             memory_device: None,
             disk: 20 << 30,
             upper_pmem: false,
+            balloon: false,
+            fpr_order: 6,
             backing_pmem: false,
             daxfs_backing: None,
             daxfs_backing_size: 0,

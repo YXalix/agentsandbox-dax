@@ -79,7 +79,10 @@ class OsworldProfile(DatasetProfile):
     def template_specs_for_stems(
         self, ctx, mode: str, stems: list[str]
     ) -> list[TemplateSpec]:
-        name = ctx.template_arg or DEFAULT_TEMPLATES[mode]
+        default_name = (
+            f"{DEFAULT_TEMPLATES[mode]}-balloon" if ctx.balloon else DEFAULT_TEMPLATES[mode]
+        )
+        name = ctx.template_arg or default_name
         return [
             TemplateSpec(
                 name=name,
@@ -91,16 +94,21 @@ class OsworldProfile(DatasetProfile):
                 lower="ext4" if mode == "ublk" else "erofs",
                 upper_pmem=mode == "pmem",
                 backing_pmem=mode == "daxfs",
+                balloon=ctx.balloon,
+                fpr_order=ctx.fpr_order,
                 overlay_pool=None,
                 customize=ctx.customize,
             )
         ]
 
     def default_template_label(self, ctx, mode: str) -> str:
-        return ctx.template_arg or DEFAULT_TEMPLATES[mode]
+        if ctx.template_arg:
+            return ctx.template_arg
+        return f"{DEFAULT_TEMPLATES[mode]}-balloon" if ctx.balloon else DEFAULT_TEMPLATES[mode]
 
     def ab_mode_specs(self, ctx, mode: str) -> list[TemplateSpec]:
-        name = f"{ctx.template_arg}-{mode}" if ctx.template_arg else DEFAULT_TEMPLATES[mode]
+        base = f"{ctx.template_arg}-{mode}" if ctx.template_arg else DEFAULT_TEMPLATES[mode]
+        name = f"{base}-balloon" if ctx.balloon else base
         specs = self.template_specs_for_stems(ctx, mode, ctx.selected_stems)
         return [TemplateSpec(**{**specs[0].__dict__, "name": name})]
 

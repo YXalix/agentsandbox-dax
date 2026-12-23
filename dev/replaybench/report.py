@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import time
 from datetime import datetime
+from statistics import median
 from pathlib import Path
 
 from .agent_sampler import guest_used_cache_bytes, parse_wall_ts, read_agent_rows
@@ -36,6 +37,7 @@ AB_CHART_SCRIPT = r'''
 import json
 import sys
 from pathlib import Path
+from statistics import median
 
 import matplotlib
 
@@ -54,7 +56,7 @@ def mode_color(mode, index=0):
     return MODE_COLORS.get(mode) or COLOR_CYCLE[index % len(COLOR_CYCLE)]
 
 
-def series_by_concurrency(batches, mode, group, field, scale):
+def series_by_concurrency(batches, mode, group, field, scale, agg="mean"):
     grouped = {}
     for batch in batches:
         entry = batch.get(mode) or {}
@@ -62,27 +64,41 @@ def series_by_concurrency(batches, mode, group, field, scale):
         value = source.get(field)
         if isinstance(value, (int, float)):
             grouped.setdefault(int(batch["concurrency"]), []).append(value / scale)
+    result = {}
+    for conc, values in sorted(grouped.items()):
+        if not values:
+            continue
+        result[conc] = median(values) if agg == "median" else sum(values) / len(values)
+    return result
+
+
+def pooled_throughput_series(batches, mode):
+    tasks_by_conc = {}
+    walls_by_conc = {}
+    for batch in batches:
+        entry = batch.get(mode) or {}
+        tasks = entry.get("succeeded")
+        if tasks is None:
+            tasks = entry.get("total") if entry.get("total") is not None else batch.get("total")
+        wall = entry.get("elapsed_sec")
+        if isinstance(tasks, (int, float)) and isinstance(wall, (int, float)) and wall > 0:
+            conc = int(batch["concurrency"])
+            tasks_by_conc[conc] = tasks_by_conc.get(conc, 0.0) + tasks
+            walls_by_conc[conc] = walls_by_conc.get(conc, 0.0) + wall
     return {
-        conc: sum(values) / len(values)
-        for conc, values in sorted(grouped.items())
-        if values
+        conc: tasks_by_conc[conc] / walls_by_conc[conc]
+        for conc in sorted(tasks_by_conc)
+        if walls_by_conc.get(conc)
     }
 
 
-def saving_pct_series(batches, focus, peer, group, field):
-    grouped = {}
-    for batch in batches:
-        fentry = batch.get(focus) or {}
-        pentry = batch.get(peer) or {}
-        fsrc = (fentry.get(group) or {}) if group else fentry
-        psrc = (pentry.get(group) or {}) if group else pentry
-        fv, pv = fsrc.get(field), psrc.get(field)
-        if isinstance(fv, (int, float)) and isinstance(pv, (int, float)) and pv > 0:
-            grouped.setdefault(int(batch["concurrency"]), []).append((pv - fv) / pv * 100.0)
+def saving_pct_from_mean_series(batches, focus, peer, group, field):
+    fseries = series_by_concurrency(batches, focus, group, field, 1)
+    pseries = series_by_concurrency(batches, peer, group, field, 1)
     return {
-        conc: sum(values) / len(values)
-        for conc, values in sorted(grouped.items())
-        if values
+        conc: (pseries[conc] - fseries[conc]) / pseries[conc] * 100.0
+        for conc in fseries
+        if conc in pseries and pseries[conc] > 0
     }
 
 
@@ -158,7 +174,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     generated = []
 
-    def mode_lines(group, field, scale):
+    def mode_lines(group, field, scale, agg="mean"):
         result = []
         for i, mode in enumerate(modes):
             result.append(
@@ -167,7 +183,7 @@ def main():
                     mode_color(mode, i),
                     2.5 if mode == focus else 1.8,
                     "-" if mode == focus else "--",
-                    series_by_concurrency(batches, mode, group, field, scale),
+                    series_by_concurrency(batches, mode, group, field, scale, agg),
                 )
             )
         return result
@@ -175,18 +191,18 @@ def main():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.8))
     plot_lines(
         ax1,
-        mode_lines("memory", "qemu_pss_peak_kib", 1024),
-        "QEMU Total PSS Peak (lower is better)",
+        mode_lines("memory", "qemu_pss_full_mean_kib", 1024),
+        "QEMU Total PSS Mean, Full-Concurrency Window (lower is better)",
         "MiB",
         fmt="{y:.0f}",
     )
     plot_lines(
         ax2,
         [
-            (f"{focus} vs {peer}", mode_color(peer, j + 1), 1.8, "-", saving_pct_series(batches, focus, peer, "memory", "qemu_pss_peak_kib"))
+            (f"{focus} vs {peer}", mode_color(peer, j + 1), 1.8, "-", saving_pct_from_mean_series(batches, focus, peer, "memory", "qemu_pss_full_mean_kib"))
             for j, peer in enumerate(peers)
         ],
-        f"Memory Saved by {focus} vs Peer (positive = {focus} saves)",
+        f"Memory Saved by {focus} vs Peer (from mean PSS, positive = {focus} saves)",
         "%",
         fmt="{y:.1f}",
         zero_line=True,
@@ -200,17 +216,26 @@ def main():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.8))
     plot_lines(
         ax1,
-        mode_lines("", "trajectory_elapsed_sec_mean", 1),
-        "Mean Trajectory Completion Time (lower is better)",
+        mode_lines("", "trajectory_elapsed_sec_median", 1, agg="median"),
+        "Median Trajectory Time, Median of Batch Medians (lower is better)",
         "s",
         fmt="{y:.2f}",
     )
     plot_lines(
         ax2,
-        mode_lines("", "throughput_tasks_per_sec", 1),
-        "Throughput (higher is better)",
+        [
+            (
+                f"{mode} (focus)" if mode == focus else mode,
+                mode_color(mode, i),
+                2.5 if mode == focus else 1.8,
+                "-" if mode == focus else "--",
+                pooled_throughput_series(batches, mode),
+            )
+            for i, mode in enumerate(modes)
+        ],
+        "Pooled Throughput (total completed / total batch wall, higher is better)",
         "tasks/s",
-        fmt="{y:.3f}",
+        fmt="{y:.4f}",
     )
     fig.suptitle(f"2. Execution Efficiency ({focus} vs {', '.join(peers)})", fontsize=13)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
@@ -220,9 +245,9 @@ def main():
 
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
     cpu_panels = (
-        ("Host CPU Busy Mean", "host_cpu_busy_pct_mean"),
-        ("QEMU CPU Mean", "qemu_cpu_pct_mean"),
-        ("ublk Daemon CPU Mean", "ublk_cpu_pct_mean"),
+        ("Host CPU Busy (Full-Concurrency Window)", "host_cpu_busy_pct_full_mean"),
+        ("QEMU CPU (Full-Concurrency Window)", "qemu_cpu_pct_full_mean"),
+        ("ublk Daemon CPU (Full-Concurrency Window)", "ublk_cpu_pct_full_mean"),
     )
     for ax, (title, field) in zip(axes, cpu_panels):
         plot_lines(
@@ -760,8 +785,35 @@ class ReportMixin:
             for row in read_agent_rows(self.benchmark_agent_guest_metrics)
             if started <= float(row["timestamp"]) <= completed
         ]
+        concurrency = batch.get("concurrency")
+        full_rows = (
+            [
+                row
+                for row in rows
+                if int(row.get("qemu_count") or 0) == int(concurrency)
+            ]
+            if isinstance(concurrency, int) and concurrency > 0
+            else []
+        )
+        full_stat_rows = full_rows or rows
+        full_cpu = summarize_host_cpu(full_stat_rows)
+        full_used = [
+            int(row["host_mem_total_kib"]) - int(row["host_mem_available_kib"])
+            for row in full_stat_rows
+        ]
+        full_pss = [int(row.get("qemu_pss_kib") or 0) for row in full_stat_rows]
         return {
             "samples": len(rows),
+            "full_concurrency_samples": len(full_rows),
+            "host_cpu_busy_pct_full_mean": full_cpu.get("host_cpu_busy_pct_mean"),
+            "qemu_cpu_pct_full_mean": full_cpu.get("qemu_cpu_pct_mean"),
+            "ublk_cpu_pct_full_mean": full_cpu.get("ublk_cpu_pct_mean"),
+            "host_mem_used_full_mean_kib": (
+                sum(full_used) / len(full_used) if full_used else None
+            ),
+            "qemu_pss_full_mean_kib": (
+                sum(full_pss) / len(full_pss) if full_pss else None
+            ),
             **summarize_host_cpu(rows),
             **summarize_guest_cpu(agent_rows),
             "host_mem_used_peak_kib": max(
@@ -1046,12 +1098,17 @@ class ReportMixin:
             ]
             return sum(values) / len(values) if values else None
 
+        elapsed_values = [
+            float(document["elapsed_sec"])
+            for document in documents
+            if isinstance(document.get("elapsed_sec"), (int, float))
+        ]
         return {
-            "trajectory_count": sum(
-                isinstance(document.get("elapsed_sec"), (int, float))
-                for document in documents
-            ),
+            "trajectory_count": len(elapsed_values),
             "trajectory_elapsed_sec_mean": mean_of("elapsed_sec"),
+            "trajectory_elapsed_sec_median": (
+                median(elapsed_values) if elapsed_values else None
+            ),
             "first_command_to_last_command_sec_mean": mean_of(
                 "first_command_to_last_command_sec"
             ),
@@ -1078,6 +1135,7 @@ class ReportMixin:
             "trajectory_elapsed_sec_mean": (
                 total_sec / total_runs if total_runs else None
             ),
+            "trajectory_elapsed_sec_median": None,
             "first_command_to_last_command_sec_mean": None,
         }
 
@@ -1629,6 +1687,36 @@ class ReportMixin:
                     "trajectory_elapsed_sec_mean",
                 ),
                 (
+                    "trajectory_elapsed_sec_median",
+                    "",
+                    "trajectory_elapsed_sec_median",
+                ),
+                (
+                    "qemu_pss_full_mean_kib",
+                    "memory",
+                    "qemu_pss_full_mean_kib",
+                ),
+                (
+                    "host_mem_used_full_mean_kib",
+                    "memory",
+                    "host_mem_used_full_mean_kib",
+                ),
+                (
+                    "host_cpu_busy_pct_full_mean",
+                    "memory",
+                    "host_cpu_busy_pct_full_mean",
+                ),
+                (
+                    "qemu_cpu_pct_full_mean",
+                    "memory",
+                    "qemu_cpu_pct_full_mean",
+                ),
+                (
+                    "ublk_cpu_pct_full_mean",
+                    "memory",
+                    "ublk_cpu_pct_full_mean",
+                ),
+                (
                     "first_command_to_last_command_sec_mean",
                     "",
                     "first_command_to_last_command_sec_mean",
@@ -1679,12 +1767,16 @@ class ReportMixin:
                 }
                 entry = {
                     "running_peak": batch.get("running_peak"),
+                    "total": batch.get("total"),
                     "succeeded": batch.get("succeeded"),
                     "failed": batch.get("failed"),
                     "elapsed_sec": batch.get("elapsed_sec"),
                     "throughput_tasks_per_sec": batch.get("throughput_tasks_per_sec"),
                     "trajectory_elapsed_sec_mean": batch.get(
                         "trajectory_elapsed_sec_mean"
+                    ),
+                    "trajectory_elapsed_sec_median": batch.get(
+                        "trajectory_elapsed_sec_median"
                     ),
                     "first_command_to_last_command_sec_mean": batch.get(
                         "first_command_to_last_command_sec_mean"
@@ -1741,13 +1833,31 @@ class ReportMixin:
         first_summary = Path(run_dirs[modes[0]]) / "summary.json" if modes[0] in run_dirs else None
         if first_summary is not None and first_summary.is_file():
             accel = json.loads(first_summary.read_text(encoding="utf-8")).get("host", {}).get("accel", "unknown")
+        run_cfg = {}
+        run_cfg_path = Path(run_dirs[modes[0]]) / "run-config.json" if modes[0] in run_dirs else None
+        if run_cfg_path is not None and run_cfg_path.is_file():
+            run_cfg = json.loads(run_cfg_path.read_text(encoding="utf-8"))
 
         groups: dict[int, list[dict]] = {}
         for batch in comparison.get("batches") or []:
             groups.setdefault(int(batch["concurrency"]), []).append(batch)
         concs = sorted(groups)
 
-        def mean_val(conc: int, mode: str, section: str, field: str, scale: float = 1) -> float | None:
+        def agg_val(conc: int, mode: str, section: str, field: str, scale: float = 1,
+                    agg: str = "mean") -> float | None:
+            if agg == "pooled_throughput":
+                tasks_sum = 0.0
+                wall_sum = 0.0
+                for batch in groups[conc]:
+                    entry = batch.get(mode) or {}
+                    tasks = entry.get("succeeded")
+                    if tasks is None:
+                        tasks = entry.get("total") if entry.get("total") is not None else batch.get("total")
+                    wall = entry.get("elapsed_sec")
+                    if isinstance(tasks, (int, float)) and isinstance(wall, (int, float)) and wall > 0:
+                        tasks_sum += tasks
+                        wall_sum += wall
+                return tasks_sum / wall_sum if wall_sum > 0 else None
             values = []
             for batch in groups[conc]:
                 entry = batch.get(mode) or {}
@@ -1755,10 +1865,12 @@ class ReportMixin:
                 value = source.get(field)
                 if isinstance(value, (int, float)):
                     values.append(value / scale)
-            return sum(values) / len(values) if values else None
+            if not values:
+                return None
+            return median(values) if agg == "median" else sum(values) / len(values)
 
         def make_table(caption: str, unit: str, decimals: int, section: str, field: str,
-                       scale: float, kind: str) -> dict:
+                       scale: float, kind: str, agg: str = "mean") -> dict:
             headers = ["并发", *[str(mode) for mode in modes]]
             for peer in peers:
                 if kind == "throughput":
@@ -1769,40 +1881,41 @@ class ReportMixin:
                     headers.append(f"{focus} 相对 {peer} 节省")
             rows = []
             for conc in concs:
-                vals = {m: mean_val(conc, m, section, field, scale) for m in modes}
+                vals = {m: agg_val(conc, m, section, field, scale, agg) for m in modes}
                 cells = [str(conc), *[(f"{vals[m]:.{decimals}f}" if vals[m] is not None else "n/a") for m in modes]]
                 for peer in peers:
                     pv, fv = vals[peer], vals[focus]
                     if pv is None or fv is None or (kind != "cpu" and pv == 0):
                         cells.append("n/a")
                     elif kind == "throughput":
-                        diff = fv - pv
-                        if abs(diff) < 0.5 * 10 ** (-decimals):
-                            diff = 0.0
-                        pct = diff / pv * 100
+                        raw_diff = fv - pv
+                        pct = raw_diff / pv * 100
+                        diff = 0.0 if abs(raw_diff) < 0.5 * 10 ** (-decimals) else raw_diff
                         cells.append(f"{diff:+.{decimals}f} ({0.0 if abs(pct) < 0.05 else pct:+.1f}%)")
                     elif kind == "cpu":
                         diff = pv - fv
                         cells.append(f"{0.0 if abs(diff) < 0.005 else diff:+.2f}")
                     else:
-                        diff = pv - fv
-                        pct = diff / pv * 100
-                        if abs(diff) < 0.5 * 10 ** (-decimals):
-                            diff = 0.0
+                        raw_diff = pv - fv
+                        pct = raw_diff / pv * 100
+                        diff = 0.0 if abs(raw_diff) < 0.5 * 10 ** (-decimals) else raw_diff
                         cells.append(f"{diff:+.{decimals}f} ({0.0 if abs(pct) < 0.05 else pct:+.1f}%)")
                 rows.append(cells)
             return {"caption": f"{caption}（{unit}）", "headers": headers, "rows": rows}
 
         mode_list = ", ".join(modes)
+        skip_delays = run_cfg.get("skip_delays", comparison.get("skip_delays"))
+        balloon = run_cfg.get("balloon", False)
+        fpr_order = run_cfg.get("fpr_order", 6)
         meta = [
             f"评估重点：**{focus}**；对比对象：{', '.join(peers)}（模式顺序：{mode_list}）",
             f"运行目录：{'; '.join(f'`{m}`={run_dirs[m]}' for m in modes if m in run_dirs)}",
-            f"加速方式：`{accel}`；表格按并发聚合（同一并发多个批次/repeat 取均值），与下方折线图各点数值一致。",
+            f"运行配置：加速方式 `{accel}`；跳过录制等待 `{skip_delays}`；virtio-balloon `{balloon}`" + (f"（FPR order = {fpr_order}）" if balloon else ""),
+            f"表格与下方折线图各点数值一致，按并发聚合：内存/CPU 取满并发窗口均值的批次均值，平均轨迹耗时取批次均值，中位轨迹耗时取各批次中位数的中位数，吞吐取总完成任务数 / 总批次墙钟。",
             f"差值口径：内存、轨迹耗时、CPU 差值均为 **对比对象 − {focus}**，正数表示 {focus} 有收益（更省内存 / 完成更快 / CPU 更低）；吞吐提升列为 **({focus} − 对比对象) / 对比对象**，正数表示吞吐更高。",
         ]
         footer = [
-            "本报告只展开 daxfs 收益的三类核心指标；各 PSS 分量、每 VM PSS、guest 内部内存与 steal/iowait、首末命令耗时、批次墙钟、fincore 等完整字段仍保存在 `comparison.json`、各模式 `summary.json` 及 `benchmark-host-metrics.csv` 中。",
-            "内存峰值列为同一时刻总和的批次最大值（QEMU 总 PSS），未混用不同采样时刻的分量峰值。",
+            "本报告只展开 daxfs 收益的三类核心指标；各 PSS 分量、峰值内存、整批次 CPU、每 VM PSS、guest 内部内存与 steal/iowait、首末命令耗时、批次墙钟、fincore 等完整字段仍保存在 `comparison.json`、各模式 `summary.json` 及 `benchmark-host-metrics.csv` 中。",
         ]
         if accel == "tcg":
             footer.append("当前加速方式为 TCG：仅内存结构可参考，耗时与 CPU 数值不能作为性能结论。")
@@ -1811,37 +1924,38 @@ class ReportMixin:
             {
                 "title": "1. 内存节省",
                 "notes": [
-                    f"主指标为 QEMU 总 PSS 峰值（宿主上 QEMU 物理页分摊总和），跨模式公平可比；另附 Host Used（MemTotal − MemAvailable）整机参考，后者含宿主 page cache 与非 QEMU 开销。",
-                    "节省单元格为「差值 MiB (节省百分比)」，括号内为相对对比对象的百分比。",
+                    f"统计窗口为批次内全部 `qemu_count == 并发数` 的采样点（满并发窗口）：QEMU 总 PSS 取窗口内均值再对批次取均值，避开启动爬升与部分 VM 提前退出的占空比偏差；Host Used（MemTotal − MemAvailable）同样取满并发窗口均值，含宿主缓存与非 QEMU 开销，仅作参考。",
+                    "节省单元格为「差值 MiB (节省百分比)」，括号内为相对对比对象的百分比；右图内存节省百分比由同一条均值序列计算，与表格一致。",
                 ],
                 "tables": [
-                    make_table("QEMU 总 PSS 峰值", "MiB", 1, "memory", "qemu_pss_peak_kib", 1024, "diff"),
-                    make_table("Host Used 峰值参考（MemTotal − MemAvailable）", "MiB", 1, "memory", "host_mem_used_peak_kib", 1024, "diff"),
+                    make_table("QEMU 总 PSS 均值（满并发窗口）", "MiB", 1, "memory", "qemu_pss_full_mean_kib", 1024, "diff"),
+                    make_table("Host Used 均值参考（MemTotal − MemAvailable，满并发窗口）", "MiB", 1, "memory", "host_mem_used_full_mean_kib", 1024, "diff"),
                 ],
                 "chart": ("memory-savings.svg", f"{focus} 内存节省随并发变化"),
             },
             {
                 "title": "2. 执行效率",
                 "notes": [
-                    "平均轨迹完成时间 = 批次内各任务 `elapsed_sec` 均值（含沙箱创建与清理），再对同并发批次取均值；developer bench 下取 `trajectory-latency.csv` 完成运行加权均值。",
-                    "节省单元格为「缩短秒数 (百分比)」；吞吐为完成任务数 / 批次耗时（tasks/s），提升列正数表示吞吐更高。",
+                    "平均轨迹完成时间 = 批次内各任务 `elapsed_sec` 均值（含沙箱创建与清理）再对批次取均值；中位轨迹完成时间 = 各批次任务 `elapsed_sec` 中位数的中位数，抗单任务长尾毛刺。developer bench 下轨迹耗时无逐任务中位数时显示 n/a。",
+                    "聚合吞吐 = 同并发各批次总完成任务数 / 总批次墙钟（避免单批墙钟突刺把单批 tps 均值拉偏）；提升列正数表示 daxfs 吞吐更高。",
                 ],
                 "tables": [
                     make_table("平均轨迹完成时间，越小越好", "s", 2, "", "trajectory_elapsed_sec_mean", 1, "diff"),
-                    make_table("吞吐，越大越好", "tasks/s", 3, "", "throughput_tasks_per_sec", 1, "throughput"),
+                    make_table("中位轨迹完成时间（批次中位数的中位数），越小越好", "s", 2, "", "trajectory_elapsed_sec_median", 1, "diff", agg="median"),
+                    make_table("聚合吞吐（总完成任务数 / 总批次墙钟），越大越好", "tasks/s", 4, "", "", 1, "throughput", agg="pooled_throughput"),
                 ],
                 "chart": ("execution-efficiency.svg", f"{focus} 执行效率随并发变化"),
             },
             {
                 "title": "3. CPU 占用",
                 "notes": [
-                    "均为批次内均值，以整机 CPU 容量为分母（0–100%），Host、QEMU、ublk daemon 三表同分母。",
+                    "统计窗口为批次内采样时 `qemu_count == 并发数` 的样本区间，按 jiffies 增量加权平均（分母为整机 CPU 容量 0–100%），排除部分 VM 已退出后的长尾空等窗口对 CPU 均值的稀释。",
                     f"「相对 X 少占」为 `X CPU% − {focus} CPU%` 的百分点差（pp），正数表示 {focus} CPU 占用更低。",
                 ],
                 "tables": [
-                    make_table("Host CPU busy 均值", "%", 2, "cpu", "host_cpu_busy_pct_mean", 1, "cpu"),
-                    make_table("QEMU CPU 均值（占整机）", "%", 2, "cpu", "qemu_cpu_pct_mean", 1, "cpu"),
-                    make_table("ublk daemon CPU 均值（占整机）", "%", 2, "cpu", "ublk_cpu_pct_mean", 1, "cpu"),
+                    make_table("Host CPU busy（满并发窗口）", "%", 2, "cpu", "host_cpu_busy_pct_full_mean", 1, "cpu"),
+                    make_table("QEMU CPU（满并发窗口，占整机）", "%", 2, "cpu", "qemu_cpu_pct_full_mean", 1, "cpu"),
+                    make_table("ublk daemon CPU（满并发窗口，占整机）", "%", 2, "cpu", "ublk_cpu_pct_full_mean", 1, "cpu"),
                 ],
                 "chart": ("cpu-usage.svg", f"{focus} CPU 占用随并发变化"),
             },

@@ -44,6 +44,8 @@ class StageMixin:
             "lower": self.lower_fs,
             "upper_pmem": self.mode == "pmem",
             "backing_pmem": self.mode == "daxfs",
+            "balloon": self.balloon,
+            "fpr_order": self.fpr_order,
             "accel": self.accel,
             "guest_arch": guest_arch().name,
             "memory": self.memory,
@@ -93,6 +95,9 @@ class StageMixin:
                 "total_multiplier", self.total_multiplier
             )
             self.bench_kind = saved.get("bench_kind", self.bench_kind)
+            self.balloon = saved.get("balloon", self.balloon)
+            self.fpr_order = saved.get("fpr_order", self.fpr_order)
+            self.skip_delays = saved.get("skip_delays", self.skip_delays)
             if not (self.only_stems or self.limit) and saved.get("stems"):
                 self.selected_stems = list(saved["stems"])
                 self.template = self.profile.default_template_label(self, self.mode)
@@ -136,6 +141,9 @@ class StageMixin:
                     "accel": self.accel,
                     "customize": str(self.customize) if self.customize else None,
                     "stems": self.selected_stems,
+                    "balloon": self.balloon,
+                    "fpr_order": self.fpr_order,
+                    "skip_delays": self.skip_delays,
                 }
                 mismatches = {
                     key: {"saved": saved_ab.get(key), "current": value}
@@ -165,6 +173,10 @@ class StageMixin:
                 self.selected_stems = list(saved["stems"])
             if self.requested_stage == "report" and "skip_delays" in saved:
                 self.skip_delays = saved["skip_delays"]
+            if self.requested_stage == "report" and "balloon" in saved:
+                self.balloon = saved["balloon"]
+            if self.requested_stage == "report" and "fpr_order" in saved:
+                self.fpr_order = saved["fpr_order"]
             self.template = self.profile.default_template_label(self, self.mode)
             current = self.configuration()
             ignored = {
@@ -897,6 +909,9 @@ class StageMixin:
             ]
         )
         command.append("--skip-delays" if self.skip_delays else "--keep-delays")
+        command.extend(["--fpr-order", str(self.fpr_order)])
+        if self.balloon:
+            command.append("--balloon")
         for stem in self.selected_stems:
             command.extend(["--only", stem])
         if self.memory_override is not None:
@@ -937,6 +952,9 @@ class StageMixin:
                 "disk": self.disk,
                 "accel": self.accel,
                 "customize": str(self.customize) if self.customize else None,
+                "balloon": self.balloon,
+                "fpr_order": self.fpr_order,
+                "skip_delays": self.skip_delays,
             }
             mismatches = [
                 key for key, value in expected.items() if saved.get(key) != value
@@ -989,6 +1007,9 @@ class StageMixin:
                     "accel": self.accel,
                     "customize": str(self.customize) if self.customize else None,
                     "stems": self.selected_stems,
+                    "balloon": self.balloon,
+                    "fpr_order": self.fpr_order,
+                    "skip_delays": self.skip_delays,
                 },
                 indent=2,
             )

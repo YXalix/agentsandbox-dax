@@ -32,6 +32,8 @@ class TemplateSpec:
     lower: str
     upper_pmem: bool = False
     backing_pmem: bool = False
+    balloon: bool = False
+    fpr_order: int = 6
     overlay_pool: str | None = None
     customize: Path | None = None
     stem: str | None = None
@@ -60,6 +62,7 @@ class TemplateSpec:
             "accel": accel,
             "upper_pmem": self.upper_pmem,
             "backing_pmem": self.backing_pmem,
+            "balloon": self.balloon,
         }
 
     def meta_mismatches(self, meta: dict, accel: str) -> list[str]:
@@ -68,6 +71,8 @@ class TemplateSpec:
             actual = bool(meta.get(key)) if isinstance(value, bool) else meta.get(key)
             if actual != value:
                 mismatches.append(key)
+        if self.balloon and meta.get("fpr_order", 6) != self.fpr_order:
+            mismatches.append("fpr_order")
         if self.mode == "daxfs" and self.overlay_pool is not None:
             argv = (meta.get("build") or {}).get("argv") or []
             pool = argv_value(argv, "--overlay-pool")
@@ -104,6 +109,8 @@ class TemplateSpec:
             command.append("--upper-pmem")
         if self.backing_pmem:
             command.append("--backing-pmem")
+        if self.balloon:
+            command.extend(["--balloon", "--fpr-order", str(self.fpr_order)])
         if self.mode == "daxfs" and self.overlay_pool is not None:
             command.extend(["--overlay-pool", self.overlay_pool])
         return command

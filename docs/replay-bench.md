@@ -31,6 +31,7 @@ runner 代码与报告生成模块，模板、轨迹、image map、采样与 A/B
 | 默认模式 / ab 默认模式 | `pmem` / `ublk,pmem` | `daxfs` / `ublk,daxfs` |
 | daxfs 构建参数 | `--lower erofs --backing-pmem`（overlay pool 用 asdax 默认） | `--lower erofs --backing-pmem --overlay-pool <manifest 值>` |
 | ublk / pmem 构建参数 | ublk `--lower ext4`；pmem `--lower erofs --upper-pmem` | 同左（可用 `--customize` 覆盖默认 customize） |
+| virtio-balloon / FPR（QEMU） | 默认关闭；加 `--balloon` 开启，`--fpr-order` 默认 6 | 同左 |
 | 默认 customize | `dev/osworld-customize-rootfs.sh`（去 swap、放宽桌面/prepare 超时） | 无（`--customize` 或 `SWB_CUSTOMIZE` 指定） |
 | 默认 guest 资源 | 4G / smp 2 / disk 8G | memory 取 manifest（默认 4G）/ smp 2 / disk 20G |
 | 默认 bench 子命令 | `--bench-kind bench` | `--bench-kind developer` |
@@ -44,6 +45,15 @@ overlay 池。`--overlay-pool` 决定 overlay 池大小（`mkdaxfs -O`），即�
 按写入量配置——SWE-bench 沿用 `manifest.json` 逐条目的 `overlay_pool`（2G/4G），避免工具链构建
 ENOSPC。`dev/replay.py`（跨模式逐步对拍 rc/stdout/stderr）和 `dev/swb-templates.py` 构建 `daxfs`
 模板时同样带 `--backing-pmem`。
+
+`--balloon`（环境变量 `BALLOON=1`）仅在 QEMU 下有效（`asdax template build --balloon` 显式拒绝 Firecracker）：
+QEMU 启动参数增加固定 PCI 槽位的 `virtio-balloon-pci,id=balloon0,free-page-reporting=on`
+（x86 `addr=0x7`、arm64 `addr=0x6`，紧跟 agent vsock 槽位之后），内核 cmdline 追加
+`page_reporting.page_reporting_order=<fpr_order>`（默认 6，即按 2^6=64 页=256 KiB 块起报，覆盖驱动默认的 5；
+`--fpr-order` / `FPR_ORDER` 可配，范围 0–10）。只启用 free page reporting 让 guest 主动上报空闲页，
+asdax 不做 balloon inflation，因此 guest `MemTotal` 不变。依赖 QEMU 补丁 `0003` 才能在沙箱的
+`share=off,readonly=on` 内存后端上真正释放 COW 页。默认模板名自动加 `-balloon` 后缀（如
+`osworld-smoke-balloon`、`osworld-smoke-daxfs-balloon`），不覆盖无 balloon 模板；`--template` 显式给全名时按原名使用。
 
 ## 快速开始
 
@@ -158,9 +168,9 @@ sudo -E python3 dev/osworld-smoke.py --stage ab "$S" \
 
 `ab` 模板复用（`template_status`）：对 `--ab-modes` 每个模式检查该模式所需**全部** `TemplateSpec`：
 - 模板目录必要文件齐全（daxfs 还需 `region.raw`+`backing.img`）；
-- `meta.json` 的 `mode/memory_mib/smp/disk/accel/upper_pmem/backing_pmem` 与 spec 一致，daxfs 的
-  `meta.build.argv` 里 `--overlay-pool` 也与 spec 一致（所以旧的非 backing-pmem `swb-*` daxfs 模板
-  会被自动识别并重建）；
+- `meta.json` 的 `mode/memory_mib/smp/disk/accel/upper_pmem/backing_pmem/balloon` 与 spec 一致（balloon 开启时
+  `fpr_order` 也须一致），daxfs 的 `meta.build.argv` 里 `--overlay-pool` 也与 spec 一致（所以旧的非
+  backing-pmem `swb-*` daxfs 模板会被自动识别并重建）；
 - `snapshot.vmstate` 不旧于 `build/kernel/Image` 与 `build/bin/<guest 架构 QEMU>`；
 - 若 `R/<mode>/run-config.json` 已存在，关键配置一致。
 全部满足直接复用；`--rebuild` 强制重建模板并连带清理旧 bench，`--force` 只清理重跑 bench。
@@ -174,19 +184,26 @@ sudo -E python3 dev/osworld-smoke.py --stage ab "$S" \
   沿用统一减法 `基线 − 实验组`，因此**负值才表示实验组吞吐更高**。比较吞吐请直接看各模式绝对值
   或带 `+/-` 读 savings 符号，不要套用「正数=省资源」的直觉。
 - 精简对比报告（`comparison.md` / `comparison.html`）：聚焦 **daxfs 相对其它模式（ublk/pmem）的收益**，
-  只展开三节——1. 内存节省（QEMU 总 PSS 峰值为主指标，Host Used 参考）、2. 执行效率（平均轨迹完成
-  时间 + 吞吐）、3. CPU 占用（Host CPU busy、QEMU CPU、ublk daemon CPU 均值）；表格按并发聚合
-  （同并发多批次取均值），每节配一张对应折线图：`memory-savings.svg`、`execution-efficiency.svg`、
-  `cpu-usage.svg`，`comparison.html` 自包含内嵌 SVG。`comparison.json`（schema 2.0，仍以 `modes[0]`
-  为基线算 savings）与各模式 `summary.json` 保留全部字段供细查。developer 模式下若存在单组
-  suite `index.html` 链接仍在各模式 `summary.md` 中给出。
+  只展开三节，每节配一张对应折线图（`memory-savings.svg`、`execution-efficiency.svg`、
+  `cpu-usage.svg`），`comparison.html` 自包含内嵌 SVG，表格与折线图各点数值严格一致：
+  1. **内存节省**：主指标为满并发窗口（批次内采样时 `qemu_count == 并发数` 的样本点）内 QEMU 总 PSS 的均值，
+     再对同并发各批次取均值；附同窗口 Host Used（`MemTotal − MemAvailable`）均值参考。折线右图的节省 %
+     由同一组均值序列计算。批次内同时保存峰值字段（`qemu_pss_peak_kib` 等）供 `comparison.json` 使用。
+  2. **执行效率**：平均轨迹完成时间（各批次任务 `elapsed_sec` 均值的批次均值）、中位轨迹完成时间
+     （各批次任务 `elapsed_sec` 中位数的中位数，抗单任务长尾毛刺）、聚合吞吐（同并发 `Σ 完成任务数 / Σ 批次墙钟`，
+     避免单批墙钟突刺造成单批 tps 均值非线性失真）。折线图画中位轨迹时间与聚合吞吐。
+  3. **CPU 占用**：Host CPU busy、QEMU CPU、ublk daemon CPU 均只取满并发窗口（`qemu_count == 并发数` 的样本区间）
+     内累计 jiffies 的加权均值，排除部分 VM 已提前退出后空等拖尾窗口对 CPU 均值的稀释。
+  - 报告 meta 行会标明 `skip_delays` 与 `balloon`（及 `fpr_order`），来自 `run-config.json`；差值方向不变
+    （对比对象 − daxfs，正数为收益；吞吐为相对提升 %）。`comparison.json`（schema 2.0，仍以 `modes[0]`
+    为基线算 savings）与各模式 `summary.json` 保留全部字段（含整窗峰值/均值、满员窗口均值与中位数）供细查。
 
 ## 参数与环境变量优先级
 
 命令行显式参数 > 通用 `REPLAYBENCH_<SUFFIX>` > profile 前缀环境变量（OSWorld 为 `OSWORLD_<SUFFIX>`，
 SWE-bench 为 `SWB_<SUFFIX>`）> profile 默认值。
 
-支持的后缀：`MODE`、`AB_MODES`、`TEMPLATE`、`TRACES_DIR`、`IMAGE`（仅 OSWorld）、`CUSTOMIZE`
+支持的后缀：`MODE`、`AB_MODES`、`TEMPLATE`、`TRACES_DIR`、`IMAGE`（仅 OSWorld）、`BALLOON`、`FPR_ORDER`、`CUSTOMIZE`
 （设为 `""` 关闭默认 customize）、`REBUILD=1`、`MEMORY`、`SMP`、`DISK`、`BENCH_KIND`、
 `PORT_RANGE`、`API_PORT`、`REQUEST_TIMEOUT_SEC`（默认 300）、`COMMAND_TIMEOUT_SEC`
 （OSWorld 默认 600 / SWE-bench 默认 900）、`GUEST_SAMPLE_INTERVAL_SEC`（默认 0.5）、
