@@ -1,1 +1,0 @@
-../tracebench/customize/osworld-rootfs.sh

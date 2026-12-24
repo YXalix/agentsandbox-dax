@@ -180,7 +180,7 @@ def check_datasets():
     class Args:
         memory = "4G"
         vcpus = 2
-        customize = "/x/osworld-customize-rootfs.sh"
+        customize = "/x/osworld-rootfs.sh"
 
     spec = parse_backend_spec("daxfs")
     n1 = template_name_for(spec, Args, img, "8G", k_stem_a, "64M")

@@ -205,8 +205,7 @@
 - `asdax template build --image ... --customize <脚本>` 在解层后、`mkfs` 前对暂存 rootfs 执行（`$1` 为
   rootfs 路径；脚本路径+内容纳入 lower 缓存键）。OSWorld 镜像自带 4.4 GiB `/swapfile`：pmem overlayfs 下
   `swapon` 会全量 copy-up 进 upper 堵死启动；构建 OSWorld 模板用保留的
-  `tracebench/customize/osworld-rootfs.sh` 去 swap、mask `swapfile.swap`、放宽桌面/prepare 等待到 300 s
-  （`dev/osworld-customize-rootfs.sh` 留了同名 symlink，供旧 OSWorld 模板 meta.json `build.argv` 重放）。
+  `tracebench/customize/osworld-rootfs.sh` 去 swap、mask `swapfile.swap`、放宽桌面/prepare 等待到 300 s。
 
 ## 验证入口
 - `make smoke`（免 root 快集）/ `make smoke-all`（追加 root 集）= `python3 -m lab test [--all]`；单套

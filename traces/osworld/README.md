@@ -26,5 +26,4 @@ python3 -m tracebench --dataset osworld --all-traces --backends daxfs,pmem,ublk 
 - `image-map.json`：历史 18 条轨迹到 `osworld` 模板名的映射记录（数据文件）。
 
 `tracebench/customize/osworld-rootfs.sh` 是 `tracebench` OSWorld 场景默认使用的 rootfs 定制脚本（去除镜像
-自带 `/swapfile`、放宽桌面/prepare 等待到 300 s）；`dev/osworld-customize-rootfs.sh` 保留了指向它的符号
-链接，因此旧 OSWorld 模板 `meta.json` 的 `build.argv` 仍可被 `make rebuild-templates` 重放。
+自带 `/swapfile`、放宽桌面/prepare 等待到 300 s）。
