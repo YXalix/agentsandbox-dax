@@ -996,6 +996,7 @@ pub fn list(cfg: &Config, json: bool) -> Result<()> {
         .unwrap_or_default();
     names.sort();
     let mut rows = Vec::new();
+    let mut table_rows = Vec::new();
     let mut listed = 0;
     for name in &names {
         // A leftover of an interrupted or ancient build must not hide the
@@ -1035,16 +1036,30 @@ pub fn list(cfg: &Config, json: bool) -> Result<()> {
                 "build": &meta.build,
             }));
         } else {
-            println!(
-                "{:<24} {:<6} {:<11} mem {:>5} MiB  smp {}  {:<3}  snapshot {:>6} MiB",
-                name,
-                meta.mode.name(),
-                meta.vmm.name(),
-                meta.memory_mib,
-                meta.smp,
-                meta.accel.name(),
-                snapshot >> 20,
-            );
+            table_rows.push(vec![
+                meta.name.clone(),
+                meta.mode.name().to_string(),
+                match meta.vmm {
+                    Vmm::Firecracker => "fc",
+                    other => other.name(),
+                }
+                .to_string(),
+                meta.memory_mib.to_string(),
+                meta.smp.to_string(),
+                meta.accel.name().to_string(),
+                if meta.balloon {
+                    meta.fpr_order.to_string()
+                } else {
+                    "-".to_string()
+                },
+                (snapshot >> 20).to_string(),
+                if snapshot_fresh(cfg, &meta) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .to_string(),
+            ]);
         }
         listed += 1;
     }
@@ -1057,8 +1072,54 @@ pub fn list(cfg: &Config, json: bool) -> Result<()> {
             "no usable templates in {} (see warnings above)",
             cfg.templates().display()
         );
+    } else {
+        print!(
+            "{}",
+            table(
+                &[
+                    "NAME", "MODE", "VMM", "MEM", "SMP", "ACCEL", "FPR", "SNAP", "FRESH",
+                ],
+                &table_rows,
+                &[3, 4, 6, 7],
+            )
+        );
     }
     Ok(())
+}
+
+/// Fixed-width table sized to its widest cell; `right` lists 0-based columns
+/// aligned right (numeric). Lines have no trailing blanks.
+fn table(headers: &[&str], rows: &[Vec<String>], right: &[usize]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate().take(widths.len()) {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    let mut out = String::new();
+    let format_row = |cells: Vec<String>| -> String {
+        let mut line = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                line.push_str("  ");
+            }
+            if right.contains(&i) {
+                line.push_str(&format!("{:>w$}", cell, w = widths[i]));
+            } else {
+                line.push_str(&format!("{:<w$}", cell, w = widths[i]));
+            }
+        }
+        while line.ends_with(' ') {
+            line.pop();
+        }
+        line.push('\n');
+        line
+    };
+    out.push_str(&format_row(headers.iter().map(|h| h.to_string()).collect()));
+    for row in rows {
+        out.push_str(&format_row(row.clone()));
+    }
+    out
 }
 
 /// Delete templates together with what they hold: the ublk devices they share
@@ -1559,6 +1620,27 @@ mod tests {
         list(&cfg, true).unwrap();
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn table_aligns_long_names_and_right_aligns_numbers() {
+        let headers = ["NAME", "MODE", "MEM (MIB)"];
+        let rows = vec![
+            vec!["short".to_string(), "pmem".to_string(), "1024".to_string()],
+            vec![
+                "a-very-long-template-name-0123456789".to_string(),
+                "daxfs".to_string(),
+                "4096".to_string(),
+            ],
+        ];
+        let expected = [
+            "NAME                                  MODE   MEM (MIB)",
+            "short                                 pmem        1024",
+            "a-very-long-template-name-0123456789  daxfs       4096",
+        ]
+        .join("\n")
+            + "\n";
+        assert_eq!(table(&headers, &rows, &[2]), expected);
     }
 
     /// A shell blocked on stdin with `flag path` on its command line, stopped
