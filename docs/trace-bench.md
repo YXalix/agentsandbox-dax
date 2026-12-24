@@ -18,7 +18,8 @@
 ## 设计解耦
 
 代码位于仓库根目录的 `tracebench/` Python 包，不依赖 `lab/` 或外部 `agent-workload-benchmark-suite`
-runner 代码：
+runner 代码。asdax 模板新鲜度与复用由 `asdax` 自身判定，沙箱 pid 与 VMA 角色由 `asdax` 写出的
+`state/sandboxes/<sid>/asdax.json` 直接提供：
 
 - `datasets.py`：数据集 Profile（轨迹池目录解析、默认轨迹子集、镜像/内存/vCPU/disk/overlay-pool/customize
   默认值、共享模板 key、工作量类型标签）。新增数据集只需在这里注册一个 `DatasetSpec` 并在验收处加钩子。
@@ -30,10 +31,11 @@ runner 代码：
 - `proc.py`：纯宿主机 `/proc/<pid>/{stat,status,smaps}` 采样。主进程以普通用户运行；遇到 root 拥有的
   VMM `smaps` 或 picobox `HUGE_PAGES` 分配计数时，复用**一个**常驻 `sudo -n python3` 采样助手批量读取，
   跑完即关。绝不在 guest 内执行任何采样命令。
-- `e2b_worker.py`：只在子进程里 import `e2b`（2.46.0，自动探测带 e2b 的 Python，或用 `--e2b-python`
-  指定），主进程保持纯标准库。asdax 不支持 `Sandbox.connect`，asdax 会话在 worker 内用
-  `Sandbox.create(template=...)` 建沙箱后直接 `commands.run`；AgentENV 会话走 `/sandboxes-cold` +
-  `Sandbox.connect`；picobox 会话走 `pbox run` / `pbox exec` CLI。
+- `agent_client.py`：纯标准库 guest agent 客户端，经 `asdax serve` 的 `POST /sandboxes/{id}/agent` 中继
+  收发 agent 帧（`EXEC`/`O`/`E`/`RC`，超时由 guest agent 杀进程组并回 `rc=124`）。asdax 会话用它建沙箱
+  （`POST /sandboxes`）和执行每步命令，**不需要安装 `e2b` Python 包，也不起 E2B worker 子进程**。
+- `e2b_worker.py`：只服务 AgentENV 后端，在子进程里 import `e2b`（2.46.0，`--e2b-python` 指定解释器），
+  AgentENV 会话走 `/sandboxes-cold` + `Sandbox.connect`；picobox 会话走 `pbox run` / `pbox exec` CLI。
 - `report.py`：自包含 SVG 绘图与 HTML 渲染，调 `rsvg-convert -z 2` 输出 2x PNG；可离线 `--report-only` 重出。
 
 ## 沙箱规格对齐与后端规格语法
@@ -46,13 +48,13 @@ runner 代码：
 
 | 维度 | `swe-bench`（默认） | `osworld`（`--dataset osworld`） |
 | --- | --- | --- |
-| 轨迹目录与池 | `traces/swe-bench/replays/`（55 条） | `traces/osworld/dataset.yaml` `trajectory_dirs` 按宿主架构选 `replays-x86` / `replays-arm`（各 18 条） |
+| 轨迹目录与池 | `traces/swe-bench/replays/`（55 条） | `traces/osworld/manifest.json` 的 `trajectory_dirs` 按宿主架构选 `replays-x86` / `replays-arm`（各 18 条） |
 | 默认轨迹子集 | 干净 5 条（`--all-traces` 跑全池） | 步数分布不同的 5 条非 arch_specific 轨迹（`--all-traces` 跑该池全部 18 条） |
 | OCI 镜像来源 | 逐条 `manifest.trajectories.<stem>.image` | `manifest.images["x86_64"]`（或 `aarch64`），所有轨迹共享；`--image` 可覆盖 |
 | 默认内存 / vCPU | 4G / 1 vCPU | 4G / manifest `smp`（2 vCPU） |
 | 默认 disk | 20G | manifest `disk`（8G） |
 | 默认 `--command-timeout` | 300 s | 600 s（`prepare.sh` 等桌面就绪最长 300 s） |
-| `--customize` | 默认无 | 默认 `dev/osworld-customize-rootfs.sh`（去 swap、放宽桌面/prepare 超时；传 `--customize ''` 关闭） |
+| `--customize` | 默认无 | 默认 `tracebench/customize/osworld-rootfs.sh`（去 swap、放宽桌面/prepare 超时；传 `--customize ''` 关闭） |
 | daxfs `overlay_pool` | 逐条 manifest（2G/4G），默认兜底 4G | 默认 64M（与 asdax 默认一致）；`--overlay-pool` 可覆盖 |
 | asdax 模板粒度 | 每条轨迹每后端 1 个模板 | 同一镜像每后端共享 1 个模板（键名 `osworld`，避免 18 次重复构建） |
 | 录制延迟默认 | 跳过（`--keep-delays` 开启） | 跳过（`--keep-delays` 开启；注意 OSWorld 每条轨迹原始 `delay_time` 总和约 400–838 秒） |
@@ -70,7 +72,7 @@ asdax VM 模板恢复快照后是完整 OSWorld systemd 桌面环境，GUI 轨�
 | `ublk` | asdax `ublk` 模式（单层 ext4 COW rootfs，AgentENV 风格基线），`--lower ext4` |
 | `'asdax:<mode>?k=v&...'` | 自定义 asdax 参数。`mode` ∈ `daxfs/pmem/ublk`；可选键：`vmm`（`qemu`/`firecracker`）、`backing_pmem`（0/1）、`upper_pmem`（0/1，仅 pmem）、`balloon`（0/1）、`fpr_order`（默认 6）、`lower`（`ext4`/`erofs`）、`label`（自定义图例标签，≤40 字符） |
 | `agentenv` | AgentENV 基线（需外部 AgentENV server 已在运行，默认读 `~/.config/aenv/credentials` 或 `--aenv-url`） |
-| `picobox` | 本机 picobox（`pbox` CLI，默认自动探测 `../picobox/target/release/pbox` 或 `/home/nashzhou/code/picobox/target/release/pbox`；缺镜像时自动用 `regctl` + `pbox load` 导入） |
+| `picobox` | 本机 picobox（`pbox` CLI，默认自动探测 `../picobox/target/release/pbox` 或 `PATH` 上的 `pbox`；缺镜像时自动用 `regctl` + `pbox load` 导入） |
 
 不带 `label=` 的自定义 asdax 标签自动生成（例如 `asdax:daxfs?vmm=firecracker` → `daxfs-fc`，
 `daxfs?backing_pmem=0` → `daxfs-nobp`，加 `balloon=1` 追加 `-bln`）。同一批次内标签必须唯一；
@@ -83,10 +85,13 @@ asdax VM 模板恢复快照后是完整 OSWorld systemd 桌面环境，GUI 轨�
 - 模板构建在 `asdax serve` 启动前**串行**完成（避免并发 `template build` 争用 ublk daemon），构建时复用
   `build/state/cache` 的 OCI/lower 缓存。命中缓存时单个模板约数秒到十几秒；首次拉新 SWR 镜像时只有
   首次下载较慢。OSWorld 同一后端的所有选中轨迹共用一个模板，只建一次。
-- 复用前校验 `meta.json` 关键字段、`build.argv` 中的 `--customize` / `--overlay-pool` 与快照新鲜度
-  （`snapshot.vmstate` 新于 `build/kernel/Image` 与对应 VMM 二进制）；`--rebuild-templates` 强制
-  `--force` 重建。也可运行 `make rebuild-templates` 重放记录参数。
-- asdax 会话的沙箱命令执行用 E2B SDK 经 envd 通道；VMM PID 直接读 `build/state/sandboxes/<sid>/{qemu,firecracker}.pid`。
+- 复用由 `asdax template build --if-fresh --json` 在 Rust 侧判定：已存在模板记录的 `build.argv` 与本次
+  参数生成的规范化 argv 完全一致，且 `snapshot.vmstate` 新于 `kernel`、模板自身架构/VMM 对应二进制与
+  `--customize` 脚本时才复用（复用时不启动 ublk daemon、不删目录）；否则带 `--force` 重建。
+  `--rebuild-templates` 跳过 `--if-fresh` 强制重建。也可运行 `make rebuild-templates` 重放记录参数。
+- asdax 沙箱用 `POST /sandboxes` 创建、命令经 `POST /sandboxes/{id}/agent` guest agent 中继执行（超时
+  `rc=124`、`timed_out=true`；非 `--user root` 时用 `su` 包装）。VMM PID 与 VMA 角色直接读沙箱目录
+  `asdax.json`（`pid`、`ram`、`shared_file`、`priv_pmem`）。
 
 ## 指标口径（重要）
 
@@ -116,9 +121,9 @@ asdax VM 模板恢复快照后是完整 OSWorld systemd 桌面环境，GUI 轨�
     阴影带就是跨沙箱共享的文件页收益），另附 `HUGE_PAGES` 逻辑分配 `guest RAM alloc` 虚线（显示 give-back
     回收，逻辑分配下降但宿主未立即回收时 RSS 与 alloc 会背离）。
   - **agentenv**：只画总 RSS（其 guest RAM RSS 与总 RSS 一致，不重复拆两条线）。
-  - **asdax**：guest RAM RSS（`ublk-pool/<id>` 后端为 `memory.raw` 的 loop 设备映射）、共享只读文件/pmem
-    RSS 与 PSS（`rootfs.erofs` lower 或 daxfs `backing.img`）、可写 pmem RSS（daxfs `region-ublk.id` COW
-    region / `--upper-pmem` upper，非零时显示）、其余 VMM 自身 RSS。分类互不重叠且加起来严格等于总 RSS。
+  - **asdax**：guest RAM RSS（`asdax.json` 的 `ram` 角色映射）、共享只读文件/pmem RSS 与 PSS（`shared_file`
+    角色，如 `rootfs.erofs` lower 或 daxfs `backing.img`）、可写 pmem RSS（`priv_pmem` 角色，daxfs COW region
+    或 `--upper-pmem` upper）、其余 VMM 自身 RSS。分类互不重叠且加起来严格等于总 RSS。
     ublk 模式 rootfs 走 virtio-blk，其 page cache 在宿主内核而不在 QEMU RSS 里，因此看 ublk 必须同时
     参考 Figure 3(a) 与宿主内存增量。
 
@@ -250,15 +255,16 @@ swe-runs/<run-name>/
 
 ```bash
 python3 -m tracebench.selftest
+# 或随免 root 回归一起跑：python3 -m lab test tracebench-selftest
 ```
 
 ## 依赖与常见问题
 
 - `make artifacts release` 已跑过（`target/release/asdax`、`build/kernel/Image`、`build/initramfs.cpio.gz`、
   `build/bin/qemu-system-x86_64` 或 `build/bin/firecracker`、`build/bin/regctl`、`build/bin/asdax-ublk-daemon`）。
-- Python 侧：主进程 Python ≥3.11（`tomllib`），本机装有 Python 环境可 `import e2b==2.46.0`（自动找外部
-  venv 或 `sys.executable`，找不到时用 `--e2b-python` 指定）。出 PNG 需要 `rsvg-convert`；没有时仍输出
-  HTML 与 SVG。
+- Python 侧：主进程 Python ≥3.11（`tomllib`）且**只需标准库**。只有跑 `--backends agentenv` 时才需要能
+  `import e2b==2.46.0` 的 Python（默认 `sys.executable` / `PATH` 上的 `python3`，可用 `--e2b-python` 指定）。
+  出 PNG 需要 `rsvg-convert`；没有时仍输出 HTML 与 SVG。
 - `sudo -n` 必须可用。`asdax serve` 以 root 在 `build/state` 运行并监听自动分配的空闲端口（可用
   `--asdax-port` 固定、`--asdax-port-range` 改 hostfwd 端口段，默认 `24600-25600`），收到 SIGTERM 会先
   销毁全部沙箱再退出；脚本退出时会清理自己启动的 serve。不要与另一个正在使用同一 `state-dir` 的

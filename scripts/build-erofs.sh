@@ -5,7 +5,7 @@ set -euo pipefail
 VERSION="${EROFS_VERSION:-1.9.4}"
 # Per-version archive digests (recorded from the official GitHub tag
 # archives, cross-checked between the github.com and codeload endpoints).
-# 1.9.4 is the default (adds --xattr-inode-digest for dev/ishare-smoke.sh);
+# 1.9.4 is the default (adds --xattr-inode-digest for the erofs-ishare suite);
 # 1.8.9 stays pinned for anyone needing the older mkfs via EROFS_VERSION.
 # Unknown versions require EROFS_SHA256 explicitly.
 case "$VERSION" in

@@ -309,6 +309,15 @@ pub struct BuildArgs {
     /// Replace an existing template with the same name
     #[arg(long)]
     pub force: bool,
+
+    /// Reuse an existing template when its recorded build arguments match
+    /// and its snapshot is newer than the kernel, VMM and customize script
+    #[arg(long)]
+    pub if_fresh: bool,
+
+    /// Print the outcome as one JSON object on stdout
+    #[arg(long)]
+    pub json: bool,
 }
 
 impl BuildArgs {
@@ -327,7 +336,109 @@ pub struct DeleteArgs {
     pub names: Vec<String>,
 }
 
-fn validate_build(args: &BuildArgs) -> Result<()> {
+/// Only what this particular template build actually uses.
+pub fn check_tools(cfg: &Config, args: &BuildArgs) -> Result<()> {
+    let mut items: Vec<(&str, &Path)> = Vec::new();
+    if args.image.is_some() {
+        items.push(("regctl", cfg.regctl.as_path()));
+    }
+    if args.lower_fs() == LowerFs::Erofs {
+        items.push(("mkfs.erofs", cfg.mkfs_erofs.as_path()));
+    }
+    if args.mode == Mode::Daxfs {
+        items.push(("mkdaxfs", cfg.mkdaxfs.as_path()));
+    }
+    match args.vmm {
+        Vmm::Qemu => {
+            let qemu = qemu_path_for(cfg, GuestArch::current());
+            anyhow::ensure!(
+                qemu.is_file(),
+                "QEMU not found at {} (make qemu)",
+                qemu.display()
+            );
+        }
+        Vmm::Firecracker => anyhow::ensure!(
+            cfg.firecracker.is_file(),
+            "firecracker not found at {} (make firecracker)",
+            cfg.firecracker.display()
+        ),
+    }
+    for (what, path) in items {
+        anyhow::ensure!(
+            path.is_file(),
+            "{what} not found at {} (run make artifacts or the matching script)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn qemu_path_for(cfg: &Config, arch: GuestArch) -> PathBuf {
+    let name = arch.qemu_binary();
+    if cfg.qemu.file_name().and_then(OsStr::to_str) == Some(name) {
+        cfg.qemu.clone()
+    } else {
+        cfg.qemu.with_file_name(name)
+    }
+}
+
+fn mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Snapshot newer than the guest kernel, the template's own VMM binary
+/// (matching its recorded guest arch) and its customize script, if any.
+pub fn snapshot_fresh(cfg: &Config, meta: &TemplateMeta) -> bool {
+    let Some(snap) = mtime(&cfg.template(&meta.name).join(SNAPSHOT)) else {
+        return false;
+    };
+    let vmm_bin = match meta.vmm {
+        Vmm::Qemu => qemu_path_for(cfg, meta.arch),
+        Vmm::Firecracker => cfg.firecracker.clone(),
+    };
+    let inputs_fresh = [Some(cfg.kernel.clone()), Some(vmm_bin)]
+        .into_iter()
+        .flatten()
+        .all(|path| mtime(&path).is_some_and(|t| snap > t));
+    if !inputs_fresh {
+        return false;
+    }
+    let Some(build) = &meta.build else {
+        return true;
+    };
+    for pair in build.argv.windows(2) {
+        if pair[0] == "--customize" {
+            let script = Path::new(&pair[1]);
+            if !mtime(script).is_some_and(|t| snap > t) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// An existing template can serve this `--if-fresh` build without work.
+pub fn reusable(cfg: &Config, args: &BuildArgs) -> bool {
+    if !exists(cfg, &args.name) {
+        return false;
+    }
+    let Ok(meta) = load(cfg, &args.name) else {
+        return false;
+    };
+    meta.build.as_ref().map(|b| b.argv.as_slice()) == Some(build_record(args).argv.as_slice())
+        && snapshot_fresh(cfg, &meta)
+}
+
+pub fn print_build_result(name: &str, reused: bool, build_sec: f64, json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"name": name, "reused": reused, "build_sec": (build_sec * 1000.0).round() / 1000.0})
+        );
+    }
+}
+
+pub fn validate_build(args: &BuildArgs) -> Result<()> {
     validate_name(&args.name)?;
     anyhow::ensure!(
         args.memory.is_multiple_of(MIB) && args.memory >= 64 * MIB,
@@ -873,7 +984,7 @@ pub(crate) fn parse_env(spec: &str) -> Result<(String, String)> {
     Ok((key.to_string(), value.to_string()))
 }
 
-pub fn list(cfg: &Config) -> Result<()> {
+pub fn list(cfg: &Config, json: bool) -> Result<()> {
     let mut names: Vec<String> = std::fs::read_dir(cfg.templates())
         .map(|entries| {
             entries
@@ -884,6 +995,7 @@ pub fn list(cfg: &Config) -> Result<()> {
         })
         .unwrap_or_default();
     names.sort();
+    let mut rows = Vec::new();
     let mut listed = 0;
     for name in &names {
         // A leftover of an interrupted or ancient build must not hide the
@@ -902,19 +1014,43 @@ pub fn list(cfg: &Config) -> Result<()> {
                 continue;
             }
         };
-        println!(
-            "{:<24} {:<6} {:<11} mem {:>5} MiB  smp {}  {:<3}  snapshot {:>6} MiB",
-            name,
-            meta.mode.name(),
-            meta.vmm.name(),
-            meta.memory_mib,
-            meta.smp,
-            meta.accel.name(),
-            snapshot >> 20,
-        );
+        if json {
+            rows.push(serde_json::json!({
+                "name": meta.name,
+                "mode": meta.mode.name(),
+                "vmm": meta.vmm.name(),
+                "arch": meta.arch,
+                "lower_fs": meta.lower_fs.name(),
+                "memory_mib": meta.memory_mib,
+                "smp": meta.smp,
+                "disk": meta.disk,
+                "accel": meta.accel.name(),
+                "backing_pmem": meta.backing_pmem,
+                "upper_pmem": meta.upper_pmem,
+                "balloon": meta.balloon,
+                "fpr_order": meta.fpr_order,
+                "snapshot_bytes": snapshot,
+                "fresh": snapshot_fresh(cfg, &meta),
+                "has_build_record": meta.build.is_some(),
+                "build": &meta.build,
+            }));
+        } else {
+            println!(
+                "{:<24} {:<6} {:<11} mem {:>5} MiB  smp {}  {:<3}  snapshot {:>6} MiB",
+                name,
+                meta.mode.name(),
+                meta.vmm.name(),
+                meta.memory_mib,
+                meta.smp,
+                meta.accel.name(),
+                snapshot >> 20,
+            );
+        }
         listed += 1;
     }
-    if names.is_empty() {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else if names.is_empty() {
         println!("no templates in {}", cfg.templates().display());
     } else if listed == 0 {
         println!(
@@ -1212,6 +1348,8 @@ mod tests {
             backing_pmem: mode == Mode::Daxfs,
             overlay_pool: 64 << 20,
             force: false,
+            if_fresh: false,
+            json: false,
         }
     }
 
@@ -1258,10 +1396,12 @@ mod tests {
             disk: 8 << 30,
             upper_pmem: false,
             balloon: false,
-        fpr_order: 6,
-        backing_pmem: false,
+            fpr_order: 6,
+            backing_pmem: false,
             overlay_pool: 64 << 20,
             force: false,
+            if_fresh: false,
+            json: false,
         };
         let err = validate_build(&args).unwrap_err();
         assert!(err.to_string().contains("--accel kvm"));
@@ -1298,10 +1438,12 @@ mod tests {
             disk: 8 << 30,
             upper_pmem: false,
             balloon: false,
-        fpr_order: 6,
-        backing_pmem: false,
+            fpr_order: 6,
+            backing_pmem: false,
             overlay_pool: 64 << 20,
             force: false,
+            if_fresh: false,
+            json: false,
         };
         let err = validate_build(&args).unwrap_err();
         assert!(err.to_string().contains("firecracker needs --accel kvm"));
@@ -1337,6 +1479,71 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn reuse_requires_matching_argv_and_fresh_inputs() {
+        let root = temp_root("reuse");
+        let mut cfg = crate::config::test_config(root.to_str().unwrap());
+        cfg.kernel = root.join("Image");
+        cfg.firecracker = root.join("firecracker");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        cfg.qemu = root.join("bin").join("qemu-system-x86_64");
+        for p in [&cfg.kernel, &cfg.qemu] {
+            std::fs::write(p, b"bin").unwrap();
+            let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+
+        let mut args = build_args(Mode::Pmem, None);
+        args.accel = Accel::Kvm;
+        args.name = "base".into();
+        let tdir = cfg.template("base");
+        std::fs::create_dir_all(&tdir).unwrap();
+        std::fs::write(tdir.join(MEMORY), b"").unwrap();
+        std::fs::write(tdir.join(SNAPSHOT), b"snap").unwrap();
+        let meta = template_meta(
+            &args,
+            tdir.join("rootfs.erofs"),
+            0,
+            None,
+            0,
+            ImageSettings::default(),
+        )
+        .unwrap();
+        std::fs::write(tdir.join(META), serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        assert!(reusable(&cfg, &args));
+
+        // Same name, different parameter (upper_pmem) must not be reused.
+        let mut other = build_args(Mode::Pmem, None);
+        other.accel = Accel::Kvm;
+        other.name = "base".into();
+        other.upper_pmem = true;
+        assert!(!reusable(&cfg, &other));
+
+        // Kernel newer than snapshot -> stale.
+        let now = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&cfg.kernel)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(now))
+            .unwrap();
+        assert!(!snapshot_fresh(&cfg, &meta));
+        assert!(!reusable(&cfg, &args));
+
+        // Correct arch QEMU binary is resolved from cfg.qemu's directory.
+        assert_eq!(
+            qemu_path_for(&cfg, GuestArch::Aarch64),
+            root.join("bin/qemu-system-aarch64")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A template with an unreadable meta or no snapshot is skipped with a
     /// warning; the rest of the list still shows.
     #[test]
@@ -1348,7 +1555,8 @@ mod tests {
         std::fs::create_dir_all(cfg.template("no-snapshot")).unwrap();
         std::fs::write(cfg.template("no-snapshot").join(META), b"{}").unwrap();
 
-        list(&cfg).unwrap();
+        list(&cfg, false).unwrap();
+        list(&cfg, true).unwrap();
 
         std::fs::remove_dir_all(root).unwrap();
     }

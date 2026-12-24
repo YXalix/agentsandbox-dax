@@ -187,6 +187,10 @@ impl FirecrackerVm {
         Ok(vm)
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     pub fn agent_transport(&self) -> AgentTransport {
         AgentTransport::UnixSocket(self.runtime_dir.join("vsock.sock"))
     }

@@ -552,8 +552,8 @@ class Vm:
         if kind is not None and kind not in (SystemExit, KeyboardInterrupt) and os.environ.get("SMOKE_KEEP"):
             # A failed test under --keep: leave the guest for `lab exec`.
             print(
-                f"### guest {self.name!r} kept up: python3 -m lab console {self.name}"
-                f" | python3 -m lab exec {self.name} -- <command>",
+                f"### guest {self.name!r} kept up: python3 -m lab console --name {self.name}"
+                f" | python3 -m lab exec --name {self.name} -- <command>",
                 file=sys.stderr,
             )
             return

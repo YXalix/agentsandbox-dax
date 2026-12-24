@@ -99,24 +99,19 @@ impl Config {
         })
     }
 
-    /// Fail early when the artefacts have not been built.
-    pub fn check(&self) -> Result<()> {
-        for (what, path) in [
-            (crate::vmm::GuestArch::current().qemu_binary(), &self.qemu),
+    /// Fail early when the ublk daemon binary has not been built.
+    pub fn check_ublk(&self) -> Result<()> {
+        check_paths(&[("asdax-ublk-daemon", &self.ublk_daemon)])
+    }
+
+    /// What `serve` and snapshot sandboxes need, independent of how a
+    /// template was built (regctl / mkfs.erofs are only for template build).
+    pub fn check_vm(&self) -> Result<()> {
+        check_paths(&[
             ("guest kernel", &self.kernel),
             ("guest initramfs", &self.initrd),
             ("asdax-ublk-daemon", &self.ublk_daemon),
-            ("regctl", &self.regctl),
-            ("mkfs.erofs", &self.mkfs_erofs),
-        ] {
-            anyhow::ensure!(
-                path.exists(),
-                "{} not found at {} (run the scripts in scripts/)",
-                what,
-                path.display()
-            );
-        }
-        Ok(())
+        ])
     }
 
     pub fn ublk_daemon_socket(&self) -> PathBuf {
@@ -148,6 +143,18 @@ impl Config {
     pub fn sandbox_logs(&self) -> PathBuf {
         self.state_dir.join("sandbox-logs")
     }
+}
+
+fn check_paths(items: &[(&str, &PathBuf)]) -> Result<()> {
+    for (what, path) in items {
+        anyhow::ensure!(
+            path.exists(),
+            "{} not found at {} (run the scripts in scripts/ or make artifacts)",
+            what,
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// `"20000-40000"` -> `(20000, 40000)`

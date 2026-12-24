@@ -1,6 +1,6 @@
 #!/bin/bash
 # Guest-arch facts for the shell side; the Python counterpart is lab/arch.py.
-# Every build / initramfs / dev script used to duplicate this case block and
+# Every build / initramfs script used to duplicate this case block and
 # they drifted (unnormalized arm64, per-script console names), so source this
 # file instead — after computing the repo root if you need arch-relative
 # paths.  Sets plain (not exported) variables, so nothing leaks into spawned

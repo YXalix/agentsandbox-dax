@@ -27,7 +27,7 @@ use crate::sandbox::{App, ENVD_VERSION, NewSandbox, NotFound, SandboxInfo};
 use crate::template;
 
 pub async fn serve(cfg: Config, listen: SocketAddr) -> Result<()> {
-    cfg.check()?;
+    cfg.check_vm()?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!("cleaning up stale sandboxes and devices before serving on http://{listen}");
     crate::sandbox::cleanup_stale(&cfg).await?;

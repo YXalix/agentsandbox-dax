@@ -9,7 +9,10 @@ import json
 import tempfile
 from pathlib import Path
 
-from .backends import build_asdax_role_rules, parse_backend_spec, template_name_for
+import io
+
+from .agent_client import AgentHttpError, exec_request, read_exec_reply
+from .backends import parse_backend_spec, read_sandbox_runtime, template_name_for
 from .cli import parse_concurrencies
 from .datasets import get_dataset
 from .proc import Monitor
@@ -36,24 +39,36 @@ def check_specs():
 def check_role_rules_and_monitor():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        state = root / "state"
-        pool = state / "ublk-pool"
         sdir = root / "sandboxes" / "s1"
-        tdir = state / "templates" / "t1"
-        pool.mkdir(parents=True)
         sdir.mkdir(parents=True)
-        tdir.mkdir(parents=True)
-        (pool / "2").write_text(f"{tdir}/memory.raw direct_io=false read_only=true\n")
-        (pool / "1").write_text(f"{tdir}/backing.img direct_io=true read_only=true\n")
-        (sdir / "region-ublk.id").write_text("0\n")
-
-        roles = build_asdax_role_rules(state, sdir, tdir, "daxfs", pid=999999)
+        (sdir / "asdax.json").write_text(json.dumps({
+            "pid": 999999,
+            "ram": ["/dev/ublkb2"],
+            "shared_file": ["/dev/ublkb1"],
+            "priv_pmem": ["/dev/ublkb0"],
+        }))
+        rt = read_sandbox_runtime(sdir)
+        assert rt["pid"] == 999999
+        roles = rt["roles"]
         assert "/dev/ublkb2" in roles["ram"]
         assert "/dev/ublkb1" in roles["shared_file"]
         assert "/dev/ublkb0" in roles["priv_pmem"]
         assert not (roles["ram"] & roles["shared_file"])
         assert not (roles["ram"] & roles["priv_pmem"])
         assert not (roles["shared_file"] & roles["priv_pmem"])
+
+        req = exec_request("echo hi", cwd="/tmp", timeout=1.5)
+        assert req == b"EXEC 0 4 7 0 1500\n/tmpecho hi"
+        rc, out, err = read_exec_reply(io.BytesIO(b"O 5\nhelloE 3\nerrRC 7\n"))
+        assert (rc, out, err) == (7, b"hello", b"err")
+        rc, _, _ = read_exec_reply(io.BytesIO(b"RC 124\n"))
+        assert rc == 124
+        try:
+            read_exec_reply(io.BytesIO(b"ERR 4\noops"))
+        except AgentHttpError as exc:
+            assert "oops" in str(exc)
+        else:
+            raise AssertionError("ERR frame must raise AgentHttpError")
 
         blocks = [
             {"a": 0, "b": 4096 * 2**20, "off": 0, "perms": "rw-p", "path": "/dev/ublkb2", "Rss": 1000, "Pss": 900, "Private_Dirty": 800, "Swap": 0, "AnonHugePages": 0},

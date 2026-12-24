@@ -369,6 +369,10 @@ impl QemuVm {
         })
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.qemu.id()
+    }
+
     pub fn agent_transport(&self) -> AgentTransport {
         AgentTransport::VsockCid(self.port)
     }

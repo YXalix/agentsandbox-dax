@@ -28,8 +28,8 @@ virtio-blk。恢复后的 virtio-pmem flush 依赖 `patches/qemu/0002`（上游 
 vmstate，快照恢复后第一次 flush 会因 vring 序号失配而 EIO），详见
 [kernel-patches.md](kernel-patches.md)。
 
-`dev/pmem-shared-smoke.sh [名字]` 用两台沙箱验证共享：fincore 显示镜像只驻留一份、两台 QEMU 的
-pagemap 在 pmem 后端 VMA 上解析出相同 PFN、guest `Cached` 读取前后保持不变。
+`python3 -m lab test product-pmem-share`（runner 自动 sudo 到 root）用两台沙箱验证共享：两台 QEMU 在
+`rootfs.erofs` pmem VMA 上解析出同一批 pagemap PFN、两边 md5 一致、`asdax.json` 角色正确且清理无残留。
 
 ## 模板 RAM 的共享
 

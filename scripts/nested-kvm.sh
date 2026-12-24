@@ -4,7 +4,7 @@
 # the guest is started inside it with --accel kvm.  The outer VM runs the
 # host's kernel (KVM must be built in) and chroots into read-only 9p exports of
 # the host's /usr and /etc and of this checkout.
-#   dev/nested-kvm.sh
+#   scripts/nested-kvm.sh
 # TEST_CMD replaces the smoke test with a shell command; IMG overrides the
 # inner guest kernel (must match the outer VM's arch, aarch64).
 set -euo pipefail
@@ -43,7 +43,7 @@ done
 
 # The inner guest boot smoke: a tiny aarch64 initramfs built up front (the
 # outer VM runs a foreign-arch kernel, so anything it executes must match it),
-# placed on the writable state disk for the inner dev/guest-boot.sh run.  No
+# placed on the writable state disk for the inner scripts/guest-boot.sh run.  No
 # applet symlinks: init calls /bin/busybox by absolute path only.
 B="$W/inner-initfs"; rm -rf "$B"
 mkdir -p "$B/bin" "$B/dev"
@@ -70,7 +70,7 @@ if [ -n $(printf '%q' "${TEST_CMD:-}") ]; then
 else
 rm -rf /mnt/state/kvm-boot; mkdir -p /mnt/state/kvm-boot
 IMG="\${IMG:-$P/build/kernel/Image}"
-dev/guest-boot.sh /mnt/state/kvm-boot "\$IMG" /mnt/state/boot-inner.cpio.gz \\
+scripts/guest-boot.sh /mnt/state/kvm-boot "\$IMG" /mnt/state/boot-inner.cpio.gz \\
     "console=ttyAMA0 reboot=k panic=-1" "$TIMEOUT" "NESTED-KVM-BOOT-OK"; rc=\$?
 echo "NESTED: guest console tail from /mnt/state/kvm-boot"
 tail -n 40 /mnt/state/kvm-boot/console.log

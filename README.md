@@ -67,7 +67,7 @@ page cache（各 QEMU `MAP_PRIVATE` 映射同一 buffered loop）。权限模型
 
 ```bash
 make artifacts && make release
-make check-workspace   # 另有 test-workspace / fmt-check
+make check             # cargo check --workspace（另有 make test / fmt-check）
 ```
 
 主要产物（名字跟随 guest 架构；`build/kernel/Image` 是当前架构的内核）：`target/release/asdax`、
@@ -134,7 +134,7 @@ target/release/asdax sandbox pull <sandbox-id> /tmp/out.json .
 
 SDK 只能对 `Sandbox.create` 返回的实例执行命令（`Sandbox.connect` 尚不可用）；走 connect 协议需
 直接向服务发带 `E2b-Sandbox-Id:` 头的 envd 请求。SDK 端到端冒烟：`uv run --with e2b==2.46.0
-python3 dev/sdk-smoke.py test-pmem-up`（带 `ASDAX_API_URL`）。
+python3 scripts/sdk-smoke.py test-pmem-up`（带 `ASDAX_API_URL`）。
 
 ## 模板和运行状态
 
@@ -147,6 +147,8 @@ runtime -> /tmp/asdax/<uuid>}`。`qmp.sock`/`gate.sock`（QEMU）或 `fc.sock`/`
 会被清掉，但 `console.log` 和 `qemu.log`/`firecracker.log` 会保留到
 `sandbox-logs/<id>/`（默认只留最新 200 份，`ASDAX_SANDBOX_LOG_KEEP` 可改，0 为不保留）；
 各路径可用 `ASDAX_*` 环境变量或全局参数覆盖（`asdax --help`）。
+沙箱目录里的 `asdax.json` 记录 VMM pid 与各 VMA 角色路径（`ram`/`shared_file`/`priv_pmem`），供宿主机采样工具
+直接读取；模板侧可用 `asdax template list --json` 查看新鲜度、`asdax template build --if-fresh --json` 复用新鲜模板。
 
 ## 测试与基准
 
@@ -155,7 +157,10 @@ runtime -> /tmp/asdax/<uuid>}`。`qmp.sock`/`gate.sock`（QEMU）或 `fc.sock`/`
   只看退出码，`--list` 自描述。lab（Python 包，仅标准库）不经模板和快照直接起 guest、经 guest
   agent 执行命令与取文件，是冒烟与基准的统一 harness：`python3 -m lab up|exec|get|put|console|ls|down`。
 - **Firecracker 回归**：`python3 -m lab test product-firecracker`（产品路径，三种模式快照恢复与
-  共享）；`LAB_VMM=firecracker python3 -m lab test` 让 lab 快集改用 Firecracker。
+  共享）；`LAB_VMM=firecracker python3 -m lab test` 让 lab 快集改用 Firecracker。`make test` 跑整个 Rust
+  workspace 的单元测试；`make smoke` 免 root 套件还包含 `tracebench-selftest` 离线单测。tracebench 跑
+  asdax 后端走纯标准库 HTTP（`POST /sandboxes` + guest agent 中继），不需要本机安装 `e2b` Python 包
+  （只有 `--backends agentenv` 与手工 `scripts/sdk-smoke.py` 需要 `e2b`）。
 - **并发轨迹基准（唯一保留的端到端性能/内存基准，支持 SWE-bench 与 OSWorld）**：`python3 -m tracebench`
   （默认 SWE-bench）或 `python3 -m tracebench --dataset osworld`，也可 `make trace-bench ARGS="..."`
   （纯标准库主进程 + E2B worker 子进程 + 宿主机 `/proc` 采样；支持 asdax `daxfs`/`pmem`/`ublk` 各模式、
@@ -165,4 +170,5 @@ runtime -> /tmp/asdax/<uuid>}`。`qmp.sock`/`gate.sock`（QEMU）或 `fc.sock`/`
 - **模板重建**：`make rebuild-templates`——内核/VMM 变更后按各模板 meta.json 记录的原 argv 重放，
   `--check` 只报新鲜度；**A/B 基线内核**：`scripts/kernel-ab.sh <补丁号|daxfs:<ref>>`。
 - 回归套件断言、lab 测试写法与全套手册见 [docs/verification-playbook.md](docs/verification-playbook.md)；
-  手工工具：`dev/sdk-smoke.py`、`dev/pmem-shared-smoke.sh`（双沙箱 pmem 共享证明）。
+  产品路径 pmem 双沙箱共享证明在 `make smoke-all` 的 `product-pmem-share` 套件里；E2B SDK 手工冒烟用
+  `scripts/sdk-smoke.py`。

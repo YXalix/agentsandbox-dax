@@ -1,4 +1,4 @@
-"""Minimal E2B SDK 2.46 worker subprocess wrapper (parent side is pure stdlib)."""
+"""E2B SDK 2.46 worker subprocess for AgentENV sessions (asdax uses agent_client.py directly)."""
 
 from __future__ import annotations
 
@@ -90,7 +90,6 @@ for line in sys.stdin:
 def find_e2b_python(requested: str | None) -> str:
     candidates = [requested] if requested else [
         sys.executable,
-        "/home/nashzhou/code/agent-workload-benchmark-suite/benchmark/agent_replay/.venv/bin/python",
         shutil.which("python3"),
     ]
     seen = set()

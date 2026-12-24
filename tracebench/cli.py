@@ -103,10 +103,10 @@ def cpu_model():
 
 def main(argv=None):
     repo = Path(__file__).resolve().parents[1]
-    default_pbox = str(Path("/home/nashzhou/code/picobox/target/release/pbox"))
+    import shutil
+
     sibling_pbox = repo.parent / "picobox" / "target/release/pbox"
-    if sibling_pbox.is_file():
-        default_pbox = str(sibling_pbox)
+    default_pbox = str(sibling_pbox) if sibling_pbox.is_file() else (shutil.which("pbox") or str(sibling_pbox))
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default="swe-bench", choices=["swe-bench", "swebench", "osworld"],
@@ -124,13 +124,15 @@ def main(argv=None):
     ap.add_argument("--image", default=None, help="override OCI image for all selected traces (useful for OSWorld)")
     ap.add_argument("--traces-dir", default=None, help="trace directory (default: traces/swe-bench or traces/osworld)")
     ap.add_argument("--customize", default=None,
-                    help="asdax --customize script path; default: dev/osworld-customize-rootfs.sh for OSWorld; pass '' to disable")
+                    help="asdax --customize script path; default: dataset profile script for OSWorld; pass '' to disable")
     ap.add_argument("--overlay-pool", default=None, help="daxfs --overlay-pool size override (default: manifest or dataset default)")
     ap.add_argument("--interval", type=float, default=0.5)
     ap.add_argument("--command-timeout", type=float, default=None, help="per-command timeout seconds (default: SWE-bench 300, OSWorld 600)")
     ap.add_argument("--on-timeout", choices=["stop", "continue"], default="stop")
-    ap.add_argument("--skip-delays", action="store_true", default=True)
-    ap.add_argument("--keep-delays", action="store_true", help="keep trace delay_time think-time sleeps")
+    ap.add_argument("--skip-delays", dest="skip_delays", action="store_true", default=True,
+                    help="skip trace delay_time think-time sleeps (default)")
+    ap.add_argument("--keep-delays", dest="skip_delays", action="store_false",
+                    help="keep trace delay_time think-time sleeps")
     ap.add_argument("--delay-scale", type=float, default=1.0, help="multiplier for delay_time when --keep-delays (default: 1.0)")
     ap.add_argument("--sandbox-timeout", type=int, default=7200)
     ap.add_argument("--min-host-avail-mib", type=int, default=2048)
@@ -180,8 +182,6 @@ def main(argv=None):
 
     profile = get_dataset(args.dataset)
     args.dataset = profile.key
-    if args.keep_delays:
-        args.skip_delays = False
     if args.aenv_sandbox_timeout is not None:
         args.sandbox_timeout = args.aenv_sandbox_timeout
     if args.customize is not None:

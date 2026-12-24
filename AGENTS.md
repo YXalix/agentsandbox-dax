@@ -30,7 +30,7 @@
   `build-qemu.sh` 对 x86 安装**整个 pc-bios 顶层固件集**（SeaBIOS/`linuxboot_dma.bin`/`kvmvapic.bin`——
   `-kernel` 直启必需），arm 仍只装 `*.rom`。产物位置：源码树 `build/linux-7.3.8{,-build}`、
   `build/qemu-11.1.4{,-build}`，tarball/busybox 在 `build/dl/`。
-- `dev/guest-boot.sh` 按宿主架构选 QEMU/机型/accel（x86 默认 `ACCEL=kvm`，aarch64 默认 tcg），`MACHINE=`
+- `scripts/guest-boot.sh` 按宿主架构选 QEMU/机型/accel（x86 默认 `ACCEL=kvm`，aarch64 默认 tcg），`MACHINE=`
   /`QEMU=` 可覆盖。**guest 架构推导的单一来源是 `scripts/arch.sh`**（source 后得 `GUEST_ARCH`（已归一
   `arm64`→`aarch64`）/`ARCH_VARIANT`/`QEMU_EXE`/`GUEST_MACHINE`/`CONSOLE`/`GATE_TTY`/`KVM_ONLY`），
   Python 侧对应 `lab/arch.py`；所有 build/initramfs/dev 脚本都 source 它，不要再复制 case 块。
@@ -138,7 +138,7 @@
   configure 当时解析出的 .so 绝对路径，宿主卸载 libseccomp-devel 之类操作会让 ninja 直接报
   "missing and no known rule"。
 - 自建 QEMU 的 option ROM 装在 `build/share/qemu/`（QEMU 按可执行文件位置推算 datadir）；手写命令行仍建
-  议 `-nodefaults` 或让 `dev/guest-boot.sh` 代劳。guest 挂 memory device（virtio-pmem 等）需要
+  议 `-nodefaults` 或让 `scripts/guest-boot.sh` 代劳。guest 挂 memory device（virtio-pmem 等）需要
   `-m 1G,slots=4,maxmem=8G`。
 - BusyBox 的 `mke2fs` 不支持 `-t ext4`，只建 ext2；guest 内核 `EXT4_USE_FOR_EXT2=y`，用 `-t ext2 -o dax`
   挂载即可走 FS-DAX。
@@ -195,18 +195,26 @@
 - 模板快照绑定内核 Image 与 QEMU 参数：内核或 QEMU 变更后模板必须 `--force` 重建，旧快照不可复用。
   `asdax template build` 把完整构建 argv 写进 meta.json 的 `build` 字段；**`make rebuild-templates`**（
   `scripts/rebuild-templates.sh`）读取各模板自己的记录重放原参数：`--check` 只报新鲜度，默认只重建过期的，
-  `--all` 全量，root 运行。旧模板（无 `build` 字段）需先 `--force` 重建一次落记录；x86 测试模板的 rootfs
+  `--all` 全量，root 运行；新鲜度与记录读取走 `asdax template list --json`（Rust 侧按 `meta.arch` 选对应
+  VMM 二进制比对 mtime）。旧模板（无 `build` 字段）需先 `--force` 重建一次落记录；x86 测试模板的 rootfs
   固定在 `build/testroot/rootfs`（保留不删），其 argv 重放永远可用。
+- 模板复用与沙箱自省：`asdax template build --if-fresh --json` 在「记录 argv 完全一致 + 快照新于 kernel/
+  VMM/customize」时直接复用（不启动 ublk daemon、忽略 `--force` 删目录），stdout 输出一行 JSON
+  `{name,reused,build_sec}`；`--json` 单独用时打印实际构建结果。每个运行沙箱目录写 0644 的 `asdax.json`
+  `{pid,ram,shared_file,priv_pmem}`（目录 0755），tracebench 直接读它定位 VMM 与 VMA 角色。
 - `asdax template build --image ... --customize <脚本>` 在解层后、`mkfs` 前对暂存 rootfs 执行（`$1` 为
   rootfs 路径；脚本路径+内容纳入 lower 缓存键）。OSWorld 镜像自带 4.4 GiB `/swapfile`：pmem overlayfs 下
   `swapon` 会全量 copy-up 进 upper 堵死启动；构建 OSWorld 模板用保留的
-  `dev/osworld-customize-rootfs.sh` 去 swap、mask `swapfile.swap`、放宽桌面/prepare 等待到 300 s（旧 OSWorld
-  模板 meta.json 的 `build.argv` 也引用该脚本）。
+  `tracebench/customize/osworld-rootfs.sh` 去 swap、mask `swapfile.swap`、放宽桌面/prepare 等待到 300 s
+  （`dev/osworld-customize-rootfs.sh` 留了同名 symlink，供旧 OSWorld 模板 meta.json `build.argv` 重放）。
 
 ## 验证入口
 - `make smoke`（免 root 快集）/ `make smoke-all`（追加 root 集）= `python3 -m lab test [--all]`；单套
-  `python3 -m lab test <name> [-- --keep]`。runner **只看退出码**（`0`=过、`97`=前置缺失 SKIP+HINT、其余
-  =FAIL），日志在 `build/selftest/last/<suite>.log`。
+  `python3 -m lab test <name> [-- --keep]`。runner 判 `0` 为 PASS、退出码 `97` **或日志含 `### SKIP` 行**
+  （cargo 会把测试进程 exit(97) 转成 101，故 Rust 套件统一用 `tests/common::skip()` 打印 `### SKIP:`）为
+  SKIP、其余 FAIL；`Suite.needs` 由 runner 预检并直接记 SKIP。root 套件在单个 `sudo` 子进程内运行并通过
+  `--result-json` 回传逐套件真实 verdict/耗时（不会把内层 SKIP 汇总成外层 PASS，`--keep` 也会透传）。日志
+  在 `build/selftest/last/<suite>.log`。免 root 集含 `tracebench-selftest`（`python3 -m tracebench.selftest`）。
 - Firecracker：`python3 -m lab test product-firecracker`（产品路径三种模式）；`LAB_VMM=firecracker
   python3 -m lab test`（lab 快集改跑 Firecracker）；`python3 -m lab up --vmm firecracker`。
 - 各套断言与阈值、lab 测试写法手册：**`docs/verification-playbook.md`**。旧基准/回放驱动
@@ -214,22 +222,23 @@
   `lab/bench.py`、`make bench-daxfs`）已删除，不要恢复或重新引入 guest 内采样基准。唯一保留的端到端基准是
   **`tracebench/`**（`python3 -m tracebench` / `make trace-bench ARGS="..."`，手册 `docs/trace-bench.md`）：
   - 纯标准库主进程 + `tracebench/backends.py` 后端适配层（asdax `daxfs`/`pmem`/`ublk` 自定义
-    `asdax:<mode>?k=v`、`agentenv`、`picobox`）+ E2B worker 子进程（asdax 只支持 `Sandbox.create` 后直接
-    `commands.run`，**不支持 `Sandbox.connect`**；VMM PID 读 `state/sandboxes/<sid>/{qemu,firecracker}.pid`）。
+    `asdax:<mode>?k=v`、`agentenv`、`picobox`）。asdax 会话用 `tracebench/agent_client.py` 纯 stdlib HTTP
+    直连 serve（`POST /sandboxes` 建沙箱、`POST /sandboxes/{id}/agent` 跑 guest agent 帧，超时 `rc=124`），
+    不起 E2B worker 子进程也不依赖 `e2b` 包；E2B worker 只服务 `agentenv`。
   - 数据集 Profile 解耦在 `tracebench/datasets.py`（`--dataset swe-bench` 默认 / `--dataset osworld`）。
     SWE-bench 读 `traces/swe-bench`（默认干净 5 条 × 8 并发、4G/1 vCPU、逐轨迹独立模板）；OSWorld 按
-    `traces/osworld/dataset.yaml` 选 `replays-x86`/`replays-arm`（默认 5 条 × 8 并发、4G/manifest `smp`=2
-    vCPU/manifest `disk` 8G、`--command-timeout` 600、默认 `--customize dev/osworld-customize-rootfs.sh`、
+    `traces/osworld/manifest.json` 的 `trajectory_dirs` 选 `replays-x86`/`replays-arm`（默认 5 条 × 8 并发、4G/manifest `smp`=2
+    vCPU/manifest `disk` 8G、`--command-timeout` 600、默认 `--customize tracebench/customize/osworld-rootfs.sh`、
     `overlay-pool` 默认 64M），同一镜像各后端共享 1 个 `stb-<label>-osworld-<hash>` 模板（只建一次）。
     `--all-traces` 跑当前池全量，`--exclude-stems` 排除问题轨迹。`--concurrency` 支持 `1,2,4,8` 列表（或重复指定）：
     每个并发数独立跑一轮（独立目录 `<run-name>-c<N>`、独立 serve 起停与报告，模板复用不重建），不生成跨并发对比，
     跨并发比较由用户自己做。模板按含 customize/overlay_pool 的配置哈希
     命名（先串行 build 再启 serve），`asdax serve` 用自动分配的空闲端口与 `--port-range 24600-25600`，退出 SIGTERM 清沙箱。
   - **纯宿主机采样**（不在 guest 内跑采样命令）：root VMM `smaps` 与 picobox HUGE_PAGES 由一个常驻
-    `sudo -n` 助手批量读。asdax `/dev/ublkbN` VMA 归属靠 `ublk-pool/<id>` 记录反查后端文件（`memory.raw` =
-    guest RAM，`backing.img` = 共享只读文件层）+ 沙箱目录 `region-ublk.id`（可写 COW region）；FC 的 4G
-    guest RAM 会拆成两段同设备 VMA，不能按单段 VMA 大小匹配。CPU 主指标是各副本轨迹首尾 VMM
-    utime+stime 差值之和。
+    `sudo -n` 助手批量读。asdax VMA 归属直接读沙箱目录 `asdax.json` 的 `ram`/`shared_file`/`priv_pmem`
+    （匿名 RAM 未命中时按 RAM 字节数匹配 VMA span 兜底）；模板复用交给
+    `asdax template build --if-fresh --json`（Rust 判新鲜度，Python 不再手写 meta 字段检查）。CPU 主指标
+    是各副本轨迹首尾 VMM utime+stime 差值之和。
   - 行为门槛：SWE-bench 查 Maven `Tests run: N` 分叉；OSWorld 查每个副本 `prepare.sh` 步 `rc=0` 且 stdout
     含 `OSWORLD_TASK_PREPARED`（任一失败即排除出聚合）。报告输出到 gitignored 的 `swe-runs/`（HTML + SVG +
     `rsvg-convert` 2x PNG；Figure 1–3 每 10 条分页防挤压，详情页 picobox 3 线、AgentENV 单 RSS 线、asdax

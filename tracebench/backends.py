@@ -10,47 +10,30 @@ Supported specs:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
-import shutil
+import shlex
 import socket
-import struct
 import subprocess
 import time
 import tomllib
-import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
+from .agent_client import AgentHttp, NO_PROXY_OPENER, SWRAP
 from .e2b_worker import E2BWorker, find_e2b_python
-from .proc import Monitor, parse_size, read_cpu, round_huge
-
-SWRAP = (
-    "set +o pipefail; export PAGER=cat; export MANPAGER=cat; "
-    "export GIT_PAGER=cat; export LESS=-FRX; "
-)
-
-NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+from .proc import Monitor, parse_size, round_huge
 
 ASDAX_PRESETS = {
     "daxfs": dict(mode="daxfs", vmm="qemu", lower="erofs", backing_pmem=True, upper_pmem=False, balloon=False, fpr_order=6, label="daxfs"),
     "pmem": dict(mode="pmem", vmm="qemu", lower="erofs", backing_pmem=False, upper_pmem=True, balloon=False, fpr_order=6, label="pmem"),
     "ublk": dict(mode="ublk", vmm="qemu", lower="ext4", backing_pmem=False, upper_pmem=False, balloon=False, fpr_order=6, label="ublk"),
-}
-
-TRACE_TYPES = {
-    "moov-io__customers-275": "Go HTTP microservice",
-    "alangpierce__sucrase-800": "TypeScript compiler / Node build",
-    "hipparchus-math__hipparchus-266": "Java / Maven math library",
-    "aquasecurity__tfsec-969": "Go IaC security static analysis",
-    "ceph__go-ceph-889": "CGO / Ceph C-library bindings",
-    "formidablelabs__urql-410": "GraphQL React client (Jest tests)",
-    "aftership__clickhouse-sql-parser-128": "SQL parser (Go parser tests)",
 }
 
 
@@ -315,66 +298,24 @@ def find_daemon_pids(state_dir: Path, kind: str):
     return sorted(set(matches))
 
 
-def build_asdax_role_rules(state_dir: Path, sandbox_dir: Path, template_dir: Path, mode: str, pid: int):
-    ram, shared_file, priv_pmem = set(), set(), set()
-    pool_dir = state_dir / "ublk-pool"
-    if pool_dir.is_dir():
-        for rec in pool_dir.iterdir():
-            if not rec.name.isdigit():
-                continue
-            try:
-                backing = rec.read_text().split()[0]
-            except (OSError, IndexError):
-                continue
-            dev = f"/dev/ublkb{rec.name}"
-            base = Path(backing).name
-            if base == "memory.raw":
-                ram.add(dev)
-            elif base in ("backing.img", "rootfs.erofs"):
-                shared_file.add(dev)
+def read_sandbox_runtime(sandbox_dir: Path) -> dict:
+    """VMM pid and VMA role paths from asdax's own asdax.json."""
+    data = json.loads((sandbox_dir / "asdax.json").read_text())
+    return {
+        "pid": int(data["pid"]),
+        "roles": {
+            "ram": set(data.get("ram") or ()),
+            "shared_file": set(data.get("shared_file") or ()),
+            "priv_pmem": set(data.get("priv_pmem") or ()),
+        },
+    }
 
-    for fname, target in (("region-ublk.id", priv_pmem),):
-        try:
-            dev_id = (sandbox_dir / fname).read_text().strip()
-            if dev_id.isdigit():
-                target.add(f"/dev/ublkb{int(dev_id)}")
-        except OSError:
-            pass
 
-    shared_file.add(str(Path(template_dir) / "rootfs.erofs"))
-
-    try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        argv = [a.decode(errors="replace") for a in argv if a]
-        for i, a in enumerate(argv):
-            if a == "-object" and i + 1 < len(argv) and argv[i + 1].startswith("memory-backend-file,"):
-                kv = {}
-                for part in argv[i + 1].split(","):
-                    if "=" in part:
-                        k, v = part.split("=", 1)
-                        kv[k] = v
-                mp = kv.get("mem-path")
-                if not mp:
-                    continue
-                oid = kv.get("id")
-                if oid == "mem":
-                    ram.add(mp)
-                elif oid == "daxdata":
-                    shared_file.add(mp)
-                elif oid == "upmem":
-                    priv_pmem.add(mp)
-                elif oid == "pmem":
-                    if Path(mp).name == "rootfs.erofs" or mp.endswith(".erofs"):
-                        shared_file.add(mp)
-                    else:
-                        priv_pmem.add(mp)
-    except OSError:
-        pass
-
-    shared_file -= ram
-    priv_pmem -= ram
-    priv_pmem -= shared_file
-    return {"ram": ram, "shared_file": shared_file, "priv_pmem": priv_pmem}
+def _exec_result(run_dir: Path, index: int, out: bytes, err: bytes,
+                 rc: int | None, timed_out: bool, infra_error: str | None = None) -> dict:
+    (run_dir / "steps" / f"{index:03d}.stdout").write_bytes(out)
+    (run_dir / "steps" / f"{index:03d}.stderr").write_bytes(err)
+    return {"rc": rc, "out": out, "err": err, "timed_out": timed_out, "infra_error": infra_error}
 
 
 # ---------------------------------------------------------------------------
@@ -383,62 +324,53 @@ def build_asdax_role_rules(state_dir: Path, sandbox_dir: Path, template_dir: Pat
 
 
 class AsdaxSession:
+    """One asdax sandbox driven over pure HTTP: control plane + agent relay."""
+
     def __init__(self, args, service, spec: BackendSpec, template_name: str, ram_bytes: int):
         self.args = args
         self.service = service
         self.spec = spec
         self.template_name = template_name
         self.ram_bytes = ram_bytes
-        self.e2b_python = find_e2b_python(args.e2b_python)
         self.sid = None
         self.pid = None
-        self.worker = None
+        self.runtime = None
         self.sandbox_dir = None
-        self.template_dir = service.state_dir / "templates" / template_name
+        self.agent = None
 
     def start(self, image: str, memory: str, stem: str, run_dir: Path):
-        self.worker = E2BWorker(
-            self.e2b_python, self.service.api_url, self.service.api_key,
-            run_dir / "e2b-helper.stderr.log",
-        )
-        resp = self.worker.call({
-            "op": "create",
-            "template": self.template_name,
+        _, sb = http_json("POST", self.service.api_url, "/sandboxes", {
+            "templateID": self.template_name,
             "timeout": self.args.sandbox_timeout,
-            "request_timeout": int(self.args.aenv_create_timeout),
             "metadata": {"runner": "tracebench", "trace": stem, "backend": self.spec.label},
-        }, timeout=self.args.aenv_create_timeout + 60)
-        if not resp.get("ok"):
-            raise RuntimeError(f"asdax Sandbox.create failed: {resp.get('error')}\n{resp.get('trace', '')}")
-        self.sid = resp["sandbox_id"]
+            "envVars": {},
+        }, api_key=self.service.api_key, timeout=self.args.aenv_create_timeout)
+        self.sid = sb["sandboxID"]
         self.sandbox_dir = self.service.state_dir / "sandboxes" / self.sid
-        pid_file = self.sandbox_dir / ("firecracker.pid" if self.spec.params["vmm"] == "firecracker" else "qemu.pid")
+        self.runtime = self._wait_runtime()
+        self.pid = self.runtime["pid"]
+        self.agent = AgentHttp(self.service.api_url, self.sid)
+
+    def _wait_runtime(self) -> dict:
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             try:
-                self.pid = int(pid_file.read_text().strip())
-                if Path(f"/proc/{self.pid}").is_dir():
-                    break
-            except (OSError, ValueError):
-                pass
-            time.sleep(0.1)
-        if self.pid is None or not Path(f"/proc/{self.pid}").is_dir():
-            raise RuntimeError(f"cannot read live VMM pid from {pid_file}")
+                return read_sandbox_runtime(self.sandbox_dir)
+            except (OSError, ValueError, KeyError):
+                time.sleep(0.05)
+        raise RuntimeError(f"cannot read asdax.json for sandbox {self.sid}")
 
     def make_monitor(self, run_dir: Path, sampler):
         init = sampler.sample([self.pid]).get(self.pid)
         if not init:
             raise RuntimeError(f"cannot sample initial smaps for asdax pid {self.pid}")
-        roles = build_asdax_role_rules(
-            self.service.state_dir, self.sandbox_dir, self.template_dir,
-            self.spec.params["mode"], self.pid,
-        )
-        # Fallback if pool records were unreadable: group rw VMA spans per path.
+        roles = self.runtime["roles"]
+        # Fallback for anonymous guest RAM (e.g. Firecracker) or path aliases.
         ram_rss = sum(b["Rss"] for b in init["blocks"] if b["path"] in roles["ram"])
         if ram_rss == 0:
             by_path = {}
             for b in init["blocks"]:
-                if b["perms"].startswith("rw") and b["path"].startswith("/dev/"):
+                if b["perms"].startswith("rw") and (not b["path"] or b["path"].startswith("/dev/")):
                     p = b["path"].replace(" (deleted)", "")
                     by_path[p] = by_path.get(p, 0) + (b["b"] - b["a"])
             for p, total in by_path.items():
@@ -448,28 +380,15 @@ class AsdaxSession:
 
     def exec_command(self, action: str, timeout: float, run_dir: Path, index: int):
         wrapped = SWRAP + action.strip()
+        if self.args.user and self.args.user != "root":
+            wrapped = f"su {shlex.quote(self.args.user)} -s /bin/sh -c {shlex.quote(wrapped)}"
         try:
-            resp = self.worker.call({
-                "op": "exec", "cmd": wrapped, "user": self.args.user,
-                "timeout": timeout, "cwd": self.args.cwd or None,
-            }, timeout=timeout + 45.0)
+            res = self.agent.exec(wrapped, timeout=timeout, cwd=self.args.cwd or None)
         except Exception as exc:
-            return {"rc": None, "out": b"", "err": b"", "timed_out": False, "infra_error": repr(exc)}
-        if not resp.get("ok"):
-            return {
-                "rc": None, "out": b"", "err": b"", "timed_out": False,
-                "infra_error": f"{resp.get('error')}\n{resp.get('trace', '')}",
-            }
-        import base64
-        out = base64.b64decode(resp.get("out") or "")
-        err = base64.b64decode(resp.get("err") or "")
-        timed_out = bool(resp.get("timed_out"))
-        rc = resp.get("rc")
-        if timed_out and rc is None:
-            rc = -1
-        (run_dir / "steps" / f"{index:03d}.stdout").write_bytes(out)
-        (run_dir / "steps" / f"{index:03d}.stderr").write_bytes(err)
-        return {"rc": rc, "out": out, "err": err, "timed_out": timed_out, "infra_error": None}
+            return _exec_result(run_dir, index, b"", b"", None, False, infra_error=repr(exc))
+        return _exec_result(
+            run_dir, index, res["out"], res["err"], res["rc"], res["timed_out"],
+        )
 
     def alive(self) -> bool:
         if self.pid is None or not Path(f"/proc/{self.pid}").is_dir():
@@ -487,9 +406,7 @@ class AsdaxSession:
             except Exception:
                 pass
             self.sid = None
-        if self.worker is not None:
-            self.worker.close()
-            self.worker = None
+            self.agent = None
 
 
 class AgentenvSession:
@@ -534,7 +451,6 @@ class AgentenvSession:
         return Monitor("agentenv", self.spec.label, self.pid, self.ram_bytes, init["blocks"])
 
     def exec_command(self, action: str, timeout: float, run_dir: Path, index: int):
-        import base64
         wrapped = SWRAP + action.strip()
         try:
             resp = self.worker.call({
@@ -542,21 +458,19 @@ class AgentenvSession:
                 "timeout": timeout, "cwd": self.args.cwd or None,
             }, timeout=timeout + 45.0)
         except Exception as exc:
-            return {"rc": None, "out": b"", "err": b"", "timed_out": False, "infra_error": repr(exc)}
+            return _exec_result(run_dir, index, b"", b"", None, False, infra_error=repr(exc))
         if not resp.get("ok"):
-            return {
-                "rc": None, "out": b"", "err": b"", "timed_out": False,
-                "infra_error": f"{resp.get('error')}\n{resp.get('trace', '')}",
-            }
+            return _exec_result(
+                run_dir, index, b"", b"", None, False,
+                infra_error=f"{resp.get('error')}\n{resp.get('trace', '')}",
+            )
         out = base64.b64decode(resp.get("out") or "")
         err = base64.b64decode(resp.get("err") or "")
         timed_out = bool(resp.get("timed_out"))
         rc = resp.get("rc")
         if timed_out and rc is None:
             rc = -1
-        (run_dir / "steps" / f"{index:03d}.stdout").write_bytes(out)
-        (run_dir / "steps" / f"{index:03d}.stderr").write_bytes(err)
-        return {"rc": rc, "out": out, "err": err, "timed_out": timed_out, "infra_error": None}
+        return _exec_result(run_dir, index, out, err, rc, timed_out)
 
     def alive(self) -> bool:
         if self.pid is None or not Path(f"/proc/{self.pid}").is_dir():
@@ -624,9 +538,7 @@ class PicoboxSession:
             proc.kill()
             out, err = proc.communicate(timeout=10)
             rc = proc.returncode if proc.returncode is not None else -1
-        (run_dir / "steps" / f"{index:03d}.stdout").write_bytes(out)
-        (run_dir / "steps" / f"{index:03d}.stderr").write_bytes(err)
-        return {"rc": rc, "out": out, "err": err, "timed_out": timed_out, "infra_error": None}
+        return _exec_result(run_dir, index, out, err, rc, timed_out)
 
     def alive(self) -> bool:
         return self.pid is not None and Path(f"/proc/{self.pid}").is_dir()
@@ -712,87 +624,55 @@ class AsdaxServiceManager:
             argv.append("--balloon")
         if customize:
             argv += ["--customize", customize]
-        if force:
-            argv.append("--force")
+        # `--if-fresh` short-circuits a matching fresh template before --force
+        # or the ublk daemon start; otherwise --force rebuilds cleanly.
+        argv += ["--force"]
+        if not force:
+            argv.append("--if-fresh")
+        argv.append("--json")
         return argv
-
-    def template_is_fresh(self, name: str, spec: BackendSpec, image: str, stem: str, disk: str,
-                          overlay_pool: str | None = None, customize: str | None = None) -> bool:
-        tdir = self.state_dir / "templates" / name
-        meta_path = tdir / "meta.json"
-        snap = tdir / "snapshot.vmstate"
-        if not meta_path.is_file() or not snap.is_file():
-            return False
-        try:
-            meta = json.loads(meta_path.read_text())
-        except Exception:
-            return False
-        p = spec.params
-        customize = customize if customize is not None else getattr(self.args, "customize", None)
-        expected_mib = parse_size(self.args.memory) >> 20
-        expected_disk = parse_size(disk)
-        checks = [
-            meta.get("mode") == p["mode"],
-            (meta.get("vmm") or "qemu") == p["vmm"],
-            meta.get("memory_mib") == expected_mib,
-            meta.get("smp") == self.args.vcpus,
-            meta.get("accel") == "kvm",
-            bool(meta.get("backing_pmem")) == bool(p["backing_pmem"]),
-            bool(meta.get("upper_pmem")) == bool(p["upper_pmem"]),
-            bool(meta.get("balloon")) == bool(p["balloon"]),
-            int(meta.get("fpr_order") if meta.get("fpr_order") is not None else p["fpr_order"]) == p["fpr_order"],
-            str(meta.get("lower_fs") or "").lower() == p["lower"],
-            int(meta.get("disk") or 0) == expected_disk,
-            (meta.get("build") or {}).get("source") == f"image:{image}",
-        ]
-        argv_rec = (meta.get("build") or {}).get("argv") or []
-        if customize:
-            checks.append("--customize" in argv_rec and argv_rec[argv_rec.index("--customize") + 1:][:1] == [customize])
-        else:
-            checks.append("--customize" not in argv_rec)
-        if p["mode"] == "daxfs" and overlay_pool and "--overlay-pool" in argv_rec:
-            i = argv_rec.index("--overlay-pool")
-            checks.append(argv_rec[i + 1:i + 2] == [str(overlay_pool)])
-        if not all(checks):
-            return False
-        try:
-            repo = Path(self.args.asdax_repo).resolve()
-            vmm_bin = repo / "build/bin" / ("firecracker" if p["vmm"] == "firecracker" else "qemu-system-x86_64")
-            mtime_snap = snap.stat().st_mtime
-            for f in (repo / "build/kernel/Image", vmm_bin):
-                if f.exists() and mtime_snap <= f.stat().st_mtime:
-                    return False
-        except OSError:
-            pass
-        return True
 
     def build_template(self, spec: BackendSpec, image: str, stem: str, overlay_pool: str, disk: str,
                        rebuild: bool, customize: str | None = None) -> dict:
         customize = customize if customize is not None else getattr(self.args, "customize", None)
         name = template_name_for(spec, self.args, image, disk, stem, overlay_pool, customize)
-        if not rebuild and self.template_is_fresh(name, spec, image, stem, disk, overlay_pool, customize):
-            print(f"[asdax template] reuse fresh {name}", flush=True)
-            return {"template": name, "reused": True, "build_sec": 0.0}
         log_dir = self.batch_dir / "template-build-logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f"{name}.log"
-        argv = self.template_argv(spec, image, stem, overlay_pool, disk, force=True, customize=customize)
+        argv = self.template_argv(spec, image, stem, overlay_pool, disk, force=rebuild, customize=customize)
         full = ["sudo", "-n", "env", f"PATH={os.environ.get('PATH', '')}", f"HOME={os.environ.get('HOME', '')}", *argv]
-        t0 = time.monotonic()
-        print(f"[asdax template] building {name} (mode={spec.params['mode']} vmm={spec.params['vmm']} smp={self.args.vcpus})...", flush=True)
-        with open(log_path, "wb") as lf:
-            p = subprocess.run(full, stdout=lf, stderr=subprocess.STDOUT)
-        dt = round(time.monotonic() - t0, 3)
+        print(f"[asdax template] preparing {name} (mode={spec.params['mode']} vmm={spec.params['vmm']} smp={self.args.vcpus})...", flush=True)
+        with open(log_path, "w") as lf:
+            p = subprocess.run(full, stdout=subprocess.PIPE, stderr=lf, text=True)
         if p.returncode != 0:
             tail = log_path.read_bytes()[-2000:].decode(errors="replace")
             raise RuntimeError(f"asdax template build failed for {name} (rc={p.returncode}): {tail}")
-        print(f"[asdax template] built {name} in {dt:.1f}s", flush=True)
-        return {"template": name, "reused": False, "build_sec": dt, "log": str(log_path)}
+        result = None
+        for line in reversed(p.stdout.splitlines()):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and obj.get("name") == name and "reused" in obj:
+                result = obj
+                break
+        if result is None:
+            raise RuntimeError(f"no JSON result line from template build for {name}: {p.stdout!r}")
+        if result["reused"]:
+            print(f"[asdax template] reuse fresh {name}", flush=True)
+        else:
+            print(f"[asdax template] built {name} in {result['build_sec']:.1f}s", flush=True)
+        return {
+            "template": name,
+            "reused": result["reused"],
+            "build_sec": result["build_sec"],
+            "log": str(log_path),
+        }
 
     def start(self):
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.log_f = open(self.log_path, "wb")
-        inner = f'echo $$ > "{self.pid_file}"; shift; exec "$@"'
+        inner = 'echo $$ > "$1"; shift; exec "$@"'
         cmd = [
             "sudo", "-n", "sh", "-c", inner, "sh", str(self.pid_file),
             self.asdax_bin, "--state-dir", str(self.state_dir),
@@ -853,7 +733,7 @@ class BackendDriver:
         self.batch_dir = batch_dir
         self.asdax_service = asdax_service
         self.template_names: dict[str, str] = {}
-        self._prepared_template_keys: dict[str, str] = {}
+        self._template_by_key: dict[str, str] = {}
 
     def preflight_global(self, resolved_traces, manifest):
         args = self.args
@@ -886,19 +766,16 @@ class BackendDriver:
             return
         key_stem = key_stem or stem
         dedupe_key = template_key or f"stem:{key_stem}"
-        if dedupe_key in self._prepared_template_keys:
-            tname = self._prepared_template_keys[dedupe_key]
-            self.template_names[stem] = tname
-            self.template_names[key_stem] = tname
-            return
-        image = manifest_entry["image"]
-        overlay_pool = manifest_entry.get("overlay_pool") or "4G"
-        disk = self.args.disk or manifest_entry.get("disk") or "20G"
-        info = self.asdax_service.build_template(
-            self.spec, image, key_stem, overlay_pool, disk, rebuild=self.args.rebuild_templates,
-        )
-        tname = info["template"]
-        self._prepared_template_keys[dedupe_key] = tname
+        tname = self._template_by_key.get(dedupe_key)
+        if tname is None:
+            image = manifest_entry["image"]
+            overlay_pool = manifest_entry.get("overlay_pool") or "4G"
+            disk = self.args.disk or manifest_entry.get("disk") or "20G"
+            info = self.asdax_service.build_template(
+                self.spec, image, key_stem, overlay_pool, disk, rebuild=self.args.rebuild_templates,
+            )
+            tname = info["template"]
+            self._template_by_key[dedupe_key] = tname
         self.template_names[stem] = tname
         self.template_names[key_stem] = tname
 

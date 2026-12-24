@@ -26,9 +26,20 @@ pub fn repo_root() -> PathBuf {
         .expect("repo root")
 }
 
+/// Missing prerequisite: report SKIP and exit 97.  Cargo translates a
+/// non-zero test exit into its own failure status, so the Python test runner
+/// also recognizes the `### SKIP:` marker in the log.
+pub fn skip(reason: &str, hint: &str) -> ! {
+    eprintln!("### SKIP: {reason}");
+    if !hint.is_empty() {
+        eprintln!("### HINT: {hint}");
+    }
+    std::process::exit(97);
+}
+
 pub fn require_file(path: &Path, hint: &str) {
     if !path.exists() {
-        panic!("missing {} — {}", path.display(), hint);
+        skip(&format!("missing {}", path.display()), hint);
     }
 }
 
@@ -85,10 +96,13 @@ impl Env {
             "build the ublk daemon (make ublk-daemon)",
         );
         if unsafe { libc::geteuid() } != 0 {
-            bail!("this test needs root (ublk ctrl device); run it under sudo");
+            skip(
+                "this test needs root (ublk ctrl device)",
+                "rerun as root, or through `python3 -m lab test --all`",
+            );
         }
         if cfg!(target_arch = "x86_64") && !Path::new("/dev/kvm").exists() {
-            bail!("x86_64 guests need /dev/kvm");
+            skip("x86_64 guests need /dev/kvm", "run on a KVM-capable host");
         }
 
         let work = {
@@ -351,4 +365,28 @@ pub fn qemu_cmdline(env: &Env, sandbox_id: &str) -> anyhow::Result<String> {
         .parse()
         .context("parse qemu.pid")?;
     Ok(String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/cmdline"))?).replace('\0', " "))
+}
+
+/// Run `asdax sandbox <args...>` against the test's service with stdin bytes.
+pub async fn sandbox_cli(
+    env: &Env,
+    args: &[&str],
+    stdin: &[u8],
+) -> anyhow::Result<std::process::Output> {
+    let mut command = env.asdax();
+    command
+        .args([
+            "--api-url",
+            &format!("http://127.0.0.1:{}", env.api_port),
+            "sandbox",
+        ])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut pipe = child.stdin.take().context("stdin pipe")?;
+    tokio::io::AsyncWriteExt::write_all(&mut pipe, stdin).await?;
+    drop(pipe);
+    Ok(child.wait_with_output().await?)
 }

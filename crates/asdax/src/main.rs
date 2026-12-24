@@ -72,7 +72,11 @@ enum TemplateCommand {
     /// Create a template from a docker image or a rootfs directory
     Build(template::BuildArgs),
     /// List templates
-    List,
+    List {
+        /// Print the list as JSON (including snapshot freshness)
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete templates and what they hold
     Delete(template::DeleteArgs),
 }
@@ -103,7 +107,7 @@ async fn run() -> anyhow::Result<i32> {
     match cli.command {
         Command::Serve { listen, port_range } => {
             cfg.ports = config::parse_port_range(&port_range)?;
-            cfg.check()?;
+            cfg.check_vm()?;
             let daemon = ublk::Daemon::start(&cfg).await?;
             let result = api::serve(cfg, listen).await;
             daemon.shutdown().await;
@@ -111,15 +115,28 @@ async fn run() -> anyhow::Result<i32> {
         }
         Command::Template { command } => match command {
             TemplateCommand::Build(args) => {
-                cfg.check()?;
-                let daemon = ublk::Daemon::start(&cfg).await?;
-                let result = template::build(&cfg, &args).await;
-                daemon.shutdown().await;
-                result?;
+                template::validate_build(&args)?;
+                template::check_tools(&cfg, &args)?;
+                if args.if_fresh && template::reusable(&cfg, &args) {
+                    template::print_build_result(&args.name, true, 0.0, args.json);
+                } else {
+                    cfg.check_vm()?;
+                    let daemon = ublk::Daemon::start(&cfg).await?;
+                    let started = std::time::Instant::now();
+                    let result = template::build(&cfg, &args).await;
+                    daemon.shutdown().await;
+                    result?;
+                    template::print_build_result(
+                        &args.name,
+                        false,
+                        started.elapsed().as_secs_f64(),
+                        args.json,
+                    );
+                }
             }
-            TemplateCommand::List => template::list(&cfg)?,
+            TemplateCommand::List { json } => template::list(&cfg, json)?,
             TemplateCommand::Delete(args) => {
-                cfg.check()?;
+                cfg.check_ublk()?;
                 let daemon = ublk::Daemon::start(&cfg).await?;
                 let result = template::delete(&cfg, &args.names).await;
                 daemon.shutdown().await;

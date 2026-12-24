@@ -1,8 +1,8 @@
 #!/bin/bash
 # Boot one guest straight from a kernel + initramfs for manual debugging
-# (also the inner boot driver of dev/nested-kvm.sh).
+# (also the inner boot driver of scripts/nested-kvm.sh).
 #
-#   dev/guest-boot.sh <workdir> <image> <initrd> <append> <timeout> <marker-regex> \
+#   scripts/guest-boot.sh <workdir> <image> <initrd> <append> <timeout> <marker-regex> \
 #       [extra qemu args...]
 #
 # Boots one guest (machine/accel follow the guest arch: x86_64 runs `-M pc`

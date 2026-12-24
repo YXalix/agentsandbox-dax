@@ -7,8 +7,8 @@ AGENTS.md 只保留入口指针，细节以本文为准。
 
 `make smoke`（免 root 快集）/ `make smoke-all`（追加 root 集）= `python3 -m lab test [--all]`。
 
-- 每套是 `lab/tests/<name>.py` 的 `run(argv)`，runner 把它当独立进程跑、**只看退出码**（`0`=过、`97`=前置缺失 SKIP+HINT、其余=FAIL），日志在 `build/selftest/last/<suite>.log`。
-- root 套件由 runner 自动 `sudo -n -E` 重入，并把 `target/debug`、`build/lab`、`build/selftest` 属主改回调用者。
+- 每套是 `lab/tests/<name>.py` 模块、一个 `Suite.command` 命令或一个 Rust 集成测试，runner 把它当独立进程跑。判定：`0` 且无 `### SKIP` 行 = PASS；退出码 `97` 或日志含 `### SKIP` 行 = SKIP（cargo 会把 Rust 测试的 `exit(97)` 转成 101，所以 Rust 测试统一用 `tests/common::skip()` 打印 `### SKIP` 再退出）；其余 = FAIL。`Suite.needs` 里的路径由 runner 启动前预检，缺失直接记 SKIP+HINT。日志在 `build/selftest/last/<suite>.log`。
+- root 套件合并在一次 `sudo -n -E` 子进程里运行，子进程把每套真实 verdict 与耗时写入 `--result-json` 回传给外层统一汇总（内层 SKIP 不会被标成 PASS，`--keep`/`--timeout`/单套 extra 参数均透传）；每套结束时把 `target/debug`、`build/lab`、日志目录属主改回调用者。
 - 单套：`python3 -m lab test <name> [-- --keep]`（失败时保留 guest 供 `python3 -m lab console|exec <name>` 查看），或直接 `python3 -m lab.tests.<module> [参数]`。
 - `--list` 自描述；注册表在 `lab/tests/__init__.py`（新增套件 = 新模块 + 一行 `Suite`）。
 - **Firecracker 后端**：`LAB_VMM=firecracker python3 -m lab test` 让全部 fast 套件改用 Firecracker（KVM + 静态 musl 二进制，经宿主 vsock UDS 连 agent，无需 `/dev/vhost-vsock`）；手工起 guest 用 `python3 -m lab up --vmm firecracker`。
@@ -30,6 +30,8 @@ with guest(name, memory=..., pmem=[(path, ro)], disks=[...], files={...}) as vm:
 
 ## 各套件
 
+- **tracebench 离线单测**（`tracebench-selftest`，fast，`Suite.command` 调 `python3 -m tracebench.selftest`）：后端规格解析、沙箱 `asdax.json` 角色读取与 VMA 分类、guest agent HTTP 帧编解码（含 `ERR` 与 `RC 124`）、图表刻度、数据集 Profile/共享模板 key、SWE `Tests run` 与 OSWorld prepare 分叉排除、多页报告生成。
+
 - **pmem 共享 vmemmap**（`pmem_vmemmap.py`）：同一内核下 2 GiB vs 6 GiB pmem 的 MemFree 差 = 每 GiB struct page 开销（共享内核 ≈0，经典 16 KiB/MiB；阈值 16 MiB 余量大，不抖）。物化断言**不看 MemFree**——补丁 0007 给每次真实 vmemmap 物化加了 `/proc/vmstat` 计数器 `vmemmap_materialized`，断言直接落在机制上（无采样、无中位）：建 256 MiB 文件 ≤8 页（仅 ext2 元数据块被块设备 page cache 弄脏时物化；数据直拷不物化）、整文件首遍 mmap 恰为 1024（= 256 MiB / 256 KiB-per-vmemmap-page）+ ≤8 页元数据、二遍 +0、原地覆盖（conv=notrunc）+0；阶段间用 `sync` 框住回写使计数确定。原「boot→write <8 MiB」MemFree 单点断言已删除（2026-12-21 观测到同二进制 FAIL↔PASS 翻转，stash 回退证实与代码无关）。基线内核用 `scripts/kernel-ab.sh 0005` 生成后 `make pmem-smoke PMEM_ARGS="--baseline <Image>"`。
 - **erofs 页缓存共享**（`erofs_ishare.py`）：三块同内容盘（vda/vdb 带 `--xattr-inode-digest`、`inode_share,domain_id=t1` 挂载；vdc 无 digest 普通挂载作对照），看 drop_caches 后的 `Cached` 增量：单文件 ≈8 MiB、同挂载第二份 ≈0、跨镜像 ≈0、普通挂载两份 ≈16 MiB；O_DIRECT 在共享挂载被拒、普通挂载可用；各挂载 md5 与 host 一致。需要 mkfs.erofs ≥ 1.9（`make erofs`）。
 - **两 guest 共享只读 lower**（`daxfs_share.py [erofs|daxfs]`）：两台 VM 映射同一 virtio-pmem 文件各读 80 MiB + mmap 48 MiB；断言 host 单份驻留、`sharing()` 成立、guest `Cached` 不涨、md5 与 host 一致。EROFS FS-DAX 会物化 vmemmap、DAXFS 不会——这项成本只打印不断言。
@@ -38,11 +40,13 @@ with guest(name, memory=..., pmem=[(path, ro)], disks=[...], files={...}) as vm:
 - **产品路径**（root，`crates/asdax/tests/{cow_isolation_smoke,agent_smoke,firecracker_smoke}.rs`，`#[ignore]`，runner 以 `cargo test … --ignored` 跑；共用脚手架 `crates/asdax/tests/common/`：私有 state/runtime、`Env` 的 `Drop` 兜底防 panic 泄漏 root 进程）：
   - cow（`product-cow-isolation`）：COW 隔离、直接写 `/dev/pmem0` 投毒不污染模板与邻沙箱、teardown 零 STOP_DEV 超时。
   - agent（`product-agent`）：模板带 vsock 设备、恢复 VM 的 cid=端口、中继+404、exec/push/pull、超时、双沙箱互不串线。
+  - pmem 共享（`product-pmem-share`，`pmem_share_smoke.rs`）：`--mode pmem --lower erofs` 模板双沙箱读同一组 80 MiB 文件后，两 QEMU 在 `rootfs.erofs` VMA 上的 pagemap PFN 交集 ≥1024 页（PFN 隐藏时退回 smaps Rss vs mincore 驻留），并断言 `asdax.json` 的 pid 与 `shared_file` 角色正确、沙箱删除后清空。替代旧 `dev/pmem-shared-smoke.sh`（不再用固定端口、`uv` 或非 root serve）。
   - firecracker（`product-firecracker`）：`--vmm firecracker` 在 `ublk` / `pmem --upper-pmem` / `daxfs --backing-pmem` 三种模式下建模板、双沙箱恢复快照；断言 guest `eth0` 只有本沙箱 `/30`（与宿主 TAP 一致，不残留模板 VM 的 `ip=`）、vsock UDS 中继 PING/exec/push/pull、写隔离、`pmem` 双沙箱共享同一 `rootfs.erofs` inode 与同一 `MAP_PRIVATE` 内存 loop、`template delete` 在使用中拒绝、销毁后 TAP 无残留；缺 `build/bin/firecracker` 或非 root/无 KVM 时退出 97 SKIP。
 
 ## 并发轨迹基准（tracebench：SWE-bench 与 OSWorld）
 
 旧的 guest 内微基准（`lab bench`）与基于外部 runner 的 `replay-bench` / OSWorld ab 回放测试已移除。
+tracebench 跑 asdax 后端只需标准库 Python（agent HTTP 中继通道），不依赖 `e2b` Python 包。
 现在唯一保留的端到端轨迹基准是仓库内自包含的 `tracebench` 包（纯宿主机 `/proc` 采样，不在 guest 内执行任何采样命令）：
 
 ```bash

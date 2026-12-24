@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
+import json
 from pathlib import Path
 import platform
 
@@ -35,26 +35,6 @@ SWEBENCH_TYPES = {
 }
 
 
-def parse_trajectory_dirs(dataset_yaml: Path) -> dict[str, str]:
-    if not dataset_yaml.is_file():
-        return {}
-    out = {}
-    in_block = False
-    for line in dataset_yaml.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not line.startswith((" ", "\t")):
-            in_block = stripped == "trajectory_dirs:"
-            continue
-        if in_block and ":" in stripped:
-            k, _, v = stripped.partition(":")
-            v = v.strip().strip("'\"")
-            if v:
-                out[k.strip().strip("'\"")] = v
-    return out
-
-
 @dataclass(frozen=True)
 class DatasetSpec:
     key: str
@@ -76,21 +56,19 @@ class DatasetSpec:
 
     def pool_dir(self, traces_dir: Path, machine: str | None = None) -> Path:
         machine = machine or platform.machine()
-        pools = parse_trajectory_dirs(traces_dir / "dataset.yaml")
-        if pools:
+        manifest_path = traces_dir / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            pools = manifest.get("trajectory_dirs") or {}
             keys = ("x86", "x86_64") if machine == "x86_64" else ("arm64", "aarch64", "arm")
             for k in keys:
-                if k in pools and (traces_dir / pools[k]).is_dir():
+                if pools.get(k) and (traces_dir / pools[k]).is_dir():
                     return traces_dir / pools[k]
-        if machine == "x86_64":
-            for cand in ("replays", "replays-x86"):
-                if (traces_dir / cand).is_dir():
-                    return traces_dir / cand
-        else:
-            for cand in ("replays-arm", "replays"):
-                if (traces_dir / cand).is_dir():
-                    return traces_dir / cand
-        return traces_dir / ("replays" if machine == "x86_64" else "replays-arm")
+        candidates = ("replays-x86", "replays") if machine == "x86_64" else ("replays-arm", "replays")
+        for cand in candidates:
+            if (traces_dir / cand).is_dir():
+                return traces_dir / cand
+        return traces_dir / candidates[0]
 
     def resolve_trace_path(self, traces_dir: Path, stem: str) -> Path:
         direct = Path(stem)
@@ -134,7 +112,6 @@ class DatasetSpec:
     def template_key_for(self, stem: str, image: str) -> tuple[str, str]:
         """Return (key_stem_for_template_name, dedupe_key) for a trace's backend template."""
         if self.shared_template_per_image:
-            digest = hashlib.sha1(image.encode()).hexdigest()[:10]
             return "osworld", f"image:{image}"
         return stem, f"stem:{stem}"
 
@@ -166,7 +143,7 @@ DATASETS = {
         fallback_disk="8G",
         default_command_timeout=600.0,
         fallback_overlay_pool="64M",
-        default_customize_rel="dev/osworld-customize-rootfs.sh",
+        default_customize_rel="tracebench/customize/osworld-rootfs.sh",
         shared_template_per_image=True,
     ),
 }

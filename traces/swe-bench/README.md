@@ -2,8 +2,7 @@
 
 仓库自带的 SWE-bench 回放轨迹池（`replays/` 下 55 条，与外部
 `agent-workload-benchmark-suite` 的 `artifacts/swe-bench` 运行集一一对应），每条轨迹经
-`manifest.json` 绑定 OCI 镜像、`memory`、`overlay_pool` 与历史 `swb-*` 模板名。`dataset.yaml` 声明
-`replays/` 布局。
+`manifest.json` 绑定 OCI 镜像、`memory`、`overlay_pool` 与历史 `swb-*` 模板名；轨迹位于 `replays/`。
 
 当前统一的轨迹回放基准 `tracebench`（`python3 -m tracebench`，默认 `--dataset swe-bench`；OSWorld 场景
 用 `--dataset osworld` 读 `../osworld/`）直接读取这里的 `manifest.json` 与

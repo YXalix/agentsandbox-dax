@@ -421,6 +421,7 @@ impl App {
             vm.shutdown(&self.cfg).await;
             return Err(error);
         }
+        write_runtime_meta(dir, &vm, &root, &memory, meta.upper_pmem)?;
         Ok(vm)
     }
 
@@ -594,6 +595,50 @@ fn prune_sandbox_logs(cfg: &Config, keep: usize) {
             error!("pruning sandbox logs {}: {error}", path.display());
         }
     }
+}
+
+/// Machine-readable view of a sandbox's VMM pid and VMA roles, so host-side
+/// tools (like tracebench) never have to infer them from `ublk-pool/` records
+/// or QEMU argv.  Kept world-readable because serve runs as root while
+/// sampling tools usually run as the invoking user.
+fn write_runtime_meta(
+    dir: &Path,
+    vm: &Vm,
+    root: &Root,
+    memory: &Path,
+    upper_pmem: bool,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut shared_file: Vec<&Path> = Vec::new();
+    let mut priv_pmem: Vec<&Path> = Vec::new();
+    match root {
+        Root::Ublk { .. } => {}
+        Root::Pmem { lower, upper } => {
+            shared_file.push(lower.as_path());
+            if upper_pmem {
+                priv_pmem.push(upper.as_path());
+            }
+        }
+        Root::Daxfs { region, backing } => {
+            priv_pmem.push(region.as_path());
+            shared_file.push(backing.as_path());
+        }
+    }
+    let paths = |items: &[&Path]| -> Vec<String> {
+        items.iter().map(|p| p.display().to_string()).collect()
+    };
+    let value = serde_json::json!({
+        "pid": vm.pid(),
+        "ram": [memory.display().to_string()],
+        "shared_file": paths(&shared_file),
+        "priv_pmem": paths(&priv_pmem),
+    });
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    let path = dir.join("asdax.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&value)?)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    Ok(())
 }
 
 async fn delete_stale_devices(cfg: &Config, dir: &Path) {

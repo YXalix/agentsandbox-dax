@@ -74,12 +74,12 @@ NISV 不退出到用户态）；旧 virtio-fs 版 QEMU 补丁还只匹配 `TYPE_
 
 ## nested KVM（无宿主 `/dev/kvm`）排障
 
-`dev/nested-kvm.sh` 用 TCG `virtualization=on` 起外层 VM 提供 `/dev/kvm`，再在 chroot 里以内层
+`scripts/nested-kvm.sh` 用 TCG `virtualization=on` 起外层 VM 提供 `/dev/kvm`，再在 chroot 里以内层
 `--accel kvm` 跑测试。本机（aarch64、无 `/dev/kvm`）实测注意：
 - 默认 `OUTER_KERNEL=/boot/vmlinuz-$(uname -r)` 若是带厂商 CVM 补丁的定制内核（如本机 `6.6.0+` 出现
   `kvm_cvm_map_ipa` / `__skip_pauth_save` nVHE hyp panic），换发行版内核即可，不要额外加
   `OUTER_APPEND="kvm-arm.mode=vhe"`（`vhe` 非合法 mode 字符串，报 `Malformed early option`）：
-  `RELEASE=6.6.0-145.3.26.157.oe2403sp3.aarch64 OUTER_KERNEL=/boot/vmlinuz-$RELEASE bash dev/nested-kvm.sh`。
+  `RELEASE=6.6.0-145.3.26.157.oe2403sp3.aarch64 OUTER_KERNEL=/boot/vmlinuz-$RELEASE bash scripts/nested-kvm.sh`。
 - 模块目录是 `.ko.xz` 压缩模块、部分模块内置/缺失或串口回车符时脚本已做容错（解压 `.ko.xz` 进
   initramfs、跳过缺失模块、`NESTED: test exit=` 去掉 `\r` 再解析返回码），并会尝试加载 `vhost_vsock`
   （外层 `/dev/vhost-vsock` 存在，内层 guest 用默认 vsock transport 可正常连 agent；本机 serial

@@ -254,6 +254,13 @@ impl Vm {
         }
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Qemu(vm) => vm.pid(),
+            Self::Firecracker(vm) => vm.pid(),
+        }
+    }
+
     pub fn agent_transport(&self) -> AgentTransport {
         match self {
             Self::Qemu(vm) => vm.agent_transport(),

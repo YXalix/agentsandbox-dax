@@ -10,20 +10,14 @@ JOBS ?= 4
 export CARGO_BUILD_JOBS = $(JOBS)
 export JOBS
 
-.PHONY: check check-workspace test test-workspace fmt fmt-check build release
+.PHONY: check test fmt fmt-check build release
 .PHONY: qemu firecracker kernel busybox envd agent initramfs ublk-daemon regctl erofs daxfs artifacts
 .PHONY: smoke smoke-all rebuild-templates pmem-smoke trace-bench
 
 check:
-	cd "$(ROOT)" && $(CARGO) check --locked
-
-check-workspace:
 	cd "$(ROOT)" && $(CARGO) check --workspace --locked
 
 test:
-	cd "$(ROOT)" && $(CARGO) test --locked
-
-test-workspace:
 	cd "$(ROOT)" && $(CARGO) test --workspace --locked
 
 fmt:
@@ -98,11 +92,11 @@ smoke-all:
 rebuild-templates:
 	cd "$(ROOT)" && ./scripts/rebuild-templates.sh
 
-# The FS-DAX shared vmemmap measurement alone.  PMEM_ARGS="--baseline
-# <Image>" compares against a kernel built without the patches
-# (`scripts/kernel-ab.sh 0005`).
+# The FS-DAX shared vmemmap measurement alone, through the unified lab
+# runner.  PMEM_ARGS="--baseline <Image>" compares against a kernel built
+# without the patches (`scripts/kernel-ab.sh 0005`).
 pmem-smoke:
-	cd "$(ROOT)" && python3 -m lab.tests.pmem_vmemmap $(PMEM_ARGS)
+	cd "$(ROOT)" && python3 -m lab test pmem-vmemmap -- $(PMEM_ARGS)
 
 # SWE-bench concurrent trace replay benchmark (host-only /proc sampling,
 # HTML + SVG + 2x PNG reports under swe-runs/). Extra CLI options via ARGS="...".
