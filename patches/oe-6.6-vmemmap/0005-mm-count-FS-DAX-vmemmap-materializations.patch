@@ -1,4 +1,4 @@
-From 9d69d2a57ee3d52bbe2b568bb9dd728315167e30 Mon Sep 17 00:00:00 2001
+From 1dc76ef8c77f5408bf9a46cd70597a2afbb80026 Mon Sep 17 00:00:00 2001
 From: nashzhou <nashzzhou@qq.com>
 Date: Wed, 30 Dec 2026 11:44:18 +0800
 Subject: [PATCH 5/5] mm: count FS-DAX vmemmap materializations
@@ -68,7 +68,7 @@ compiled. Verified on the off kernel in three independent ways:
 
 Measured /proc/vmstat data summary across kernels built from this exact
 source tree (final commit git tree hash byte-identical to tested):
-  tree = 1ba5a27ce02415ee73a7eae6ffbb4872fe40373f
+  tree=1ba5a27ce02415ee73a7eae6ffbb4872fe40373f
   on  Image (10,949,632 B) sha256:
       50c7b98fed353a6f2c99df31f53cf5a07aa8edea6ceca3e567d113f6dc63f968
   off Image (10,945,536 B) sha256:
