@@ -1,4 +1,4 @@
-From 36eca2f5cbe094b9aaedb269a8baaddf27c7223f Mon Sep 17 00:00:00 2001
+From 0b4f7c857737d09480ca07cd7a67cc6f8aa61a52 Mon Sep 17 00:00:00 2001
 From: Muchun Song <songmuchun@bytedance.com>
 Date: Wed, 30 Dec 2026 11:44:18 +0800
 Subject: [PATCH 3/5] mm: add shared read-only vmemmap support for FS-DAX
@@ -85,22 +85,29 @@ Signed-off-by: Muchun Song <songmuchun@bytedance.com>
    CONFIG_KABI_COMPAT=y, CONFIG_KABI_RESERVE=y,
    CONFIG_KABI_SIZE_ALIGN_CHECKS=y (7 touched .o files rebuilt cleanly).
 
-3. Base-PTE PAGE_KERNEL_RO population without changing exported helper
-   signatures. OLK-6.6 vmemmap_pte_populate(pmd, addr, node, altmap, reuse)
-   is non-static and declared in include/linux/mm.h, and always maps with
-   PAGE_KERNEL; arm64 vmemmap_populate() also prefers PMD hugepages for a
-   whole section. Keep vmemmap_pte_populate() signature unchanged and wrap
-   it around a new static __vmemmap_pte_populate(..., pgprot_t prot), plus
-   static __vmemmap_populate_address(..., prot) and
-   vmemmap_populate_range_prot(..., prot) for the shared branch. The shared
-   branch calls vmemmap_populate_range_prot(start, end, nid, NULL,
-   pgmap->vmemmap_shared_page, PAGE_KERNEL_RO) directly from
-   __populate_section_memmap() before vmemmap_can_optimize(), so every
-   vmemmap PTE maps the single template page read-only using base PTEs
-   (no PMD leaf, no compound/HVO dedup). Existing callers still pass
-   PAGE_KERNEL through the original wrappers. Reuses vmemmap_pte_populate's
-   existing get_page(reuse) for each populated vmemmap page so each PTE
-   holds one reference on the template.
+3. Base-PTE PAGE_KERNEL_RO population without touching classic paths.
+   OLK-6.6 vmemmap_pte_populate(pmd, addr, node, altmap, reuse) is exported
+   in include/linux/mm.h and vmemmap_populate_address()/vmemmap_populate_range()
+   are file-local. All three keep their exact signatures and bodies from
+   OLK-6.6 (zero wrapper layers). A separate static helper
+   vmemmap_populate_shared_pages() under #ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
+   walks pgd/p4d/pud/pmd with the existing vmemmap_*_populate() helpers and
+   installs base PTEs of pgmap->vmemmap_shared_page with PAGE_KERNEL_RO and
+   get_page(reuse) per populated PTE (no PMD leaf, no compound/HVO dedup).
+   __populate_section_memmap() calls it before vmemmap_can_optimize().
+   With CONFIG_FS_DAX_SHARED_VMEMMAP=n (checked on a non-KABI build by
+   objcopy-extracting .text and diffing objdump -dr against unpatched
+   OLK-6.6), every classic/HVO populate function's .text is unchanged
+   with no added call indirection; the sole byte delta in
+   mm/sparse-vmemmap.o is the pgmap->range displacement 0x88 -> 0x90 in
+   __populate_section_memmap() (absent with CONFIG_KABI_RESERVE=y where
+   the KABI_USE union preserves offsets).
+   pgmap_vmemmap_optimizable() checks both PGMAP_VMEMMAP_OPTIMIZATION and
+   vmemmap_shared_page != NULL (plus IS_ENABLED on the config symbol), so
+   non-opted-in dev_pagemap users are never affected. Also no
+   EXPORT_SYMBOL_GPL on vmemmap_materialize_page(): its sole caller is
+   fs/dax.o and FS_DAX is bool (built-in only), keeping Module.symvers and
+   the exported symbol set unchanged.
 
 4. Poison and altmap safety on read-only shared pages.
    - page_init_poison() lives in mm/sparse.c sparse_add_section() in 6.6
@@ -222,16 +229,16 @@ consoles across all lab and snapshot/restore runs below.
 
 Signed-off-by: nashzhou <nashzzhou@qq.com>
 ---
- include/linux/memremap.h |  22 +++++++-
+ include/linux/memremap.h |  23 +++++++-
  mm/Kconfig               |  14 +++++
- mm/memremap.c            |  59 +++++++++++++++++--
- mm/mm_init.c             |  12 ++++
- mm/sparse-vmemmap.c      | 119 ++++++++++++++++++++++++++++++++++-----
+ mm/memremap.c            |  59 ++++++++++++++++++---
+ mm/mm_init.c             |  12 +++++
+ mm/sparse-vmemmap.c      | 112 ++++++++++++++++++++++++++++++++++++++-
  mm/sparse.c              |   4 +-
- 6 files changed, 207 insertions(+), 23 deletions(-)
+ 6 files changed, 214 insertions(+), 10 deletions(-)
 
 diff --git a/include/linux/memremap.h b/include/linux/memremap.h
-index 237b04d9ab1b..0f0ac028eebc 100644
+index 237b04d9ab1b..e3df0210d10e 100644
 --- a/include/linux/memremap.h
 +++ b/include/linux/memremap.h
 @@ -9,6 +9,7 @@
@@ -269,13 +276,14 @@ index 237b04d9ab1b..0f0ac028eebc 100644
  	KABI_RESERVE(2)
  	KABI_RESERVE(3)
  	KABI_RESERVE(4)
-@@ -260,4 +263,19 @@ static inline void put_dev_pagemap(struct dev_pagemap *pgmap)
+@@ -260,4 +263,20 @@ static inline void put_dev_pagemap(struct dev_pagemap *pgmap)
  		percpu_ref_put(&pgmap->ref);
  }
  
 +static inline bool pgmap_vmemmap_optimizable(struct dev_pagemap *pgmap)
 +{
 +	return IS_ENABLED(CONFIG_FS_DAX_SHARED_VMEMMAP) && pgmap &&
++		(pgmap->flags & PGMAP_VMEMMAP_OPTIMIZATION) &&
 +		pgmap->vmemmap_shared_page != NULL;
 +}
 +
@@ -473,117 +481,61 @@ index add1e2a227de..43f961792e6e 100644
  
  	pr_debug("%s initialised %lu pages in %ums\n", __func__,
 diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
-index c33dc69a26df..3e28a7b7d474 100644
+index c33dc69a26df..516ed81466a1 100644
 --- a/mm/sparse-vmemmap.c
 +++ b/mm/sparse-vmemmap.c
-@@ -142,9 +142,11 @@ void __meminit vmemmap_verify(pte_t *pte, int node,
- 			start, end - 1);
- }
- 
--pte_t * __meminit vmemmap_pte_populate(pmd_t *pmd, unsigned long addr, int node,
--				       struct vmem_altmap *altmap,
--				       struct page *reuse)
-+static pte_t * __meminit __vmemmap_pte_populate(pmd_t *pmd, unsigned long addr,
-+						int node,
-+						struct vmem_altmap *altmap,
-+						struct page *reuse,
-+						pgprot_t prot)
- {
- 	pte_t *pte = pte_offset_kernel(pmd, addr);
- 	if (pte_none(ptep_get(pte))) {
-@@ -168,12 +170,19 @@ pte_t * __meminit vmemmap_pte_populate(pmd_t *pmd, unsigned long addr, int node,
- 			get_page(reuse);
- 			p = page_to_virt(reuse);
- 		}
--		entry = pfn_pte(__pa(p) >> PAGE_SHIFT, PAGE_KERNEL);
-+		entry = pfn_pte(__pa(p) >> PAGE_SHIFT, prot);
- 		set_pte_at(&init_mm, addr, pte, entry);
- 	}
- 	return pte;
- }
- 
-+pte_t * __meminit vmemmap_pte_populate(pmd_t *pmd, unsigned long addr, int node,
-+				       struct vmem_altmap *altmap,
-+				       struct page *reuse)
-+{
-+	return __vmemmap_pte_populate(pmd, addr, node, altmap, reuse, PAGE_KERNEL);
-+}
-+
- static void * __meminit vmemmap_alloc_block_zero(unsigned long size, int node)
- {
- 	void *p = vmemmap_alloc_block(size, node);
-@@ -248,9 +257,10 @@ pgd_t * __meminit vmemmap_pgd_populate(unsigned long addr, int node)
- 	return pgd;
- }
- 
--static pte_t * __meminit vmemmap_populate_address(unsigned long addr, int node,
--					      struct vmem_altmap *altmap,
--					      struct page *reuse)
-+static pte_t * __meminit __vmemmap_populate_address(unsigned long addr, int node,
-+						    struct vmem_altmap *altmap,
-+						    struct page *reuse,
-+						    pgprot_t prot)
- {
- 	pgd_t *pgd;
- 	p4d_t *p4d;
-@@ -270,7 +280,7 @@ static pte_t * __meminit vmemmap_populate_address(unsigned long addr, int node,
- 	pmd = vmemmap_pmd_populate(pud, addr, node);
- 	if (!pmd)
- 		return NULL;
--	pte = vmemmap_pte_populate(pmd, addr, node, altmap, reuse);
-+	pte = __vmemmap_pte_populate(pmd, addr, node, altmap, reuse, prot);
- 	if (!pte)
- 		return NULL;
- 	vmemmap_verify(pte, node, addr, addr + PAGE_SIZE);
-@@ -278,16 +288,17 @@ static pte_t * __meminit vmemmap_populate_address(unsigned long addr, int node,
- 	return pte;
- }
- 
--static int __meminit vmemmap_populate_range(unsigned long start,
--					    unsigned long end, int node,
--					    struct vmem_altmap *altmap,
--					    struct page *reuse)
-+static int __meminit vmemmap_populate_range_prot(unsigned long start,
-+						 unsigned long end, int node,
-+						 struct vmem_altmap *altmap,
-+						 struct page *reuse,
-+						 pgprot_t prot)
- {
- 	unsigned long addr = start;
- 	pte_t *pte;
- 
- 	for (; addr < end; addr += PAGE_SIZE) {
--		pte = vmemmap_populate_address(addr, node, altmap, reuse);
-+		pte = __vmemmap_populate_address(addr, node, altmap, reuse, prot);
- 		if (!pte)
- 			return -ENOMEM;
- 	}
-@@ -295,12 +306,88 @@ static int __meminit vmemmap_populate_range(unsigned long start,
- 	return 0;
- }
- 
-+static int __meminit vmemmap_populate_range(unsigned long start,
-+					    unsigned long end, int node,
-+					    struct vmem_altmap *altmap,
-+					    struct page *reuse)
-+{
-+	return vmemmap_populate_range_prot(start, end, node, altmap, reuse,
-+					  PAGE_KERNEL);
-+}
-+
-+static pte_t * __meminit vmemmap_populate_address(unsigned long addr, int node,
-+						  struct vmem_altmap *altmap,
-+						  struct page *reuse)
-+{
-+	return __vmemmap_populate_address(addr, node, altmap, reuse, PAGE_KERNEL);
-+}
-+
- int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
- 					 int node, struct vmem_altmap *altmap)
- {
+@@ -301,6 +301,113 @@ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
  	return vmemmap_populate_range(start, end, node, altmap, NULL);
  }
  
++#ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
++static int __meminit vmemmap_populate_shared_pages(unsigned long start,
++						   unsigned long end,
++						   int node,
++						   struct page *reuse)
++{
++	unsigned long addr;
++
++	for (addr = start; addr < end; addr += PAGE_SIZE) {
++		pgd_t *pgd;
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++		pte_t *pte;
++
++		pgd = vmemmap_pgd_populate(addr, node);
++		if (!pgd)
++			return -ENOMEM;
++		p4d = vmemmap_p4d_populate(pgd, addr, node);
++		if (!p4d)
++			return -ENOMEM;
++		pud = vmemmap_pud_populate(p4d, addr, node);
++		if (!pud)
++			return -ENOMEM;
++		pmd = vmemmap_pmd_populate(pud, addr, node);
++		if (!pmd)
++			return -ENOMEM;
++		pte = pte_offset_kernel(pmd, addr);
++		if (pte_none(ptep_get(pte))) {
++			get_page(reuse);
++			set_pte_at(&init_mm, addr, pte,
++				   pfn_pte(__pa(page_to_virt(reuse)) >> PAGE_SHIFT,
++					   PAGE_KERNEL_RO));
++		}
++		vmemmap_verify(pte, node, addr, addr + PAGE_SIZE);
++	}
++
++	return 0;
++}
++#else
++static inline int vmemmap_populate_shared_pages(unsigned long start,
++						unsigned long end,
++						int node, struct page *reuse)
++{
++	return -EINVAL;
++}
++#endif /* CONFIG_FS_DAX_SHARED_VMEMMAP */
++
 +#ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
 +static int __vmemmap_materialize_page(struct page *page)
 +{
@@ -641,21 +593,19 @@ index c33dc69a26df..3e28a7b7d474 100644
 +
 +	return 0;
 +}
-+EXPORT_SYMBOL_GPL(vmemmap_materialize_page);
 +#endif /* CONFIG_FS_DAX_SHARED_VMEMMAP */
 +
  void __weak __meminit vmemmap_set_pmd(pmd_t *pmd, void *p, int node,
  				      unsigned long addr, unsigned long next)
  {
-@@ -467,7 +554,11 @@ struct page * __meminit __populate_section_memmap(unsigned long pfn,
+@@ -467,7 +574,10 @@ struct page * __meminit __populate_section_memmap(unsigned long pfn,
  		!IS_ALIGNED(nr_pages, PAGES_PER_SUBSECTION)))
  		return NULL;
  
 -	if (vmemmap_can_optimize(altmap, pgmap))
 +	if (pgmap_vmemmap_optimizable(pgmap))
-+		r = vmemmap_populate_range_prot(start, end, nid, NULL,
-+						pgmap->vmemmap_shared_page,
-+						PAGE_KERNEL_RO);
++		r = vmemmap_populate_shared_pages(start, end, nid,
++						  pgmap->vmemmap_shared_page);
 +	else if (vmemmap_can_optimize(altmap, pgmap))
  		r = vmemmap_populate_compound_pages(pfn, start, end, nid, pgmap);
  	else
