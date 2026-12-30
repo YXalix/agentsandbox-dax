@@ -1,0 +1,248 @@
+From 480d433e6f4706fe7dc55db9c829782d4ee4d462 Mon Sep 17 00:00:00 2001
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Wed, 30 Dec 2026 11:44:18 +0800
+Subject: [PATCH 4/5] fsdax: materialize pmem vmemmap metadata on faults
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+maillist inclusion
+category: feature
+CVE: NA
+
+Reference: https://lore.kernel.org/all/20260903122128.12264-1-songmuchun@bytedance.com/
+Reference: https://patchwork.kernel.org/series/1157080/
+Reference: https://lwn.net/Articles/1092485/
+
+--------------------------------
+
+Pmem FS-DAX registers the device range as ZONE_DEVICE memory, and the
+kernel normally allocates and initializes vmemmap storage for every
+advertised PFN up front. Sparse backing storage and workloads that only use
+the DAX direct-access path may never need writable per-PFN state for most
+of that range, but still pay the memory and initialization cost.
+
+Opt pmem FS-DAX into the shared read-only vmemmap mode and materialize
+private metadata before inserting a PFN into a userspace mapping. PMD
+faults materialize the whole PMD-sized metadata range. PFNs that are never
+faulted continue to use the shared metadata.
+
+This shifts private vmemmap allocation from device registration to the
+first DAX fault for each metadata page, so the struct page overhead tracks
+the faulted DAX working set instead of the full advertised pmem device
+size.
+
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+
+[OLK-6.6 adaptation]
+- drivers/nvdimm/pmem.c pmem_attach_disk(): OLK-6.6 has two FS-DAX
+  registration branches (is_nd_pfn for labeled nd_pfn namespaces, and
+  pmem_should_map_pages(dev) for raw pmem devices), whereas upstream v1
+  4/4 only set PGMAP_VMEMMAP_OPTIMIZATION in the pmem_should_map_pages()
+  branch. Set it in BOTH branches when
+  if (IS_ENABLED(CONFIG_FS_DAX_SHARED_VMEMMAP)) so both nd_pfn and raw
+  virtio-pmem guests benefit, and so CONFIG_FS_DAX_SHARED_VMEMMAP=n folds
+  the flag write away at compile time. Alignment/multi-range guards in
+  pgmap_vmemmap_shared_page_alloc() still silently fall back to classic
+  vmemmap for any non-128-MiB-aligned range.
+- fs/dax.c dax_fault_iter(): include <linux/memremap.h>; insert materialize
+  call right after successful dax_iomap_direct_access() and before
+  dax_insert_entry() (which invokes dax_associate_entry() and writes
+  page->mapping/page->index on the PFN's struct page):
+    err = vmemmap_materialize_page(pfn_to_page(pfn_t_to_pfn(pfn)),
+                                   pmd ? PMD_ORDER : 0);
+  Two 6.6-specific type details:
+  (a) In OLK-6.6 dax_fault_iter() declares "pfn_t pfn"
+    (dax_iomap_direct_access
+      returns pfn_t), not a plain unsigned long pfn as in 7.3, so
+        conversion
+      uses pfn_t_to_pfn(pfn) before pfn_to_page(); passing pfn directly
+        fails
+      to compile on 6.6.
+  (b) include/linux/pgtable.h defines PMD_ORDER as (PMD_SHIFT - PAGE_SHIFT)
+      (= 9 for 2 MiB PMD on 4K pages), which is the number of struct page
+      pages covered per data order — vmemmap_materialize_page(page, order)
+      advances (1UL << order) struct pages (1 << 9 = 512 struct pages = 32
+        KiB
+      of struct page metadata = 8 x 4 KiB vmemmap pages = 2 MiB of pmem
+        data).
+      For PTE faults order=0 materializes the containing vmemmap page for
+      the faulting PFN (and thus the 64 struct pages in that metadata
+        page).
+  - On error return dax_fault_return(err) (-ENOMEM -> VM_FAULT_OOM).
+  - Before dax_insert_entry(): hole/UNWRITTEN non-write faults return
+    earlier
+    via dax_load_hole/dax_pmd_load_hole and materialize nothing; private
+      CoW
+    faults return via dax_fault_cow_page() earlier and touch no device PFN.
+
+Measured fault-path and end-to-end data (openEuler OLK-6.6 branch on
+x86_64 KVM; full test environment and build sha256 listed in commit 3):
+
+1) Exact fault mechanism (lab tests/pmem_vmemmap.py, 1 GiB guest RAM,
+   ext2 (EXT4_USE_FOR_EXT2) mounted -o dax on 2 GiB virtio-pmem):
+   - after mke2fs + mount + small text file: materialized = 0
+     (buffered mkfs and small write do not materialize shared data pages)
+   - each 256 MiB dd write (3 rounds): materialized = +0 above previous
+     count (data copied via direct access, no page faults into userspace)
+   - first mmap pass over fresh 256 MiB: 1025, 1024, 1024 vmemmap pages
+     (expected 1024 = 256 MiB / 256 KiB; +1 in round 0 is ext2 metadata
+     page struct page, inside METADATA_SLACK=8)
+   - second mmap pass over same file: +0, +0, +0 (private metadata reused,
+     idempotent under re-fault)
+   - overwrite existing 256 MiB file (conv=notrunc): +0 materializations
+   - config-off baseline (same tree, CONFIG_FS_DAX_SHARED_VMEMMAP=n):
+     counter compiled out (absent from /proc/vmstat) and identical DAX
+     data contents and readback pass.
+   - non-aligned on kernel: counter present but 0 materializations on
+     every phase, proving fault hook is inert once classic vmemmap chosen.
+
+2) Guest initramfs compatibility for 6.6 (harness repo note):
+   OLK-6.6 roots its mount namespace at rootfs itself (mountinfo "1 1"),
+   whereas 7.3 puts rootfs on top of a nullfs namespace root. Upstream
+   pivot_root(2) checks !mnt_has_parent(root_mnt) and returns EINVAL for
+   rootfs as ns->root, so agentsandbox-dax guest/initramfs/init was updated
+   (chroot /mnt/user first so root has a parent, bind / to /newroot with
+   pre-mounted /agentenv, proc, sysfs, devtmpfs on that self-bind, then
+   pivot_root /newroot /newroot/pivot_old and detach /pivot_old) and packed
+   into build/initramfs.cpio.gz. Verified on 7.3.8 and both 6.6 on/off
+   kernels booting default /init -> pivot-init -> image init without error.
+
+3) End-to-end tracebench replay (agentsandbox-dax tracebench, SWE-bench
+   dataset, QEMU KVM, --accel kvm, memory 4G, vcpus 1, skip-delays default,
+   CPU governor temporarily switched to performance and restored
+   match=True):
+   Backends:
+   - ublk: virtio-blk ext4 COW rootfs (no virtio-pmem FS-DAX), negative
+     control backend label "ublk"
+   - erofs-ovl: asdax:pmem?upper_pmem=0 -> shared EROFS on virtio-pmem
+     (-o ro,dax=always) lower + writable ext4 on ublk upper, mounted as
+     overlayfs in guest. Exercises EROFS FS-DAX fault materialization on
+     a real read-only DAX filesystem plus overlayfs copy-up/writeback.
+
+   Smoke run, 1 trace (moov-io__customers-275) at concurrency=1:
+   - ON kernel: ublk group_wall=47.15s, CPU sum=46.71s, completed=1/1;
+     erofs-ovl group_wall=46.89s, CPU sum=46.68s, completed=1/1;
+     erofs-ovl/ublk wall ratio=1.006x, CPU ratio=1.001x, step rc match
+     100%, tracebench rc=0. Templates built in 2.5s (ublk) and 3.6s
+     (erofs-ovl) from cached lower.
+   - OFF kernel: ublk group_wall=46.46s, erofs-ovl group_wall=46.87s,
+     completed=1/1 each, rc=100% match, tracebench rc=0. ON and OFF
+     template names had different kernel-sha fingerprints (0 overlap).
+
+   Formal run, default clean 5 SWE-bench traces at concurrency=4
+   (traces: moov-io__customers-275, alangpierce__sucrase-800,
+   aquasecurity__tfsec-969, formidablelabs__urql-410,
+   aftership__clickhouse-sql-parser-128), separate ON and OFF batches:
+   - Both batches: tracebench rc=0, batch_meta.failures=0, 5/5 traces with
+     aggregate_valid=true, completed_ok=true, work_divergence=[] (empty),
+     all 10 groups per kernel replicas_completed == concurrency (4/4),
+     total_timeouts=0, within_group_rc_uniformity_pct=100.0%, and
+     host_mem_guard_triggered=false in all 20 groups across both kernels.
+   - Cross-kernel ON vs OFF step-by-step command rc equality across every
+     replica (4 replicas per group): 476/476, 532/532, 420/420, 200/200,
+     188/188 per backend -> 3632/3632 steps identical (100.0%), with
+     identical steps_recorded per replica (119/133/105/50/47) and 0
+     timeouts. (Exact per-kernel workload equivalence confirmed.)
+   - Group wall and VMM RSS (guest RAM RSS / shared file PSS, MiB), ON vs
+     OFF:
+
+     Per-trace ON/OFF (wall s | guest RAM RSS MiB | file PSS MiB):
+     [ublk]  name     wall            RAM             file_PSS
+       ublk moov-275   50.39/50.37   4122.0/4138.5   0.0/0.0
+       ublk sucrase    2.95/2.93     717.5/703.2     0.0/0.0
+       ublk tfsec-969  25.39/25.29   2031.6/2050.1   0.0/0.0
+       ublk urql-410   44.09/43.33   5108.9/5086.3   0.0/0.0
+       ublk parser-128 0.37/0.39     234.4/231.0     0.0/0.0
+     [erofs-ovl] name  wall            RAM             file_PSS
+       erofs-ovl moov-275 49.81/49.85   3286.3/3284.7   278.8/280.3
+       erofs-ovl sucrase  3.06/3.18     493.3/483.7     55.1/56.7
+       erofs-ovl tfsec-969 25.64/25.48   1280.5/1299.7   207.1/207.0
+       erofs-ovl urql-410 42.99/42.64   4766.7/4732.4   175.9/175.9
+       erofs-ovl parser-128 0.38/0.37     216.5/221.1     4.6/4.7
+
+     erofs-ovl vs ublk group_wall ratios (in trace order above):
+     ON  0.988x / 1.038x / 1.010x / 0.975x / 1.015x
+     OFF 0.990x / 1.085x / 1.007x / 0.984x / 0.943x
+     erofs-ovl peak_sum_pss savings vs ublk (in trace order above):
+     ON  13.5% / 23.2% / 26.5% / 3.3% / 6.1% (range 3.3%-26.5%)
+     OFF 13.2% / 23.2% / 26.5% / 3.5% / 3.7% (range 3.5%-26.5%)
+     Peak VMM PSS on erofs-ovl ON vs OFF (per group): 3570.92 vs 3607.85,
+     553.21 vs 541.96, 1493.29 vs 1526.88, 4951.03 vs 4955.32, 206.82 vs
+     209.18 MiB. Guest RAM RSS ON vs OFF on erofs-ovl differs by at most
+     34.3 MiB per 4-replica group (max abs diff 34.26 MiB, ~8.6 MiB per
+     replica; shared file PSS differs by at most 1.55 MiB per group).
+     This workload touches a modest fraction of rootfs extents via mmap
+     faults, so batch RSS differences are small; the deterministic vmemmap
+     saving is proven by Test A's 57.9 MiB saved per 4 GiB pmem in commit
+       3.
+
+   Template isolation and reuse checks:
+   - ON formal batch template names vs OFF formal batch template names:
+     10 vs 10 unique template names, intersection size 0 (kernel sha256
+     and initramfs sha256 are hashed into template_name_for). tracebench
+     passes --kernel explicitly to both template build and serve (sudo env
+     strips ASDAX_KERNEL).
+   - Same-kernel reuse: OFF formal batch reused 2 templates built by OFF
+     smoke via --if-fresh ("reuse fresh" for stb-ublk-...-f0b2a039 and
+     stb-erofs-ovl-...-bf226238). A separate ON rerun at c=1 on
+     moov-io__customers-275 (tracebench rc=0) printed "reuse fresh" for
+     both ON formal templates (stb-ublk-moov-io__customers-275-c163db0d and
+     stb-erofs-ovl-moov-io__customers-275-a02d2096) with 0 template
+       rebuilds.
+
+Signed-off-by: nashzhou <nashzzhou@qq.com>
+---
+ drivers/nvdimm/pmem.c | 4 ++++
+ fs/dax.c              | 6 ++++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/drivers/nvdimm/pmem.c b/drivers/nvdimm/pmem.c
+index eb6369a17696..95b89daee786 100644
+--- a/drivers/nvdimm/pmem.c
++++ b/drivers/nvdimm/pmem.c
+@@ -514,6 +514,8 @@ static int pmem_attach_disk(struct device *dev,
+ 	if (is_nd_pfn(dev)) {
+ 		pmem->pgmap.type = MEMORY_DEVICE_FS_DAX;
+ 		pmem->pgmap.ops = &fsdax_pagemap_ops;
++		if (IS_ENABLED(CONFIG_FS_DAX_SHARED_VMEMMAP))
++			pmem->pgmap.flags |= PGMAP_VMEMMAP_OPTIMIZATION;
+ 		addr = devm_memremap_pages(dev, &pmem->pgmap);
+ 		pfn_sb = nd_pfn->pfn_sb;
+ 		pmem->data_offset = le64_to_cpu(pfn_sb->dataoff);
+@@ -528,6 +530,8 @@ static int pmem_attach_disk(struct device *dev,
+ 		pmem->pgmap.nr_range = 1;
+ 		pmem->pgmap.type = MEMORY_DEVICE_FS_DAX;
+ 		pmem->pgmap.ops = &fsdax_pagemap_ops;
++		if (IS_ENABLED(CONFIG_FS_DAX_SHARED_VMEMMAP))
++			pmem->pgmap.flags |= PGMAP_VMEMMAP_OPTIMIZATION;
+ 		addr = devm_memremap_pages(dev, &pmem->pgmap);
+ 		pmem->pfn_flags |= PFN_MAP;
+ 		bb_range = pmem->pgmap.range;
+diff --git a/fs/dax.c b/fs/dax.c
+index 0471e7a98f8f..db74d8f48188 100644
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -13,6 +13,7 @@
+ #include <linux/fs.h>
+ #include <linux/highmem.h>
+ #include <linux/memcontrol.h>
++#include <linux/memremap.h>
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
+ #include <linux/pagevec.h>
+@@ -1688,6 +1689,11 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 	if (err)
+ 		return pmd ? VM_FAULT_FALLBACK : dax_fault_return(err);
+ 
++	err = vmemmap_materialize_page(pfn_to_page(pfn_t_to_pfn(pfn)),
++				       pmd ? PMD_ORDER : 0);
++	if (err)
++		return dax_fault_return(err);
++
+ 	*entry = dax_insert_entry(xas, vmf, iter, *entry, pfn, entry_flags);
+ 
+ 	if (write && iomap->flags & IOMAP_F_SHARED) {
+-- 
+2.56.1
+

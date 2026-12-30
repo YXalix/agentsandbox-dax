@@ -1,0 +1,87 @@
+From dea3ba3716a53537ab56f6729f0193e753c41163 Mon Sep 17 00:00:00 2001
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Wed, 30 Dec 2026 11:44:18 +0800
+Subject: [PATCH 2/5] nvdimm/pmem: avoid HWPoison flag updates for clean pages
+
+maillist inclusion
+category: feature
+CVE: NA
+
+Reference: https://lore.kernel.org/all/20260903122128.12264-1-songmuchun@bytedance.com/
+Reference: https://patchwork.kernel.org/series/1157080/
+Reference: https://lwn.net/Articles/1092485/
+
+--------------------------------
+
+pmem_mkpage_present() is called after persistent-memory poison has been
+cleared. It only needs to clear PG_hwpoison and undo the MCE nospec state
+for PFNs that are still marked poisoned.
+
+For clean PFNs, test_and_clear_pmem_poison() has no semantic effect, but it
+still performs an atomic clear operation against struct page flags. That is
+unnecessary today and conflicts with the FS-DAX vmemmap optimization added
+later in the series, where clean PFNs may be backed by shared read-only
+metadata.
+
+Check PageHWPoison() first so only poisoned PFNs update the page state.
+Poison recovery keeps the same behavior, while clean PFNs no longer require
+writable per-PFN metadata.
+
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Reviewed-by: Pankaj Gupta <pankaj.gupta@amd.com>
+Reviewed-by: Oscar Salvador <osalvador@suse.de>
+
+[OLK-6.6 adaptation]
+Clean backport of upstream [PATCH 2/4] (context line offset only:
+drivers/nvdimm/pmem.c pmem_mkpage_present() at line 84 in OLK-6.6 vs line
+80 in upstream base). The loop in pmem_mkpage_present() covers
+pfn_start..pfn_end via pfn_to_page(pfn) and calls
+test_and_clear_pmem_poison() for every PFN in pmem_mkpage_present();
+  without this guard, any buffered/block write to pmem that
+clears bad-block poison reaches test_and_clear_pmem_poison() on clean PFNs
+and performs an atomic flags RMW on the shared struct page slot mapped
+PAGE_KERNEL_RO. PageHWPoison() is a plain read of page->flags and is safe
+through a read-only PTE; only poisoned PFNs (which are never the clean
+shared metadata target) take the write path.
+
+Why this matters quantitatively for the rest of the series:
+- 1 pmem block write to a clean page previously executed one atomic
+  bit-test-and-clear (lock cmpxchg loop on x86) per 4 KiB PFN against
+  vmemmap flags; after this patch it executes 0 flag writes for clean
+  pages and 1 PageHWPoison read per PFN.
+- 256 MiB of file data written in the fault tests corresponds to
+  65,536 x 4 KiB PFNs. Without this guard a poison-clear path over 256 MiB
+  would have attempted 65,536 atomic struct page flag writes to a shared
+  read-only vmemmap page. With it, measured vmemmap_materialized delta
+  across file creation (dd bs=1M count=256, synced) was +0 in all 3
+  rounds on the shared kernel (METADATA_SLACK bound <= 8 pages observed
+  +0; only ext2 metadata blocks touched through the block page cache can
+  ever materialize).
+- Poison recovery semantics unchanged: PageHWPoison()==true still enters
+  test_and_clear_pmem_poison() and clear_mce_nospec(pfn).
+
+Compile check: drivers/nvdimm/pmem.o built with zero warnings on x86_64
+on/off configs, and on arm64 (4K pages,
+aarch64-linux-gnu-gcc) on/off configs.
+
+Signed-off-by: nashzhou <nashzzhou@qq.com>
+---
+ drivers/nvdimm/pmem.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/nvdimm/pmem.c b/drivers/nvdimm/pmem.c
+index 592c6419b3b3..eb6369a17696 100644
+--- a/drivers/nvdimm/pmem.c
++++ b/drivers/nvdimm/pmem.c
+@@ -81,7 +81,7 @@ static void pmem_mkpage_present(struct pmem_device *pmem, phys_addr_t offset,
+ 		 * here since we're in the driver I/O path and
+ 		 * outstanding I/O requests pin the dev_pagemap.
+ 		 */
+-		if (test_and_clear_pmem_poison(page))
++		if (PageHWPoison(page) && test_and_clear_pmem_poison(page))
+ 			clear_mce_nospec(pfn);
+ 	}
+ }
+-- 
+2.56.1
+

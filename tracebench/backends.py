@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import base64
+import functools
 import hashlib
 import json
 import os
@@ -556,6 +557,36 @@ class PicoboxSession:
 # ---------------------------------------------------------------------------
 
 
+def resolve_kernel(args) -> Path:
+    kernel = getattr(args, "kernel", None)
+    if kernel:
+        return Path(kernel).resolve()
+    repo = Path(getattr(args, "asdax_repo", None) or Path(__file__).resolve().parents[1])
+    return (repo / "build" / "kernel" / "Image").resolve()
+
+
+@functools.lru_cache(maxsize=32)
+def _kernel_sha256(path: str, mtime_ns: int, size: int) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def kernel_fingerprint(args) -> dict:
+    p = resolve_kernel(args)
+    st = p.stat()
+    return {"path": str(p), "sha256": _kernel_sha256(str(p), st.st_mtime_ns, st.st_size)}
+
+
+def initrd_fingerprint(args) -> dict:
+    repo = Path(getattr(args, "asdax_repo", None) or Path(__file__).resolve().parents[1])
+    p = Path(getattr(args, "initrd", None) or (repo / "build" / "initramfs.cpio.gz")).resolve()
+    st = p.stat()
+    return {"path": str(p), "sha256": _kernel_sha256(str(p), st.st_mtime_ns, st.st_size)}
+
+
 def template_name_for(spec: BackendSpec, args, image: str, disk: str, stem: str,
                       overlay_pool: str | None = None, customize: str | None = None) -> str:
     customize = customize if customize is not None else getattr(args, "customize", None)
@@ -565,6 +596,7 @@ def template_name_for(spec: BackendSpec, args, image: str, disk: str, stem: str,
         "balloon": spec.params["balloon"], "fpr_order": spec.params["fpr_order"],
         "memory": args.memory, "vcpus": args.vcpus, "disk": disk, "image": image,
         "overlay_pool": overlay_pool, "customize": customize,
+        "kernel": kernel_fingerprint(args), "initrd": initrd_fingerprint(args),
     }
     tag = hashlib.sha1(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:8]
     prefix = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"stb-{spec.label}-{stem}")[:50].strip("-")
@@ -578,6 +610,7 @@ class AsdaxServiceManager:
         self.args = args
         self.batch_dir = batch_dir
         self.asdax_bin = str(Path(args.asdax_bin).resolve())
+        self.kernel = str(resolve_kernel(args))
         self.state_dir = Path(args.asdax_state_dir).resolve()
         self.port = args.asdax_port or self._pick_free_port()
         self.api_url = f"http://127.0.0.1:{self.port}"
@@ -602,6 +635,7 @@ class AsdaxServiceManager:
         p = spec.params
         argv = [
             self.asdax_bin, "template", "build",
+            "--kernel", self.kernel,
             "--name", name,
             "--state-dir", str(self.state_dir),
             "--mode", p["mode"],
@@ -676,6 +710,7 @@ class AsdaxServiceManager:
         cmd = [
             "sudo", "-n", "sh", "-c", inner, "sh", str(self.pid_file),
             self.asdax_bin, "--state-dir", str(self.state_dir),
+            "--kernel", self.kernel,
             "serve", "--listen", f"127.0.0.1:{self.port}", "--port-range", self.args.asdax_port_range,
         ]
         self.proc = subprocess.Popen(cmd, stdout=self.log_f, stderr=subprocess.STDOUT, start_new_session=True)

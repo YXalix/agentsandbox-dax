@@ -142,6 +142,7 @@ def main(argv=None):
     # asdax
     ap.add_argument("--asdax-bin", default=str(repo / "target/release/asdax"))
     ap.add_argument("--asdax-repo", default=str(repo), help="agentsandbox-dax repo root (kernel/QEMU/FC artifact freshness)")
+    ap.add_argument("--kernel", default=None, help="asdax guest kernel Image/bzImage (default: <asdax-repo>/build/kernel/Image); hashed into asdax template names")
     ap.add_argument("--asdax-state-dir", default=str(repo / "build/state"))
     ap.add_argument("--asdax-port", type=int, default=None, help="asdax serve listen port (default: auto free port)")
     ap.add_argument("--asdax-port-range", default="24600-25600", help="host port range for asdax envd forwards")
@@ -188,6 +189,9 @@ def main(argv=None):
         args.customize = args.customize.strip() or None
     else:
         args.customize = profile.default_customize(repo)
+    args.kernel = str(Path(args.kernel or (Path(args.asdax_repo) / "build/kernel/Image")).resolve())
+    if not Path(args.kernel).is_file():
+        ap.error(f"--kernel not found: {args.kernel}")
     args.regctl = args.regctl or str(Path(args.asdax_state_dir).resolve().parent / "bin/regctl")
     if not Path(args.regctl).is_file():
         args.regctl = str(repo / "build/bin/regctl")

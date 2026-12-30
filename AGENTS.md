@@ -67,7 +67,7 @@
 - **daxfs 文件系统的源码是仓库内真实目录 `kernel/daxfs/`，不是补丁**（vendor 自上游 multikernel/daxfs
   `4831cfde`，GPL-2.0，之后持续修改）：改 daxfs 直接改这里再 `make kernel`；不要在 build 树里改
   `fs/daxfs/` 副本（下次构建按内容比较覆盖回去，clangd 指向的也是副本），也不要为 daxfs 出补丁。
-  `patches/kernel/` 是上游系列 0001–0005 加 daxfs 挂接 `0006`、vmemmap 物化计数 `0007` 与 arm64 只读 FS-DAX `PG_dcache_clean` 的 `0008`。迁移前各 daxfs 改动的提交说明留在 git 历史：
+  `patches/kernel/` 是上游系列 0001–0005 加 daxfs 挂接 `0006`、vmemmap 物化计数 `0007` 与 arm64 只读 FS-DAX `PG_dcache_clean` 的 `0008`。openEuler 6.6 的带 `CONFIG_FS_DAX_SHARED_VMEMMAP`（默认 `n`，关闭时物化函数与 0007 计数器都不编译）移植版维护在本仓库 `patches/oe-6.6-vmemmap/`（5 个补丁，OLK `maillist/openEuler inclusion` 格式；镜像分支在 `/home/nashzhou/code/kernel` 的 `fsdax-shared-vmemmap`；**不要放进 `patches/kernel/`**，否则会被 7.3.8 构建重放）。A/B Image 用 `scripts/build-oe-vmemmap-kernels.sh` 构建（默认把 `patches/oe-6.6-vmemmap/` 经 `apply-patches.sh` 重放到 `OE_KERNEL_SRC`（默认 `/home/nashzhou/code/kernel`）的 `OE_KERNEL_REF`（默认 `OLK-6.6`）克隆 `build/oe-kernel-src` 上）；tracebench 支持 `--kernel`（纳入模板 hash 并显式传给 `template build`/`serve`），`pmem-vmemmap` 支持 `--expect shared|off|fallback` 与 `--misaligned-pmem`。迁移前各 daxfs 改动的提交说明留在 git 历史：
   `git log --oneline -- patches/kernel`。
 - guest 内核源码树是本地 git 仓库：`linux-7.3.8` pristine tarball 提交为 `pristine` tag，
   `patches/kernel/*.patch` 按文件名顺序 `git am` 叠加。补丁统一直走
@@ -170,6 +170,7 @@
 - sudo 跑 root 冒烟后，`asdax-ublk-daemon` 若是 `template build` CLI 拉起的（serve 只复用），serve 退出
   **不会**关它：留下 root 属主的 `build/state/ublk-daemon.sock`，普通用户 serve 连不上。Rust 版
   product-cow-isolation 的 cleanup 已处理；手工调试后记得 `sudo kill $(cat build/state/ublk-daemon.pid)`。
+- 在 6.6（及 7.x 之前没有 `nullfs` 的内核）上从 initramfs `/` 直接 `pivot_root` 会报 `EINVAL`：`rootfs` 就是命名空间根挂载，`mnt_has_parent(root_mnt)` 为假。`guest/initramfs/init` 已改成先 `chroot /mnt/user` 再对自 bind 挂载 `pivot_root` 的 6.x/7.x 通用序列；改动后跑 `guest/initramfs/mkinitramfs.sh` 重打包，tracebench 模板 hash 已含 initramfs sha 不会复用旧 init 的快照。
 - daxfs 的 `->setattr` 不能取 `inode_lock`：上游 `vfs_utimes()` 已持 i_rwsem 再调 `notify_change`，再取
   即自死锁（对 daxfs 文件的 `utimensat`——跨设备 `mv`、`touch`、`cp -p`——永久 D 状态；`pivot-init` 的
   `mv resolv.conf` 曾让所有 daxfs 沙箱卡启动）。排查启动卡死：asdax 独占 `qmp.sock`，改用临时加 `set -x`

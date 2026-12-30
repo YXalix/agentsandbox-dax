@@ -81,7 +81,10 @@ asdax VM 模板恢复快照后是完整 OSWorld systemd 桌面环境，GUI 轨�
 模板与快照管理：
 - 模板名 `stb-<label>-<key_stem>-<config_hash8>`（≤64 字符；`key_stem` 在 SWE-bench 为轨迹 stem，在
   OSWorld 固定为 `osworld` 以共享模板），hash 覆盖 `daxfs`/`vmm`/`backing_pmem`/`memory`/`smp`/`disk`/
-  `image`/`overlay_pool`/`customize` 等完整配置，不会覆盖仓库原有 `swb-*` 或 `osworld-smoke*` 模板。
+  `image`/`overlay_pool`/`customize` 以及 guest 内核路径与 sha256 指纹（`--kernel`，默认
+  `<asdax-repo>/build/kernel/Image`）与 initramfs sha256 指纹等完整配置，不同内核或 initramfs 的模板名互不重叠、恢复快照不会串内核或旧 init，
+  不会覆盖仓库原有 `swb-*` 或 `osworld-smoke*` 模板。`template build` 与 `serve` 都会显式收到
+  `--kernel`（不依赖 `ASDAX_KERNEL`，因为 `sudo -n env PATH=... HOME=...` 会剥掉它）。
 - 模板构建在 `asdax serve` 启动前**串行**完成（避免并发 `template build` 争用 ublk daemon），构建时复用
   `build/state/cache` 的 OCI/lower 缓存。命中缓存时单个模板约数秒到十几秒；首次拉新 SWR 镜像时只有
   首次下载较慢。OSWorld 同一后端的所有选中轨迹共用一个模板，只建一次。
@@ -166,6 +169,11 @@ python3 -m tracebench --keep-delays --delay-scale 0.05 --limit 2 --concurrency 4
 
 # asdax 三模式对比（基线选 ublk）
 python3 -m tracebench --backends daxfs,pmem,ublk --baseline ublk
+
+# 指定 guest 内核做 A/B（例如 openEuler 6.6 CONFIG_FS_DAX_SHARED_VMEMMAP on/off）
+python3 -m tracebench --kernel build/ab/oe-vmemmap-on-x86_64/Image \
+  --backends 'ublk,asdax:pmem?upper_pmem=0&label=erofs-ovl,asdax:pmem?upper_pmem=1&label=pmem-upmem' \
+  --baseline ublk --concurrency 4 --run-name vmemmap-oe-on-c4
 
 # Firecracker vs QEMU 同模式对比（显式写 label 更清晰）
 python3 -m tracebench \

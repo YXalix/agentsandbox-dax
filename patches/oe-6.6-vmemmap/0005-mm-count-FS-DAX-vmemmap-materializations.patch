@@ -1,0 +1,178 @@
+From 9d69d2a57ee3d52bbe2b568bb9dd728315167e30 Mon Sep 17 00:00:00 2001
+From: nashzhou <nashzzhou@qq.com>
+Date: Wed, 30 Dec 2026 11:44:18 +0800
+Subject: [PATCH 5/5] mm: count FS-DAX vmemmap materializations
+
+openEuler inclusion
+category: feature
+CVE: NA
+
+Reference: https://lore.kernel.org/all/20260903122128.12264-1-songmuchun@bytedance.com/
+
+--------------------------------
+
+Add a vm_event counter, exported as "vmemmap_materialized" in /proc/vmstat,
+that counts real shared-to-private vmemmap replacements performed by
+__vmemmap_materialize_page(). Increment it only on the winner path after
+set_pte_at(), flush_tlb_kernel_range() and put_page(template), and only
+  when
+CONFIG_FS_DAX_SHARED_VMEMMAP=y. Materialized vmemmap pages are not
+  reclaimed
+until device teardown, so each +1 is a one-time 4 KiB private allocation
+per affected vmemmap page; a second mmap pass and overwrite of existing DAX
+blocks must add exactly 0.
+
+Why an exact counter instead of MemFree sampling:
+- Materializing 1 vmemmap page is only 4 KiB against a guest's total RAM.
+  Global MemFree is simultaneously perturbed by slab reclaim, page-cache
+  writeback and KASLR/initial placement; on this guest a 256 MiB mmap pass
+  costs ~4 MiB of vmemmap (1024 x 4 KiB), which is smaller than background
+  MemFree noise and cannot be thresholded reliably. A 2 GiB vs 6 GiB boot
+  MemFree comparison measures up-front sharing, not fault materialization.
+- The fault-time cost per unit of DAX working set is fixed by geometry:
+  1 x 4 KiB vmemmap page holds 4096 / 64 = 64 struct pages, covering
+  64 x 4 KiB = 256 KiB of pmem data (for sizeof(struct page)=64, power-of-2
+  guard in pgmap_vmemmap_shared_page_alloc ensures exact slot packing).
+  Thus N bytes fully mmap-faulted costs exactly N / 256 KiB vmemmap pages
+  (N * 16 KiB per MiB, 16 KiB per 1 MiB of DAX data, 1.5625% of pmem size).
+
+OLK-6.6 integration details:
+- include/linux/vm_event_item.h: append VMEMMAP_MATERIALIZED immediately
+  before NR_VM_EVENT_ITEMS, wrapped in #ifdef CONFIG_FS_DAX_SHARED_VMEMMAP.
+- mm/vmstat.c: OLK-6.6 vmstat_text[] is a positional string array (not
+  7.3's [I(...)] designated initializers), so add the string literal
+  "vmemmap_materialized" in the exact same relative position at the end of
+  vmstat_text[] (after the CONFIG_PER_VMA_LOCK_STATS block and right before
+  the closing #endif of CONFIG_VM_EVENT_COUNTERS || CONFIG_MEMCG), also
+  wrapped in #ifdef CONFIG_FS_DAX_SHARED_VMEMMAP so enum index and string
+  index always match under every combination of SWAP/PER_VMA_LOCK_STATS/
+  DEBUG_TLBFLUSH/KSM/ZSWAP/X86 config flags.
+- mm/sparse-vmemmap.c: #include <linux/vmstat.h> under the same #ifdef and
+  call count_vm_event(VMEMMAP_MATERIALIZED) inside the already
+  #ifdef-guarded __vmemmap_materialize_page() winner branch.
+
+Strict compile-out requirement (verified, not assumed):
+When CONFIG_FS_DAX_SHARED_VMEMMAP=n, none of the enum item, vmstat_text[]
+entry, count_vm_event call, header include or materialize functions are
+compiled. Verified on the off kernel in three independent ways:
+1. `grep -cw vmemmap_materialize_page` on build System.map returned 0
+   matches; `strings vmlinux | grep -x vmemmap_materialized` found no line
+   (script assertion `grep -x ... >/dev/null` with pipefail passes for on
+   and fails for off as expected).
+2. In guest userspace `grep -q '^vmemmap_materialized ' /proc/vmstat`
+   returned non-zero at every test checkpoint (boot with 2 GiB pmem,
+   boot with 6 GiB pmem, after mke2fs/mount/write, after 6 mmap passes,
+   after 256 MiB overwrite).
+3. On the on kernel the same grep found the key and reported exact values
+   below.
+
+Measured /proc/vmstat data summary across kernels built from this exact
+source tree (final commit git tree hash byte-identical to tested):
+  tree = 1ba5a27ce02415ee73a7eae6ffbb4872fe40373f
+  on  Image (10,949,632 B) sha256:
+      50c7b98fed353a6f2c99df31f53cf5a07aa8edea6ceca3e567d113f6dc63f968
+  off Image (10,945,536 B) sha256:
+      5b188f997713ccb2d49649384c83ab3ca379102111d2a83fe8f3fc3e13607b3b:
+
+    Run-by-run data (key = counter presence; cost = 2G->6G pmem MemFree
+    cost; mkfs = count after mkfs+mount+hello; r = create/pass1/pass2):
+      6.6 shared on:
+        key=present, cost=-1.9 MiB, mkfs=0
+        r0=+0/1025/+0, r1=+0/1024/+0, r2=+0/1024/+0, overwrite=+0 -> PASS
+      6.6 config off:
+        key=ABSENT at all checkpoints, cost=56.5 MiB
+        mkfs/mount/DAX write/6x mmap/readback all OK -> PASS (rc=0)
+      6.6 on, non-128MiB-aligned fallback:
+        key=present, cost=61.9 MiB, mkfs=0
+        r0=+0/0/+0, r1=+0/0/+0, r2=+0/0/+0, overwrite=+0 -> PASS (rc=0)
+ (*off runs execute identical mkfs, mount, 3x dd+mmap passes and readback,
+ skipping only counter delta comparisons.)
+
+  - Shared baseline pair (--baseline off): extra 4 GiB pmem cost was
+    -1.9 MiB on shared vs 56.0 MiB on classic off baseline; net guest
+    MemFree saving = 57.9 MiB (gate >32 MiB). Classic theoretical cost is
+    64.0 MiB (16 KiB/MiB * 4096 MiB); measured classic MemFree deltas
+    56.0, 56.5 and 61.9 MiB all fall inside the calibrated 32-96 MiB band
+    while shared stays <16 MiB.
+  - Expected first-pass count for a 256 MiB mmap file is 1024 vmemmap
+    pages, with METADATA_SLACK = 8 for ext2 metadata blocks dirtied via
+    the block page cache; observed 1024-1025 (within 1 of data-only).
+  - Second-pass and overwrite deltas were 0 in every measured round
+    (3/3 shared rounds and 3/3 fallback rounds had second pass +0;
+    overwrite was +0 on both shared and fallback runs).
+
+Build and static checks accompanying this series:
+- x86_64 bzImage builds with FS_DAX_SHARED_VMEMMAP=y and =n both compiled
+  and linked cleanly with gcc 16.2.1; no -Wunused-function or
+  unused-variable warnings for removed code paths (stubs inline cleanly).
+- x86_64 KABI-on config (KABI_COMPAT=y, KABI_RESERVE=y,
+  KABI_SIZE_ALIGN_CHECKS=y) touched-object rebuild: OK.
+- arm64 cross-compile (aarch64-linux-gnu-gcc, ARM64_4K_PAGES=y,
+  !PREEMPT_RT): 7 touched objects built cleanly for on and off.
+- scripts/checkpatch.pl --no-tree on git diff OLK-6.6..HEAD (code diff):
+  0 errors, 0 warnings (492 lines checked).
+- Repo default 7.3.8 reference regression (canonical build/kernel/Image):
+  python3 -m lab test pmem-vmemmap -> PASS (9s, 2G->6G cost 11.5 MiB,
+  first passes 1025/1025/1024, second passes +0/+0/+0, overwrite +0);
+  python3 -m lab test tracebench-selftest -> PASS (7s).
+
+Signed-off-by: nashzhou <nashzzhou@qq.com>
+---
+ include/linux/vm_event_item.h | 3 +++
+ mm/sparse-vmemmap.c           | 4 ++++
+ mm/vmstat.c                   | 3 +++
+ 3 files changed, 10 insertions(+)
+
+diff --git a/include/linux/vm_event_item.h b/include/linux/vm_event_item.h
+index 747943bc8cc2..0ddfcef0bb7a 100644
+--- a/include/linux/vm_event_item.h
++++ b/include/linux/vm_event_item.h
+@@ -153,6 +153,9 @@ enum vm_event_item { PGPGIN, PGPGOUT, PSWPIN, PSWPOUT,
+ 		VMA_LOCK_ABORT,
+ 		VMA_LOCK_RETRY,
+ 		VMA_LOCK_MISS,
++#endif
++#ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
++		VMEMMAP_MATERIALIZED,
+ #endif
+ 		NR_VM_EVENT_ITEMS
+ };
+diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
+index 3e28a7b7d474..5a6d5b389c9f 100644
+--- a/mm/sparse-vmemmap.c
++++ b/mm/sparse-vmemmap.c
+@@ -28,6 +28,9 @@
+ #include <linux/vmalloc.h>
+ #include <linux/sched.h>
+ #include <linux/pgalloc.h>
++#ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
++#include <linux/vmstat.h>
++#endif
+ 
+ #include <asm/dma.h>
+ 
+@@ -364,6 +367,7 @@ static int __vmemmap_materialize_page(struct page *page)
+ 	set_pte_at(&init_mm, addr, pte, mk_pte(candidate, PAGE_KERNEL));
+ 	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
+ 	put_page(template);
++	count_vm_event(VMEMMAP_MATERIALIZED);
+ out:
+ 	spin_unlock_irqrestore(&init_mm.page_table_lock, flags);
+ 
+diff --git a/mm/vmstat.c b/mm/vmstat.c
+index e5747847d15f..ed7e5b436f4a 100644
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -1411,6 +1411,9 @@ const char * const vmstat_text[] = {
+ 	"vma_lock_retry",
+ 	"vma_lock_miss",
+ #endif
++#ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
++	"vmemmap_materialized",
++#endif
+ #endif /* CONFIG_VM_EVENT_COUNTERS || CONFIG_MEMCG */
+ };
+ #endif /* CONFIG_PROC_FS || CONFIG_SYSFS || CONFIG_NUMA || CONFIG_MEMCG */
+-- 
+2.56.1
+

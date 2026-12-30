@@ -157,15 +157,23 @@ $BB chmod 1777 /mnt/user/tmp 2>/dev/null || true
 # Re-expose bundled tools in the pivoted filesystem.
 $BB mount -n --bind /agentenv /mnt/user/agentenv || die "bind-mount tools"
 
-# Switch to the writable user image as the live root filesystem.
-$BB mkdir -p /mnt/user/.pivot_old
-cd /mnt/user || die "cd /mnt/user"
-$BB pivot_root . .pivot_old || die "pivot_root"
-
-$BB mount -n --move /.pivot_old/proc /proc || die "move proc"
-$BB mount -n --move /.pivot_old/dev /dev || die "move dev"
-$BB mount -n --move /.pivot_old/sys /sys || die "move sys"
-$BB umount -l /.pivot_old 2>/dev/null
-$BB rmdir /.pivot_old 2>/dev/null
-
-exec /agentenv/pivot-init
+# Switch to the writable user image as the live root filesystem. Chroot
+# into /mnt/user first so the current root is an attached mount (6.x roots
+# its mount namespace at rootfs itself, where a plain pivot_root from /
+# returns EINVAL), then pivot_root to a self-bind carrying the new mounts.
+$BB chroot /mnt/user /agentenv/bin/busybox sh -c '
+    set -e
+    cd /
+    mkdir -p /newroot
+    mount --bind / /newroot
+    mkdir -p /newroot/pivot_old /newroot/proc /newroot/dev /newroot/sys /newroot/agentenv
+    mount --bind /agentenv /newroot/agentenv
+    mount -n -t proc proc /newroot/proc
+    mount -n -t sysfs sys /newroot/sys
+    mount -n -t devtmpfs devtmpfs /newroot/dev
+    pivot_root /newroot /newroot/pivot_old
+    cd /
+    umount -l /pivot_old 2>/dev/null || true
+    rmdir /pivot_old /newroot 2>/dev/null || true
+    exec /agentenv/pivot-init
+' || die "pivot into user root"

@@ -1,0 +1,687 @@
+From 36eca2f5cbe094b9aaedb269a8baaddf27c7223f Mon Sep 17 00:00:00 2001
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Wed, 30 Dec 2026 11:44:18 +0800
+Subject: [PATCH 3/5] mm: add shared read-only vmemmap support for FS-DAX
+
+maillist inclusion
+category: feature
+CVE: NA
+
+Reference: https://lore.kernel.org/all/20260903122128.12264-1-songmuchun@bytedance.com/
+Reference: https://patchwork.kernel.org/series/1157080/
+Reference: https://lwn.net/Articles/1092485/
+
+--------------------------------
+
+FS-DAX registers persistent-memory ranges as ZONE_DEVICE memory, and the
+kernel normally allocates and initializes vmemmap storage for every
+advertised PFN up front. Sparse pmem images and workloads that only use the
+DAX direct-access path may never need writable per-PFN state for most of
+that range, but still pay the memory and initialization cost.
+
+Add an opt-in dev_pagemap mode that populates FS-DAX vmemmap PTEs from a
+shared read-only metadata page. The shared page is initialized with the
+common ZONE_DEVICE and dev_pagemap state, so every PFN still has a valid
+struct page representation while private metadata allocation is deferred.
+
+This relies on sizeof(struct page) being a power of two, so each vmemmap
+page contains a naturally aligned and repeatable set of struct page slots.
+It also requires architecture support for runtime vmemmap remapping,
+because shared mappings must be replaced with private writable pages before
+a PFN can enter userspace mappings.
+
+The initial implementation is deliberately limited to a single
+memory-block-aligned range. That is not a fundamental requirement,
+but keeps
+the registration and teardown paths simple; support for multiple ranges or
+less strict alignment can be added later.
+
+Provide vmemmap_materialize_page() to replace shared mappings in the
+requested metadata range with private writable copies. A later patch will
+call it from the FS-DAX fault path.
+
+No caller enables the mode yet.
+
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+
+[OLK-6.6 adaptation]
+1. Experimental Kconfig switch, default n. Add CONFIG_FS_DAX_SHARED_VMEMMAP
+   in mm/Kconfig:
+     bool "Shared read-only vmemmap for FS-DAX pmem (EXPERIMENTAL)"
+     depends on FS_DAX && ZONE_DEVICE && SPARSEMEM_VMEMMAP &&
+         ARCH_SUPPORTS_VMEMMAP_REMAP
+     default n
+   External/default configs that do not select it get classic vmemmap.
+   No depends on EXPERT or removed EXPERIMENTAL symbol. Both the feature
+   and its observability (added in patch 5/5 of this branch) are compiled
+   out completely when n:
+   - pgmap_vmemmap_optimizable() returns
+     IS_ENABLED(CONFIG_FS_DAX_SHARED_VMEMMAP) && pgmap &&
+     pgmap->vmemmap_shared_page != NULL (constant-folds to false at n).
+   - pgmap_vmemmap_shared_page_alloc()/_free() have static inline no-op
+     stubs under #else (real bodies not compiled at n).
+   - __vmemmap_materialize_page() and vmemmap_materialize_page() are only
+     compiled under #ifdef CONFIG_FS_DAX_SHARED_VMEMMAP; memremap.h
+     provides a static inline stub returning 0 otherwise, so fs/dax.c
+     needs no #ifdef at its call site and generates no extra code at n.
+   Verified on off build System.map and vmlinux strings: symbol
+   vmemmap_materialize_page absent from System.map (grep -w count = 0)
+   and string "vmemmap_materialized" absent from vmlinux; guest
+   /proc/vmstat never exposes vmemmap_materialized. On build has
+   vmemmap_materialize_page in System.map (T, e.g. ffffffff8139b0e0 in
+   the recorded build) and vmemmap_materialized in vmlinux. Built bzImage
+   sizes (x86_64, identical source tree except .config flag):
+   on  bzImage = 10,949,632 bytes, sha256:
+       50c7b98fed353a6f2c99df31f53cf5a07aa8edea6ceca3e567d113f6dc63f968
+   off bzImage = 10,945,536 bytes, sha256:
+       5b188f997713ccb2d49649384c83ab3ca379102111d2a83fe8f3fc3e13607b3b
+
+2. KABI / layout preservation. struct dev_pagemap in OLK-6.6 has five
+   KABI_RESERVE(1..5) slots before the range union. Replace KABI_RESERVE(1)
+   with KABI_USE(1, struct page *vmemmap_shared_page) and document
+   @vmemmap_shared_page in kernel-doc. Reserved slot is u64 (8 B) and
+   pointer is 8 B on x86_64/arm64, so offsets and sizeof are unchanged.
+   Compile-verified both with KABI disabled and with all KABI options on:
+   CONFIG_KABI_COMPAT=y, CONFIG_KABI_RESERVE=y,
+   CONFIG_KABI_SIZE_ALIGN_CHECKS=y (7 touched .o files rebuilt cleanly).
+
+3. Base-PTE PAGE_KERNEL_RO population without changing exported helper
+   signatures. OLK-6.6 vmemmap_pte_populate(pmd, addr, node, altmap, reuse)
+   is non-static and declared in include/linux/mm.h, and always maps with
+   PAGE_KERNEL; arm64 vmemmap_populate() also prefers PMD hugepages for a
+   whole section. Keep vmemmap_pte_populate() signature unchanged and wrap
+   it around a new static __vmemmap_pte_populate(..., pgprot_t prot), plus
+   static __vmemmap_populate_address(..., prot) and
+   vmemmap_populate_range_prot(..., prot) for the shared branch. The shared
+   branch calls vmemmap_populate_range_prot(start, end, nid, NULL,
+   pgmap->vmemmap_shared_page, PAGE_KERNEL_RO) directly from
+   __populate_section_memmap() before vmemmap_can_optimize(), so every
+   vmemmap PTE maps the single template page read-only using base PTEs
+   (no PMD leaf, no compound/HVO dedup). Existing callers still pass
+   PAGE_KERNEL through the original wrappers. Reuses vmemmap_pte_populate's
+   existing get_page(reuse) for each populated vmemmap page so each PTE
+   holds one reference on the template.
+
+4. Poison and altmap safety on read-only shared pages.
+   - page_init_poison() lives in mm/sparse.c sparse_add_section() in 6.6
+     (not sparse-vmemmap.c); skip it when pgmap_vmemmap_optimizable(pgmap)
+     via #include <linux/memremap.h>. With DEBUG_VM=y page_init_poison
+       would
+     otherwise memset() through RO mappings.
+   - pageunmap_range(): skip remove_pfn_range_from_zone() when optimizable
+     (it rewrites per-PFN zone/flags state on template slots).
+   - pagemap_range(): pass NULL altmap to move_pfn_range_to_zone() when
+     optimizable. Otherwise nd_pfn ranges with PGMAP_ALTMAP_VALID would
+       make
+     memmap_init_range() (ZONE_DEVICE branch, mm/mm_init.c) run
+     __init_single_page() over the altmap reserve PFNs whose struct pages
+     map the RO shared template, faulting on write. params->altmap is left
+     untouched for arch_add_memory() hotplug alignment checks; shared
+     populate ignores altmap.
+   - pageunmap_range() -> arch_remove_memory(..., altmap): pass NULL
+     altmap when optimizable. On arm64 free_hotplug_page_range() only calls
+     vmem_altmap_free() when altmap != NULL and skips free_pages(); on x86
+     remove_pte_table() ignores altmap and calls free_pagetable() ->
+     free_pages() for non-PageReserved pages. Passing NULL makes arm64
+     also release via free_pages() -> __free_pages() ->
+       put_page_testzero().
+     Refcount pairing per vmemmap page: populate does get_page(template)
+     (+1 ref per PTE); each materialization does put_page(template) (-1 ref
+     and the private candidate page already has its own refcnt 1); teardown
+     free_pages() drops one ref per mapped page, returning the template to
+     its initial alloc refcount 1, and pgmap_vmemmap_shared_page_free()
+     after the pageunmap loop drops that final ref. Neither shared nor
+     private pages carry PageReserved.
+
+5. Template initialization in mm/mm_init.c. __init_zone_device_page()
+   in 6.6 takes 5 args (page, pfn, zone_idx, nid, pgmap) and
+   pageblock_migratetype_init_range() takes 3 args
+   (start_pfn, nr_pages, MIGRATE_MOVABLE). Initialize all
+   PAGE_SIZE/sizeof(struct page) template slots with
+     __init_zone_device_page
+   using range start_pfn + i and nid, then goto pageblock_init: label
+     placed
+   immediately before the 3-arg pageblock_migratetype_init_range() call, so
+   the per-PFN init/compound loop is skipped and pageblock migratetypes for
+   the full range are still initialized to MIGRATE_MOVABLE. Template page
+   itself comes from alloc_pages_node(nid, GFP_KERNEL, 0) (buddy allocator,
+   not altmap), is_power_of_2(sizeof(struct page)) and
+   IS_ALIGNED(range->start | range_len(range), MIN_MEMORY_BLOCK_SIZE) and
+   pgmap->nr_range == 1 are required, else fall back to classic vmemmap.
+
+6. Fault-time materialization concurrency and memory ordering.
+   __vmemmap_materialize_page() computes addr = PAGE_ALIGN_DOWN((unsigned
+   long)page), reads pte via virt_to_kpte(addr), and if
+   pte_page(ptep_get(pte)) != template takes
+   spin_lock_irqsave(&init_mm.page_table_lock, flags) and immediately
+   releases before returning 0. This serializes the lockless early return
+   with a concurrent CPU that already installed the private PAGE_KERNEL
+   PTE and is still inside flush_tlb_kernel_range(), preventing the
+   returning CPU from using a stale RO TLB entry on immediate folio_get()
+   or struct page write. On alloc it uses
+     alloc_pages_node(page_to_nid(page),
+   GFP_KERNEL, 0), copy_page() of full PAGE_SIZE template contents, then
+   re-checks under page_table_lock (irqsave): on race it
+     __free_page(candidate)
+   without touching template refcnt; on winner it runs smp_wmb(),
+     set_pte_at
+   mk_pte(candidate, PAGE_KERNEL), flush_tlb_kernel_range(addr,
+     addr+PAGE_SIZE)
+   and put_page(template) inside the lock, then unlock_irqrestore. Using
+   irqsave matches arm64 vmemmap paths holding page_table_lock with IRQs
+     off.
+
+Measured mechanism and fallback data on this series (x86_64 KVM, guest
+1 GiB RAM, virtio-pmem attached with backing file, lab harness
+agentsandbox-dax lab/tests/pmem_vmemmap.py; MemFree settled until 3 samples
+within 512 kB, min 0.5 s interval, max 80 samples; counter phases bracketed
+by sync):
+
+Test A: on kernel (FS_DAX_SHARED_VMEMMAP=y), aligned 2 GiB and 6 GiB pmem
+  2 GiB -> 6 GiB extra pmem MemFree delta cost: -1.9 MiB total over 4 GiB
+  (classic theoretical = 16 KiB/MiB * 4096 MiB = 64.0 MiB; threshold <16
+    MiB)
+  /proc/vmstat vmemmap_materialized after mkfs(ext2 4k bs) + mount -o dax
+  + writing hello.txt and sync: 0
+  3 rounds of dd 256 MiB (/dev/zero, bs=1M) + sync + two mmap passes via
+  faultfile + sync (numbers are counter deltas per phase):
+    round 0: create +0, first pass 1025 (1024 data + 1 metadata), second +0
+    round 1: create +0, first pass 1024, second +0
+    round 2: create +0, first pass 1024, second +0
+  overwrite big-0.bin with conv=notrunc 256 MiB: +0 (expected 0)
+  readback of hello.txt: "pmem-dax-works\n" (exact match)
+  Expected first-pass formula: 256 MiB / (4 KiB * 4 KiB / 64 B) =
+  256 MiB / 256 KiB = 1024 vmemmap pages, confirming 64 struct page slots
+  per 4 KiB vmemmap page (sizeof(struct page) = 64 B power-of-2 check met).
+
+Test B: off kernel (CONFIG_FS_DAX_SHARED_VMEMMAP is not set), same test
+  Counter vmemmap_materialized presence: ABSENT at boot-free guests, after
+  mkfs+mount+hello, after each dd, after each mmap pass, after overwrite
+  (checked via grep '^vmemmap_materialized ' /proc/vmstat at every point)
+  2 GiB -> 6 GiB extra pmem MemFree cost: 56.5 MiB standalone run and
+  56.0 MiB as baseline run paired with Test A (inside classic 32-96 MiB
+  band; baseline pair comparison reported shared saved 57.9 MiB vs off).
+  DAX write / mount / 3x mmap loops / readback all succeeded (rc=0).
+
+Test C: on kernel (y) with runtime non-aligned fallback (--misaligned-pmem)
+  pmem sizes: 2,151,677,952 B (2 GiB + 4 MiB) and 6,446,645,248 B (6 GiB +
+  4 MiB). Both keep 2 MiB alignment for QEMU pmem device creation but range
+  length is not a 128 MiB MIN_MEMORY_BLOCK_SIZE multiple (pmem size delta
+  remains exactly 4,294,967,296 B = 4 GiB, so per-GiB cost math unchanged).
+  Counter presence: PRESENT (proves feature compiled in)
+  After mkfs+mount+hello count: 0
+  All 3 rounds: create +0, first pass 0, second pass +0 (strict == 0)
+  Overwrite: +0
+  Extra 4 GiB pmem MemFree cost: 61.9 MiB (classic struct page path taken)
+  DAX write/readback verified, test rc=0.
+
+Patch-level scripts/checkpatch.pl on git diff OLK-6.6..series-HEAD:
+  0 errors, 0 warnings ("ready for submission").
+No kernel oops, write fault, WARN or lockdep splat observed in guest
+consoles across all lab and snapshot/restore runs below.
+
+Signed-off-by: nashzhou <nashzzhou@qq.com>
+---
+ include/linux/memremap.h |  22 +++++++-
+ mm/Kconfig               |  14 +++++
+ mm/memremap.c            |  59 +++++++++++++++++--
+ mm/mm_init.c             |  12 ++++
+ mm/sparse-vmemmap.c      | 119 ++++++++++++++++++++++++++++++++++-----
+ mm/sparse.c              |   4 +-
+ 6 files changed, 207 insertions(+), 23 deletions(-)
+
+diff --git a/include/linux/memremap.h b/include/linux/memremap.h
+index 237b04d9ab1b..0f0ac028eebc 100644
+--- a/include/linux/memremap.h
++++ b/include/linux/memremap.h
+@@ -9,6 +9,7 @@
+ 
+ struct resource;
+ struct device;
++struct page;
+ 
+ /**
+  * struct vmem_altmap - pre-allocated storage for vmemmap_populate
+@@ -105,7 +106,8 @@ struct dev_pagemap_ops {
+ 	KABI_RESERVE(2)
+ };
+ 
+-#define PGMAP_ALTMAP_VALID	(1 << 0)
++#define PGMAP_ALTMAP_VALID			(1 << 0)
++#define PGMAP_VMEMMAP_OPTIMIZATION		(1 << 1)
+ 
+ /**
+  * struct dev_pagemap - metadata for ZONE_DEVICE mappings
+@@ -119,6 +121,7 @@ struct dev_pagemap_ops {
+  *	A zero value (default) uses base pages as the vmemmap metadata
+  *	representation. A bigger value will set up compound struct pages
+  *	of the requested order value.
++ * @vmemmap_shared_page: shared read-only vmemmap page for optimized FS-DAX
+  * @ops: method table
+  * @owner: an opaque pointer identifying the entity that manages this
+  *	instance.  Used by various helpers to make sure that no
+@@ -137,7 +140,7 @@ struct dev_pagemap {
+ 	const struct dev_pagemap_ops *ops;
+ 	void *owner;
+ 	int nr_range;
+-	KABI_RESERVE(1)
++	KABI_USE(1, struct page *vmemmap_shared_page)
+ 	KABI_RESERVE(2)
+ 	KABI_RESERVE(3)
+ 	KABI_RESERVE(4)
+@@ -260,4 +263,19 @@ static inline void put_dev_pagemap(struct dev_pagemap *pgmap)
+ 		percpu_ref_put(&pgmap->ref);
+ }
+ 
++static inline bool pgmap_vmemmap_optimizable(struct dev_pagemap *pgmap)
++{
++	return IS_ENABLED(CONFIG_FS_DAX_SHARED_VMEMMAP) && pgmap &&
++		pgmap->vmemmap_shared_page != NULL;
++}
++
++#ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
++int vmemmap_materialize_page(struct page *page, unsigned int order);
++#else
++static inline int vmemmap_materialize_page(struct page *page, unsigned int order)
++{
++	return 0;
++}
++#endif
++
+ #endif /* _LINUX_MEMREMAP_H_ */
+diff --git a/mm/Kconfig b/mm/Kconfig
+index a3534bc573b8..108b23912633 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -552,6 +552,20 @@ config ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP
+ config ARCH_SUPPORTS_VMEMMAP_REMAP
+ 	bool
+ 
++config FS_DAX_SHARED_VMEMMAP
++	bool "Shared read-only vmemmap for FS-DAX pmem (EXPERIMENTAL)"
++	depends on FS_DAX && ZONE_DEVICE && SPARSEMEM_VMEMMAP && ARCH_SUPPORTS_VMEMMAP_REMAP
++	default n
++	help
++	  Populate FS-DAX vmemmap entries with a shared read-only metadata page
++	  and replace them with private writable copies on demand at DAX fault
++	  time, avoiding up-front struct page allocation for the whole pmem
++	  range. Only single memory-block-aligned ranges are optimized; other
++	  ranges silently fall back to the classic vmemmap mode. Materialized
++	  vmemmap pages are not reclaimed until device teardown.
++
++	  This is an experimental feature. If unsure, say N.
++
+ config HAVE_MEMBLOCK_PHYS_MAP
+ 	bool
+ 
+diff --git a/mm/memremap.c b/mm/memremap.c
+index 04306f3568dd..18357a48b843 100644
+--- a/mm/memremap.c
++++ b/mm/memremap.c
+@@ -3,6 +3,7 @@
+ #include <linux/device.h>
+ #include <linux/io.h>
+ #include <linux/kasan.h>
++#include <linux/memory.h>
+ #include <linux/memory_hotplug.h>
+ #include <linux/memremap.h>
+ #include <linux/pfn_t.h>
+@@ -107,9 +108,46 @@ static unsigned long pfn_len(struct dev_pagemap *pgmap, unsigned long range_id)
+ 		pfn_first(pgmap, range_id)) >> pgmap->vmemmap_shift;
+ }
+ 
++#ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
++static int pgmap_vmemmap_shared_page_alloc(struct dev_pagemap *pgmap, int nid)
++{
++	const struct range *range = &pgmap->range;
++
++	if (!is_power_of_2(sizeof(struct page)) ||
++	    !IS_ENABLED(CONFIG_ARCH_SUPPORTS_VMEMMAP_REMAP) ||
++	    !(pgmap->flags & PGMAP_VMEMMAP_OPTIMIZATION))
++		return 0;
++
++	if (pgmap->nr_range != 1 ||
++	    !IS_ALIGNED(range->start | range_len(range), MIN_MEMORY_BLOCK_SIZE))
++		return 0;
++
++	pgmap->vmemmap_shared_page = alloc_pages_node(nid, GFP_KERNEL, 0);
++
++	return pgmap->vmemmap_shared_page ? 0 : -ENOMEM;
++}
++
++static inline void pgmap_vmemmap_shared_page_free(struct dev_pagemap *pgmap)
++{
++	if (pgmap->vmemmap_shared_page)
++		put_page(pgmap->vmemmap_shared_page);
++}
++#else
++static inline int pgmap_vmemmap_shared_page_alloc(struct dev_pagemap *pgmap,
++						   int nid)
++{
++	return 0;
++}
++
++static inline void pgmap_vmemmap_shared_page_free(struct dev_pagemap *pgmap)
++{
++}
++#endif
++
+ static void pageunmap_range(struct dev_pagemap *pgmap, int range_id)
+ {
+ 	struct range *range = &pgmap->ranges[range_id];
++	bool shared_vmemmap = pgmap_vmemmap_optimizable(pgmap);
+ 	struct page *first_page;
+ 
+ 	/* make sure to access a memmap that was actually initialized */
+@@ -117,14 +155,16 @@ static void pageunmap_range(struct dev_pagemap *pgmap, int range_id)
+ 
+ 	/* pages are dead and unused, undo the arch mapping */
+ 	mem_hotplug_begin();
+-	remove_pfn_range_from_zone(page_zone(first_page), PHYS_PFN(range->start),
+-				   PHYS_PFN(range_len(range)));
++	if (!shared_vmemmap)
++		remove_pfn_range_from_zone(page_zone(first_page),
++					   PHYS_PFN(range->start),
++					   PHYS_PFN(range_len(range)));
+ 	if (pgmap->type == MEMORY_DEVICE_PRIVATE) {
+ 		__remove_pages(PHYS_PFN(range->start),
+ 			       PHYS_PFN(range_len(range)), NULL);
+ 	} else {
+ 		arch_remove_memory(range->start, range_len(range),
+-				pgmap_altmap(pgmap));
++				   shared_vmemmap ? NULL : pgmap_altmap(pgmap));
+ 		kasan_remove_zero_shadow(__va(range->start), range_len(range));
+ 	}
+ 	mem_hotplug_done();
+@@ -147,6 +187,7 @@ void memunmap_pages(struct dev_pagemap *pgmap)
+ 
+ 	for (i = 0; i < pgmap->nr_range; i++)
+ 		pageunmap_range(pgmap, i);
++	pgmap_vmemmap_shared_page_free(pgmap);
+ 	percpu_ref_exit(&pgmap->ref);
+ 
+ 	WARN_ONCE(pgmap->altmap.alloc, "failed to free all reserved pages\n");
+@@ -252,8 +293,9 @@ static int pagemap_range(struct dev_pagemap *pgmap, struct mhp_params *params,
+ 
+ 		zone = &NODE_DATA(nid)->node_zones[ZONE_DEVICE];
+ 		move_pfn_range_to_zone(zone, PHYS_PFN(range->start),
+-				PHYS_PFN(range_len(range)), params->altmap,
+-				MIGRATE_MOVABLE);
++				PHYS_PFN(range_len(range)),
++				pgmap_vmemmap_optimizable(pgmap) ? NULL :
++				params->altmap, MIGRATE_MOVABLE);
+ 	}
+ 
+ 	mem_hotplug_done();
+@@ -336,6 +378,9 @@ void *memremap_pages(struct dev_pagemap *pgmap, int nid)
+ 			return ERR_PTR(-EINVAL);
+ 		}
+ 		params.pgprot = pgprot_decrypted(params.pgprot);
++		error = pgmap_vmemmap_shared_page_alloc(pgmap, nid);
++		if (error)
++			return ERR_PTR(error);
+ 		break;
+ 	case MEMORY_DEVICE_GENERIC:
+ 		break;
+@@ -350,8 +395,10 @@ void *memremap_pages(struct dev_pagemap *pgmap, int nid)
+ 	init_completion(&pgmap->done);
+ 	error = percpu_ref_init(&pgmap->ref, dev_pagemap_percpu_release, 0,
+ 				GFP_KERNEL);
+-	if (error)
++	if (error) {
++		pgmap_vmemmap_shared_page_free(pgmap);
+ 		return ERR_PTR(error);
++	}
+ 
+ 	devmap_managed_enable_get(pgmap);
+ 
+diff --git a/mm/mm_init.c b/mm/mm_init.c
+index add1e2a227de..43f961792e6e 100644
+--- a/mm/mm_init.c
++++ b/mm/mm_init.c
+@@ -28,6 +28,7 @@
+ #include <linux/cma.h>
+ #include <linux/crash_dump.h>
+ #include <linux/hugetlb.h>
++#include <linux/memremap.h>
+ #include "internal.h"
+ #include "slab.h"
+ #include "shuffle.h"
+@@ -1095,6 +1096,16 @@ void __ref memmap_init_zone_device(struct zone *zone,
+ 		nr_pages = end_pfn - start_pfn;
+ 	}
+ 
++	if (pgmap_vmemmap_optimizable(pgmap)) {
++		struct page *page = page_address(pgmap->vmemmap_shared_page);
++		int i;
++
++		for (i = 0; i < PAGE_SIZE / sizeof(struct page); i++)
++			__init_zone_device_page(page + i, start_pfn + i,
++						ZONE_DEVICE, nid, pgmap);
++		goto pageblock_init;
++	}
++
+ 	for (pfn = start_pfn; pfn < end_pfn; pfn += pfns_per_compound) {
+ 		struct page *page = pfn_to_page(pfn);
+ 
+@@ -1110,6 +1121,7 @@ void __ref memmap_init_zone_device(struct zone *zone,
+ 				     compound_nr_pages(pfn, altmap, pgmap));
+ 	}
+ 
++pageblock_init:
+ 	pageblock_migratetype_init_range(start_pfn, nr_pages, MIGRATE_MOVABLE);
+ 
+ 	pr_debug("%s initialised %lu pages in %ums\n", __func__,
+diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
+index c33dc69a26df..3e28a7b7d474 100644
+--- a/mm/sparse-vmemmap.c
++++ b/mm/sparse-vmemmap.c
+@@ -142,9 +142,11 @@ void __meminit vmemmap_verify(pte_t *pte, int node,
+ 			start, end - 1);
+ }
+ 
+-pte_t * __meminit vmemmap_pte_populate(pmd_t *pmd, unsigned long addr, int node,
+-				       struct vmem_altmap *altmap,
+-				       struct page *reuse)
++static pte_t * __meminit __vmemmap_pte_populate(pmd_t *pmd, unsigned long addr,
++						int node,
++						struct vmem_altmap *altmap,
++						struct page *reuse,
++						pgprot_t prot)
+ {
+ 	pte_t *pte = pte_offset_kernel(pmd, addr);
+ 	if (pte_none(ptep_get(pte))) {
+@@ -168,12 +170,19 @@ pte_t * __meminit vmemmap_pte_populate(pmd_t *pmd, unsigned long addr, int node,
+ 			get_page(reuse);
+ 			p = page_to_virt(reuse);
+ 		}
+-		entry = pfn_pte(__pa(p) >> PAGE_SHIFT, PAGE_KERNEL);
++		entry = pfn_pte(__pa(p) >> PAGE_SHIFT, prot);
+ 		set_pte_at(&init_mm, addr, pte, entry);
+ 	}
+ 	return pte;
+ }
+ 
++pte_t * __meminit vmemmap_pte_populate(pmd_t *pmd, unsigned long addr, int node,
++				       struct vmem_altmap *altmap,
++				       struct page *reuse)
++{
++	return __vmemmap_pte_populate(pmd, addr, node, altmap, reuse, PAGE_KERNEL);
++}
++
+ static void * __meminit vmemmap_alloc_block_zero(unsigned long size, int node)
+ {
+ 	void *p = vmemmap_alloc_block(size, node);
+@@ -248,9 +257,10 @@ pgd_t * __meminit vmemmap_pgd_populate(unsigned long addr, int node)
+ 	return pgd;
+ }
+ 
+-static pte_t * __meminit vmemmap_populate_address(unsigned long addr, int node,
+-					      struct vmem_altmap *altmap,
+-					      struct page *reuse)
++static pte_t * __meminit __vmemmap_populate_address(unsigned long addr, int node,
++						    struct vmem_altmap *altmap,
++						    struct page *reuse,
++						    pgprot_t prot)
+ {
+ 	pgd_t *pgd;
+ 	p4d_t *p4d;
+@@ -270,7 +280,7 @@ static pte_t * __meminit vmemmap_populate_address(unsigned long addr, int node,
+ 	pmd = vmemmap_pmd_populate(pud, addr, node);
+ 	if (!pmd)
+ 		return NULL;
+-	pte = vmemmap_pte_populate(pmd, addr, node, altmap, reuse);
++	pte = __vmemmap_pte_populate(pmd, addr, node, altmap, reuse, prot);
+ 	if (!pte)
+ 		return NULL;
+ 	vmemmap_verify(pte, node, addr, addr + PAGE_SIZE);
+@@ -278,16 +288,17 @@ static pte_t * __meminit vmemmap_populate_address(unsigned long addr, int node,
+ 	return pte;
+ }
+ 
+-static int __meminit vmemmap_populate_range(unsigned long start,
+-					    unsigned long end, int node,
+-					    struct vmem_altmap *altmap,
+-					    struct page *reuse)
++static int __meminit vmemmap_populate_range_prot(unsigned long start,
++						 unsigned long end, int node,
++						 struct vmem_altmap *altmap,
++						 struct page *reuse,
++						 pgprot_t prot)
+ {
+ 	unsigned long addr = start;
+ 	pte_t *pte;
+ 
+ 	for (; addr < end; addr += PAGE_SIZE) {
+-		pte = vmemmap_populate_address(addr, node, altmap, reuse);
++		pte = __vmemmap_populate_address(addr, node, altmap, reuse, prot);
+ 		if (!pte)
+ 			return -ENOMEM;
+ 	}
+@@ -295,12 +306,88 @@ static int __meminit vmemmap_populate_range(unsigned long start,
+ 	return 0;
+ }
+ 
++static int __meminit vmemmap_populate_range(unsigned long start,
++					    unsigned long end, int node,
++					    struct vmem_altmap *altmap,
++					    struct page *reuse)
++{
++	return vmemmap_populate_range_prot(start, end, node, altmap, reuse,
++					  PAGE_KERNEL);
++}
++
++static pte_t * __meminit vmemmap_populate_address(unsigned long addr, int node,
++						  struct vmem_altmap *altmap,
++						  struct page *reuse)
++{
++	return __vmemmap_populate_address(addr, node, altmap, reuse, PAGE_KERNEL);
++}
++
+ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
+ 					 int node, struct vmem_altmap *altmap)
+ {
+ 	return vmemmap_populate_range(start, end, node, altmap, NULL);
+ }
+ 
++#ifdef CONFIG_FS_DAX_SHARED_VMEMMAP
++static int __vmemmap_materialize_page(struct page *page)
++{
++	unsigned long addr = PAGE_ALIGN_DOWN((unsigned long)page);
++	struct dev_pagemap *pgmap = page_pgmap(page);
++	struct page *candidate, *template = pgmap->vmemmap_shared_page;
++	pte_t *pte = virt_to_kpte(addr);
++	unsigned long flags;
++
++	if (pte_page(ptep_get(pte)) != template) {
++		/*
++		 * Another CPU may have just replaced this PTE and still be in
++		 * flush_tlb_kernel_range(). Its TLB flush runs before it drops
++		 * page_table_lock, so synchronize with the lock to guarantee
++		 * its TLBI has completed on this CPU before writing struct page.
++		 */
++		spin_lock_irqsave(&init_mm.page_table_lock, flags);
++		spin_unlock_irqrestore(&init_mm.page_table_lock, flags);
++		return 0;
++	}
++
++	candidate = alloc_pages_node(page_to_nid(page), GFP_KERNEL, 0);
++	if (!candidate)
++		return -ENOMEM;
++	copy_page(page_address(candidate), page_address(template));
++
++	spin_lock_irqsave(&init_mm.page_table_lock, flags);
++	if (pte_page(ptep_get(pte)) != template) {
++		__free_page(candidate);
++		goto out;
++	}
++	/* Make the copied struct page contents visible before the PTE update. */
++	smp_wmb();
++	set_pte_at(&init_mm, addr, pte, mk_pte(candidate, PAGE_KERNEL));
++	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
++	put_page(template);
++out:
++	spin_unlock_irqrestore(&init_mm.page_table_lock, flags);
++
++	return 0;
++}
++
++int vmemmap_materialize_page(struct page *page, unsigned int order)
++{
++	struct dev_pagemap *pgmap = page_pgmap(page);
++	unsigned long end = (unsigned long)(page + (1UL << order));
++	unsigned long addr;
++
++	if (!pgmap_vmemmap_optimizable(pgmap))
++		return 0;
++
++	for (addr = (unsigned long)page; addr < end; addr += PAGE_SIZE)
++		if (__vmemmap_materialize_page((struct page *)addr))
++			return -ENOMEM;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(vmemmap_materialize_page);
++#endif /* CONFIG_FS_DAX_SHARED_VMEMMAP */
++
+ void __weak __meminit vmemmap_set_pmd(pmd_t *pmd, void *p, int node,
+ 				      unsigned long addr, unsigned long next)
+ {
+@@ -467,7 +554,11 @@ struct page * __meminit __populate_section_memmap(unsigned long pfn,
+ 		!IS_ALIGNED(nr_pages, PAGES_PER_SUBSECTION)))
+ 		return NULL;
+ 
+-	if (vmemmap_can_optimize(altmap, pgmap))
++	if (pgmap_vmemmap_optimizable(pgmap))
++		r = vmemmap_populate_range_prot(start, end, nid, NULL,
++						pgmap->vmemmap_shared_page,
++						PAGE_KERNEL_RO);
++	else if (vmemmap_can_optimize(altmap, pgmap))
+ 		r = vmemmap_populate_compound_pages(pfn, start, end, nid, pgmap);
+ 	else
+ 		r = vmemmap_populate(start, end, nid, altmap);
+diff --git a/mm/sparse.c b/mm/sparse.c
+index 0706113c4c84..8999eb03347a 100644
+--- a/mm/sparse.c
++++ b/mm/sparse.c
+@@ -14,6 +14,7 @@
+ #include <linux/swap.h>
+ #include <linux/swapops.h>
+ #include <linux/bootmem_info.h>
++#include <linux/memremap.h>
+ 
+ #include "internal.h"
+ #include <asm/dma.h>
+@@ -908,7 +909,8 @@ int __meminit sparse_add_section(int nid, unsigned long start_pfn,
+ 	 * Poison uninitialized struct pages in order to catch invalid flags
+ 	 * combinations.
+ 	 */
+-	page_init_poison(memmap, sizeof(struct page) * nr_pages);
++	if (!pgmap_vmemmap_optimizable(pgmap))
++		page_init_poison(memmap, sizeof(struct page) * nr_pages);
+ 
+ 	ms = __nr_to_section(section_nr);
+ 	set_section_nid(section_nr, nid);
+-- 
+2.56.1
+

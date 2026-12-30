@@ -1,0 +1,125 @@
+From fd641990cf00f9743e8fa5200f9ba22faeedca05 Mon Sep 17 00:00:00 2001
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Wed, 30 Dec 2026 11:44:18 +0800
+Subject: [PATCH 1/5] mm: add ARCH_SUPPORTS_VMEMMAP_REMAP architecture opt-in
+
+maillist inclusion
+category: feature
+CVE: NA
+
+Reference: https://lore.kernel.org/all/20260903122128.12264-1-songmuchun@bytedance.com/
+Reference: https://patchwork.kernel.org/series/1157080/
+Reference: https://lwn.net/Articles/1092485/
+
+--------------------------------
+
+ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP is named after its first user, but
+the underlying requirement is not HugeTLB-specific. Generic MM only needs
+to know whether an architecture can safely remap populated vmemmap PTEs at
+run time.
+
+Rename the architecture opt-in to ARCH_SUPPORTS_VMEMMAP_REMAP and make
+HugeTLB vmemmap optimization depend on that generic capability. This also
+prepares for FS-DAX vmemmap optimization, which relies on the same runtime
+remap support.
+
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+
+[OLK-6.6 adaptation]
+Upstream v1 (Muchun Song <songmuchun@bytedance.com>, series "[PATCH 0/4]
+mm: Reduce struct page overhead for FS-DAX pmem", base-commit
+32b6ef9a5d0eca44f9cd91f52f4faa89f145a0de, cover Message-ID
+<20260903122128.12264-1-songmuchun@bytedance.com>) renames
+ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP to ARCH_SUPPORTS_VMEMMAP_REMAP and
+switches HVO (fs/Kconfig) and loongarch/riscv/x86 selects over to the new
+name.
+
+OLK-6.6 keeps the rename local and avoids churn on unrelated symbols:
+- mm/Kconfig: add ARCH_SUPPORTS_VMEMMAP_REMAP (bool) next to the existing
+  ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP, with an explanatory comment. Leave
+  ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP, ARCH_WANT_OPTIMIZE_DAX_VMEMMAP and
+  ARCH_WANT_OPTIMIZE_P2PDMA_VMEMMAP names and all existing selects and
+  HUGETLB_PAGE_OPTIMIZE_VMEMMAP dependencies untouched, so HugeTLB,
+  dev_dax and P2PDMA Kconfig semantics are byte-identical to OLK-6.6.
+- arch/x86/Kconfig: select ARCH_SUPPORTS_VMEMMAP_REMAP if X86_64.
+- arch/arm64/Kconfig: select ARCH_SUPPORTS_VMEMMAP_REMAP if !PREEMPT_RT,
+  matching the condition arm64 already uses for
+  ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP in OLK-6.6 (and avoiding RT kernels
+  where runtime page-table remap/TLB assumptions differ).
+
+Unlike 7.x (where this repo's guest config uses
+SECTION_SIZE_BITS=27, 128 MiB MIN_MEMORY_BLOCK_SIZE), this commit adds no
+pmem code yet and is independently bisect-safe: nothing references the
+new symbol except Kconfig itself.
+
+Build and config matrix checked on this commit's final series state
+(x86_64 host gcc 16.2.1 20260810, GNU ld 2.47, nproc=20, RAM 31 GiB):
+- x86_64 test config (agentsandbox-dax kernel/x86_64-dax.config merged via
+  scripts/kconfig/merge_config.sh -m + make ARCH=x86_64 olddefconfig):
+  ARCH_SUPPORTS_VMEMMAP_REMAP=y on both CONFIG_FS_DAX_SHARED_VMEMMAP=y and
+  =n builds. Resulting test kernels had:
+  CONFIG_SPARSEMEM_VMEMMAP=y, CONFIG_FS_DAX=y, CONFIG_FS_DAX_PMD=y,
+  CONFIG_MEMORY_HOTPLUG=y, CONFIG_ZONE_DEVICE=y, CONFIG_VIRTIO_PMEM=y,
+  CONFIG_LIBNVDIMM=y, CONFIG_ND_PFN=y, CONFIG_BLK_DEV_PMEM=y,
+  CONFIG_EXT4_FS=y, CONFIG_EXT4_USE_FOR_EXT2=y, CONFIG_EROFS_FS=y,
+  CONFIG_OVERLAY_FS=y, and CONFIG_KASAN is not set,
+  CONFIG_PAGE_POISONING is not set, CONFIG_DEBUG_VM is not set.
+- arm64 defconfig + 4K pages + FS_DAX + VIRTIO_PMEM merged on/off
+  fragments (ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-):
+  ARCH_SUPPORTS_VMEMMAP_REMAP=y selected via !PREEMPT_RT; all seven
+  feature-touching objects (mm/sparse-vmemmap.o, mm/memremap.o,
+  mm/mm_init.o, mm/sparse.o, mm/vmstat.o, fs/dax.o,
+  drivers/nvdimm/pmem.o) cross-compiled cleanly in both on and off modes.
+  arm64 objects were compile-checked only; runtime tests below ran on
+  x86_64 KVM.
+
+Signed-off-by: nashzhou <nashzzhou@qq.com>
+---
+ arch/arm64/Kconfig | 1 +
+ arch/x86/Kconfig   | 1 +
+ mm/Kconfig         | 5 +++++
+ 3 files changed, 7 insertions(+)
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index ff8b861441e5..127485ca7b78 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -99,6 +99,7 @@ config ARM64
+ 	select ARCH_SUPPORTS_HUGETLBFS
+ 	select ARCH_SUPPORTS_MEMORY_FAILURE
+ 	select ARCH_SUPPORTS_SHADOW_CALL_STACK if CC_HAVE_SHADOW_CALL_STACK
++	select ARCH_SUPPORTS_VMEMMAP_REMAP if !PREEMPT_RT
+ 	select ARCH_SUPPORTS_LTO_CLANG if CPU_LITTLE_ENDIAN
+ 	select ARCH_SUPPORTS_LTO_CLANG_THIN
+ 	select ARCH_SUPPORTS_CFI_CLANG
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 4c625d9ebe06..b75c46b4f691 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -123,6 +123,7 @@ config X86
+ 	select ARCH_USES_CFI_TRAPS		if X86_64 && CFI_CLANG
+ 	select ARCH_SUPPORTS_LTO_CLANG
+ 	select ARCH_SUPPORTS_LTO_CLANG_THIN
++	select ARCH_SUPPORTS_VMEMMAP_REMAP	if X86_64
+ 	select ARCH_USE_BUILTIN_BSWAP
+ 	select ARCH_USE_MEMTEST
+ 	select ARCH_USE_QUEUED_RWLOCKS
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 7c69ffb52e24..a3534bc573b8 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -547,6 +547,11 @@ config ARCH_WANT_OPTIMIZE_P2PDMA_VMEMMAP
+ config ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP
+ 	bool
+ 
++# Select this from architectures where generic MM can safely remap populated
++# vmemmap PTEs at run time.
++config ARCH_SUPPORTS_VMEMMAP_REMAP
++	bool
++
+ config HAVE_MEMBLOCK_PHYS_MAP
+ 	bool
+ 
+-- 
+2.56.1
+

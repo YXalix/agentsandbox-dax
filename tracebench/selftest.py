@@ -187,6 +187,31 @@ def check_datasets():
     n2 = template_name_for(spec, Args, img, "8G", k_stem_b, "64M")
     assert n1 == n2 and len(n1) <= 64
 
+    from types import SimpleNamespace
+    from .backends import AsdaxServiceManager, kernel_fingerprint
+    kernel_dir = Path(tempfile.mkdtemp())
+    try:
+        k_a, k_b = kernel_dir / "Image.a", kernel_dir / "Image.b"
+        k_a.write_bytes(b"kernel-a")
+        k_b.write_bytes(b"kernel-b")
+        a1 = SimpleNamespace(memory="4G", vcpus=1, customize=None, kernel=str(k_a))
+        a2 = SimpleNamespace(memory="4G", vcpus=1, customize=None, kernel=str(k_b))
+        assert template_name_for(spec, a1, img, "8G", "osworld") != template_name_for(spec, a2, img, "8G", "osworld")
+        assert template_name_for(spec, a1, img, "8G", "osworld") == template_name_for(spec, a1, img, "8G", "osworld")
+        mgr_args = SimpleNamespace(
+            asdax_bin=str(repo / "target/release/asdax"), kernel=str(k_a),
+            asdax_state_dir=str(repo / "build/state"), asdax_port=None,
+            memory="4G", vcpus=1, customize=None,
+        )
+        mgr = AsdaxServiceManager(mgr_args, kernel_dir)
+        t_argv = mgr.template_argv(spec, img, "osworld", "64M", "8G", force=False)
+        assert t_argv[t_argv.index("--kernel") + 1] == str(k_a)
+        assert "--if-fresh" in t_argv
+        assert Path(kernel_fingerprint(a1)["path"]) == k_a.resolve()
+    finally:
+        import shutil
+        shutil.rmtree(kernel_dir)
+
     # OSWorld prepare failure in one replica excludes the trace from aggregate.
     def mk_group(label, prep_failed):
         return {
